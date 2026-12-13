@@ -88,7 +88,7 @@ import {
 } from "./prefs";
 import { DEFAULT_OWNER, runShip, type FileAction, type ShipResult } from "./ship";
 import { currentSession, executeReap, selectReapable, sessionWindowCounts } from "./reap";
-import { buildSpawnCommand, removeSessionMarker, writeSessionMarker } from "./session";
+import { removeSessionMarker } from "./session";
 
 const VERSION = "0.1.0";
 
