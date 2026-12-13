@@ -10,7 +10,7 @@
 2. **P0 只回答两个问题。** “计划是否合法？”和“现在哪些节点可以派？”。P0 不 spawn、不建 worktree、不执行 checks、不写状态。
 3. **写冲突在计划校验时失败，不在运行时打补丁。** 同一 worktree 单写者；无依赖关系的写范围重叠直接判计划非法。
 4. **完成不是模型说了算。** 节点 `done` 必须有 checks；`reviewer`/`human_approve` 门由 verifier、reviewer 或人关闭。P0 用警告暴露“无 checks 的 done”。
-5. **状态与计划分离。** 计划是人工编写的契约；运行状态在 P1 落到 `.herd/state.json`，原子写，不回写计划文件。
+5. **状态与计划分离。** 计划是人工编写的契约；运行状态在 P1 落到中心目录的 `state/<project>.json`，原子写，不回写计划文件。
 6. **插件只提供工具和注入，不拥有调度。** 插件被禁用时，CLI 仍然可以校验、查看和推进计划。
 
 ## 1. 目标与非目标
@@ -48,7 +48,7 @@ P0 只落在第 1 层；P2 才把“每个会话自动发生”的部分放进�
 
 ## 2. 计划 schema v1
 
-默认路径 `.herd/plan.json`（见 §9 关于 gitignore），或 `--file PATH`。
+默认路径是中心目录的 `plans/default.json`（见 §9），或用 `--file PATH` / `HERD_PLAN` 覆盖。
 
 ```json
 {
@@ -267,7 +267,7 @@ P0 不写任何状态。`blocked`/`skipped` 可以由计划文件里显式写出
    - `auto`：checks 足够。
    - `reviewer`：一个独立的 `verify`/`review` 节点或 reviewer 记录裁决；实现者不能给自己签字。
    - `human_approve`：人显式批准。
-4. **状态写成功**：原子写 `.herd/state.json`，包含证据；失败则节点保持 `running`/`failed`，不能“口头 done”。
+4. **状态写成功**：原子写中心 `state/<project>.json`，包含证据；失败则节点保持 `running`/`failed`，不能“口头 done”。
 
 P0 只做静态检查：`status: "done"` 但 `checks` 为空的节点会产生警告 `done_without_checks`。这不是强制，但会在 `plan validate` 中持续可见。
 
@@ -280,14 +280,14 @@ P0 只做静态检查：`status: "done"` 但 `checks` 为空的节点会产生�
 ### 5.3 证据落点（P1）
 
 ```text
-.herd/runs/<node>/<attempt>/
+<root>/runs/<node>/<attempt>/
   checks.json        # name, command, exitCode, startedAt, durationMs, log
   stdout.log
   stderr.log
   failure.md         # 仅失败时
 ```
 
-`state.json` 只存摘要和路径，不把完整日志塞进状态或模型上下文。
+`<root>` 是中心状态目录（见 §9.1）。`state/<project>.json` 只存摘要和路径，不把完整日志塞进状态或模型上下文。
 
 ## 6. 预算与停止
 
@@ -341,7 +341,7 @@ P0 只校验预算字段是正整数并合并默认值；不度量、不停止�
 | `herdctl task show <id> [--file PATH] [--json]` | 单节点完整契约、直接 dependents、ready 原因。 |
 | `herdctl task mark <id> <status>` | **P1**；P0 明确报错。 |
 
-默认计划：`$PWD/.herd/plan.json`。`--file` 可指向任意路径。
+默认计划：`${HERD_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration}/plans/default.json`。`HERD_PLAN` 或 `--file` 可指向任意路径，包括仓库内 `plans/` 下需要版本化的计划。
 
 ### 8.2 退出码
 
@@ -423,19 +423,25 @@ herdctl task logs <id> [--attempt N]
 ### 9.1 文件布局
 
 ```text
-.herd/
-  plan.json          # 人工编写的计划（可选，默认路径）
-  state.json         # P1：运行状态 overlay
-  state.lock         # P1：写者锁
-  runs/<node>/<n>/   # P1：checks 日志与失败报告
+${HERD_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration}/
+  plans/
+    default.json       # 无 --file/HERD_PLAN 时的默认计划
+  state/
+    <project>.json     # P1：运行状态 overlay
+  locks/               # P1：写者锁
+  runs/<node>/<n>/     # P1：checks 日志与失败报告
+  STATUS.md
+  current.json
 ```
 
-仓库的 `.gitignore` 已忽略 `.herd/`，因此默认路径适合本地/会话级计划。需要版本化的计划放到 `plans/` 或 `examples/`（本分支的示例是 `examples/plan.json`），用 `--file` 指定；或者为计划加 `!.herd/plan.json` 例外。运行状态和日志不应提交。
+计划、状态和日志都放在用户级中心目录，默认不进入任何仓库，因此不需要 gitignore。解析顺序：`--file PATH` > `HERD_PLAN` > `<root>/plans/default.json`。`HERD_STATE_DIR` 覆盖 `<root>`，否则尊重 `XDG_DATA_HOME`，最后回退 `$HOME/.local/share`。
+
+需要版本化、团队共享的计划放仓库 `plans/`（示例：`examples/plan.json`），但必须用 `--file` 显式指定；herdctl 不会扫描仓库。旧版 `.herd/plan.json` 只作为显式 `--file` 的兼容路径，不再读取也不会创建。计划、状态、日志默认都不提交。
 
 ### 9.2 计划与状态分离
 
-- `plan.json` 是契约和初始状态；`status` 字段可以作为快照/测试的起点。
-- P1 起，运行状态存 `.herd/state.json`，按节点 id 覆盖：
+- 计划文件是契约和初始状态；`status` 字段可以作为快照/测试的起点。
+- P1 起，运行状态存中心 `state/<project>.json`，按节点 id 覆盖：
   - `status`、`attempts`、`startedAt`/`endedAt`
   - `checks[]`（命令、退出码、日志路径、哈希）
   - `budgetUsed`（turns/minutes/tokens）
@@ -447,7 +453,7 @@ herdctl task logs <id> [--attempt N]
 ### 9.3 原子写与并发
 
 - 写状态：同目录临时文件 + `rename`（与 `src/prefs.ts` 相同的模式）；读者只会看到旧文件或新文件，不会看到半个 JSON。
-- 写者锁：`.herd/state.lock` 用 `O_EXCL` 创建，内容包含 pid、时间、命令；进程退出时删除；启动时清理明显过期的锁（P1）。
+- 写者锁：中心 `locks/state.lock` 用 `O_EXCL` 创建，内容包含 pid、时间、命令；进程退出时删除；启动时清理明显过期的锁（P1）。
 - 读命令（`validate`/`graph`/`next`/`list`/`show`）不取锁：它们只读一个已完整落盘的文件。
 - 多编排者同时写同一计划不是支持场景；锁用于把“读-改-写”串行化，而不是分布式共识。
 - 任何写失败都必须返回非 0，不得留下“看起来成功”的状态。
@@ -477,7 +483,7 @@ P0 没有写路径，因此没有锁；上面的锁设计属于 P1。
 当 worker 由 dispatcher 启动时，环境变量：
 
 ```text
-HERD_PLAN=/path/.herd/plan.json
+HERD_PLAN=/path/plans/default.json
 HERD_NODE=plan-model
 HERD_AGENT_NAME=hcr-plan
 HERD_ROLE=implement
@@ -488,7 +494,7 @@ HERD_WRITE_ROOTS=/path/.herd-worktrees/repo/hcr-plan
 
 ```text
 <herd-node v="1" id="plan-model" role="implement" gate="auto">
-Plan: /path/.herd/plan.json (project "herdctl task dispatcher")
+Plan: /path/plans/default.json (project "herdctl task dispatcher")
 Needs: scope (done)
 Write only: src/plan.ts, src/scope.ts in worktree .
 Checks: unit -> bun test test/plan.test.ts test/scope.test.ts

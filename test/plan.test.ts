@@ -3,10 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  defaultPlanPath,
   evaluatePlan,
   loadPlan,
   nodeToJson,
   planLevels,
+  resolvePlanPath,
+  stateRoot,
   validatePlan,
   type Plan,
   type PlanNode,
@@ -352,6 +355,48 @@ describe("warnings and serialization", () => {
       stop_after: 1,
     });
     expect(json.checks).toEqual([{ name: "unit", run: "bun test" }]);
+  });
+});
+
+describe("plan path resolution", () => {
+  test("resolves the central state root from override, XDG, then HOME", () => {
+    expect(stateRoot({ HERD_STATE_DIR: "/srv/herd", XDG_DATA_HOME: "/tmp/xdg" })).toBe(
+      "/srv/herd",
+    );
+    expect(stateRoot({ XDG_DATA_HOME: "/tmp/xdg" })).toBe("/tmp/xdg/herdctl/orchestration");
+    expect(stateRoot({ HOME: "/home/u" })).toBe(
+      "/home/u/.local/share/herdctl/orchestration",
+    );
+  });
+
+  test("defaults to plans/default.json under the state root", () => {
+    expect(defaultPlanPath({ XDG_DATA_HOME: "/tmp/xdg" })).toBe(
+      "/tmp/xdg/herdctl/orchestration/plans/default.json",
+    );
+    expect(defaultPlanPath({ HERD_STATE_DIR: "/srv/herd" })).toBe(
+      "/srv/herd/plans/default.json",
+    );
+  });
+
+  test("prefers --file, then HERD_PLAN, then the central default", () => {
+    const env = { HERD_PLAN: "/tmp/env.json", XDG_DATA_HOME: "/tmp/xdg" };
+    expect(resolvePlanPath("/tmp/explicit.json", env)).toBe("/tmp/explicit.json");
+    expect(resolvePlanPath(undefined, env)).toBe("/tmp/env.json");
+    expect(resolvePlanPath(undefined, { XDG_DATA_HOME: "/tmp/xdg" })).toBe(
+      "/tmp/xdg/herdctl/orchestration/plans/default.json",
+    );
+  });
+
+  test("names the default path and the override flags when a plan is missing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "herdctl-plan-missing-"));
+    try {
+      const missing = join(dir, "missing.json");
+      expect(() => loadPlan(missing)).toThrow(missing);
+      expect(() => loadPlan(missing)).toThrow("--file");
+      expect(() => loadPlan(missing)).toThrow("HERD_PLAN");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

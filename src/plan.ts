@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { HerdError } from "./errors";
 import { normalizeScope, scopesOverlap } from "./scope";
@@ -704,8 +705,28 @@ export function validatePlan(value: unknown): PlanValidation {
   return { plan: { version: PLAN_VERSION, project: project!, nodes }, errors, warnings };
 }
 
-export function defaultPlanPath(cwd = process.cwd()): string {
-  return join(cwd, ".herd", "plan.json");
+export function stateRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.HERD_STATE_DIR;
+  if (override) return resolve(override);
+  const dataHome =
+    env.XDG_DATA_HOME && env.XDG_DATA_HOME.length > 0
+      ? env.XDG_DATA_HOME
+      : join(env.HOME || homedir(), ".local", "share");
+  return join(dataHome, "herdctl", "orchestration");
+}
+
+export function defaultPlanPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(stateRoot(env), "plans", "default.json");
+}
+
+export function resolvePlanPath(
+  explicit?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (explicit) return resolve(explicit);
+  const fromEnv = env.HERD_PLAN;
+  if (fromEnv) return resolve(fromEnv);
+  return defaultPlanPath(env);
 }
 
 export interface LoadedPlan {
@@ -713,10 +734,12 @@ export interface LoadedPlan {
   validation: PlanValidation;
 }
 
-export function loadPlan(path = defaultPlanPath()): LoadedPlan {
+export function loadPlan(path = resolvePlanPath()): LoadedPlan {
   const resolved = resolve(path);
   if (!existsSync(resolved)) {
-    throw new HerdError(`no plan file at ${resolved}; pass --file or create .herd/plan.json`);
+    throw new HerdError(
+      `no plan file at ${resolved}; pass --file PATH or set HERD_PLAN (default: ${defaultPlanPath()})`,
+    );
   }
   let text: string;
   try {

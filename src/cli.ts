@@ -46,12 +46,12 @@ import {
 } from "./reflect";
 import { buildInstructions, formatInstructions } from "./instructions";
 import {
-  defaultPlanPath,
   dependentsOf,
   evaluatePlan,
   loadPlan,
   nodeToJson,
   planLevels,
+  resolvePlanPath,
   type EvaluationState,
   type LoadedPlan,
   type Plan,
@@ -246,8 +246,10 @@ validate  Parse the plan, then check schema, dependencies, cycles and write
           conflicts. Prints warnings for unverifiable done nodes.
 graph     Group nodes by topological level. --mermaid prints a Mermaid diagram.
 
-The default plan is .herd/plan.json. P0 is read-only: it never spawns or runs
-a node. Exit 0 means valid; exit 1 means invalid or a usage error.`;
+The default plan is
+\${HERD_STATE_DIR:-\${XDG_DATA_HOME:-\$HOME/.local/share}/herdctl/orchestration}/plans/default.json.
+--file PATH and HERD_PLAN override it. P0 is read-only: it never spawns or
+runs a node. Exit 0 means valid; exit 1 means invalid or a usage error.`;
 
 const TASK_HELP = `Usage: herdctl task next|list|show <id> [--file PATH] [--json]
 
@@ -255,7 +257,9 @@ next   Nodes whose dependencies are done and that may be dispatched now
 list   Every node with its stored status and derived readiness
 show   One node contract, direct dependents and readiness reason
 
-Readiness is computed from the plan file and never writes it. One writer per
+Readiness is computed from the plan file and never writes it. The default plan
+is plans/default.json under the herdctl orchestration state root (see
+\`herdctl plan --help\`); --file PATH and HERD_PLAN override it. One writer per
 worktree is enforced: a second write node waits for the first.`;
 
 function printHelp(): void {
@@ -1475,7 +1479,7 @@ function cmdPlan(argv: string[]): void {
   if (parsed.positionals.length > 1) {
     throw new HerdError(`plan ${action} takes no arguments`);
   }
-  const path = stringFlag(parsed.flags, "file") ?? defaultPlanPath();
+  const path = resolvePlanPath(stringFlag(parsed.flags, "file"));
 
   if (action === "validate") {
     if (parsed.flags.mermaid) throw new HerdError("--mermaid is only valid for plan graph");
@@ -1550,7 +1554,7 @@ function cmdTask(argv: string[]): void {
     }
     throw new HerdError(`unknown task action "${action}"; use next, list or show`);
   }
-  const path = stringFlag(parsed.flags, "file") ?? defaultPlanPath();
+  const path = resolvePlanPath(stringFlag(parsed.flags, "file"));
   const loaded = loadPlan(path);
   const plan = requirePlan(loaded);
   const evaluation = evaluatePlan(plan);

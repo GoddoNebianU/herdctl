@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 
@@ -36,10 +36,19 @@ function cyclePlan(): Raw {
   };
 }
 
-function runCli(args: string[], cwd: string) {
+function runCli(args: string[], cwd: string, extraEnv: Record<string, string> = {}) {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (key === "HERD_STATE_DIR" || key === "HERD_PLAN" || key === "XDG_DATA_HOME") continue;
+    env[key] = value;
+  }
+  env.NO_COLOR = "1";
+  Object.assign(env, extraEnv);
+
   const result = Bun.spawnSync([process.execPath, "run", CLI, ...args], {
     cwd,
-    env: { ...process.env, NO_COLOR: "1" },
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -52,15 +61,22 @@ function runCli(args: string[], cwd: string) {
 
 function withTempPlan(
   raw: Raw,
-  run: (file: string, dir: string) => void,
-  options: { nested?: boolean } = {},
+  run: (file: string, dir: string, env: Record<string, string>) => void,
+  options: { central?: boolean } = {},
 ): void {
   const dir = mkdtempSync(join(tmpdir(), "herdctl-plan-cli-"));
   try {
-    const file = options.nested ? join(dir, ".herd", "plan.json") : join(dir, "plan.json");
-    mkdirSync(join(dir, ".herd"), { recursive: true });
-    writeFileSync(file, JSON.stringify(raw));
-    run(file, dir);
+    if (options.central) {
+      const xdg = join(dir, "xdg");
+      const file = join(xdg, "herdctl", "orchestration", "plans", "default.json");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(raw));
+      run(file, dir, { XDG_DATA_HOME: xdg });
+    } else {
+      const file = join(dir, "plan.json");
+      writeFileSync(file, JSON.stringify(raw));
+      run(file, dir, {});
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -134,18 +150,80 @@ describe("plan command", () => {
 });
 
 describe("task command", () => {
-  test("returns only dispatchable nodes and reads the default plan path", () => {
+  test("returns only dispatchable nodes and reads the central default plan", () => {
     withTempPlan(
       diamond(),
-      (_file, dir) => {
-        const next = runCli(["task", "next", "--json"], dir);
+      (_file, dir, env) => {
+        const next = runCli(["task", "next", "--json"], dir, env);
         expect(next.code).toBe(0);
         const nodes = JSON.parse(next.stdout) as Array<{ id: string; state: string }>;
         expect(nodes.map((entry) => entry.id)).toEqual(["a"]);
         expect(nodes[0]?.state).toBe("ready");
+        expect(existsSync(join(dir, ".herd"))).toBe(false);
       },
-      { nested: true },
+      { central: true },
     );
+  });
+
+  test("reports the central default path when no plan exists", () => {
+    withTempPlan(diamond(), (_file, dir) => {
+      const xdg = join(dir, "empty-xdg");
+      const result = runCli(["plan", "validate"], dir, { XDG_DATA_HOME: xdg });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(
+        join(xdg, "herdctl", "orchestration", "plans", "default.json"),
+      );
+      expect(result.stderr).toContain("--file");
+      expect(result.stderr).toContain("HERD_PLAN");
+    });
+  });
+
+  test("HERD_STATE_DIR wins over XDG_DATA_HOME", () => {
+    withTempPlan(diamond(), (_file, dir) => {
+      const state = join(dir, "state-root");
+      const xdg = join(dir, "xdg");
+      const file = join(state, "plans", "default.json");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ ...diamond(), project: "state-root-plan" }));
+
+      const result = runCli(["plan", "validate", "--json"], dir, {
+        HERD_STATE_DIR: state,
+        XDG_DATA_HOME: xdg,
+      });
+      expect(result.code).toBe(0);
+      const payload = JSON.parse(result.stdout) as { file: string; project: string };
+      expect(payload.file).toBe(file);
+      expect(payload.project).toBe("state-root-plan");
+      expect(existsSync(xdg)).toBe(false);
+    });
+  });
+
+  test("HERD_PLAN overrides the default and --file overrides both", () => {
+    withTempPlan(diamond(), (_file, dir, env) => {
+      const envFile = join(dir, "env-plan.json");
+      writeFileSync(envFile, JSON.stringify({ ...diamond(), project: "env-plan" }));
+      const explicitFile = join(dir, "explicit-plan.json");
+      writeFileSync(explicitFile, JSON.stringify({ ...diamond(), project: "explicit-plan" }));
+
+      const fromEnv = runCli(["plan", "validate", "--json"], dir, {
+        ...env,
+        HERD_PLAN: envFile,
+      });
+      expect(fromEnv.code).toBe(0);
+      const envPayload = JSON.parse(fromEnv.stdout) as { project: string };
+      expect(envPayload.project).toBe("env-plan");
+
+      const fromFlag = runCli(["plan", "validate", "--file", explicitFile, "--json"], dir, {
+        ...env,
+        HERD_PLAN: envFile,
+      });
+      expect(fromFlag.code).toBe(0);
+      const flaggedPayload = JSON.parse(fromFlag.stdout) as { project: string };
+      expect(flaggedPayload.project).toBe("explicit-plan");
+
+      const next = runCli(["task", "next", "--json"], dir, { ...env, HERD_PLAN: envFile });
+      expect(next.code).toBe(0);
+    }, { central: true });
   });
 
   test("lists derived state and shows one node contract", () => {
