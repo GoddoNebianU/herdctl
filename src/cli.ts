@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
@@ -7,12 +7,22 @@ import { HerdError } from "./errors";
 import { buildIdleMessage, idleTransitions } from "./notify";
 import { cleanPane, parseFooter } from "./omp";
 import {
+  defaultHookScriptPath,
+  defaultSpoolPath,
+  ensureSpool,
+  previousHookPath,
+  readNewPaneEvents,
+  titleHookCommand,
+  writeHookScript,
+} from "./spool";
+import {
   capturePane,
   hasSession,
   newSession,
   newWindow,
   sendText,
   shellQuote,
+  tmux,
   tmuxVersion,
 } from "./tmux";
 import {
@@ -41,6 +51,7 @@ Commands:
   wait [agent...]         Block until idle/busy/pattern
   watch [agent...]        Print state transitions only
   notify [agent...]       Inject an idle notice into a target pane or hook
+  hook                    Install/status/uninstall the tmux idle-title hook
   spawn <name>            Start omp in a new tmux session/window
   doctor                  Check tmux/omp/bun and count agents
 
@@ -96,13 +107,24 @@ compact notice into TARGET (an omp pane) after TARGET is idle. It never types
 into a busy turn. --exec receives the message on stdin and in HERDCTL_MESSAGE.
 --initial also reports agents that are already idle at startup.`;
 
+const HOOK_HELP = `Usage: herdctl hook install|status|uninstall [--spool PATH] [--force] [--json]
+
+Install a tmux pane-title-changed hook that appends a pane id when an omp title
+turns idle (π >). Pair it with \`herdctl notify --hook\`; no polling and no omp
+restart are needed. Install backs up any previous pane-title-changed hook.
+
+  --spool PATH   Event file (default: ~/.cache/herdctl/idle.panes)
+  --force        Replace a non-herdctl pane-title-changed hook
+  --json         Machine-readable result`;
+
 const SPAWN_HELP = `Usage: herdctl spawn <name> --dir DIR (--brief FILE | --prompt TEXT)
-       [--group SESSION] [--window-name NAME] [--model MODEL]
+       [--group SESSION] [--window-name NAME] [--model MODEL] [--hook FILE]
        [--no-auto-approve] [--json]
 
 Starts omp detached in tmux. --brief passes a compact "read this file and do
 it" prompt instead of inlining the brief. --group adds a window to an existing
-session, or creates that session.`;
+session, or creates that session. --hook loads an omp hook module (for example
+hooks/herdctl-idle.ts) in the new session.`;
 
 const DOCTOR_HELP = `Usage: herdctl doctor [--json]
 
@@ -556,6 +578,97 @@ function runExecHook(command: string, message: string, agents: AgentStatus[]): b
   return result.exitCode === 0;
 }
 
+function cmdHook(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    spool: { type: "value" },
+    force: { type: "bool" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(HOOK_HELP);
+    return;
+  }
+
+  const action = parsed.positionals[0] ?? "status";
+  const hookName = "pane-title-changed";
+  const spoolPath = stringFlag(parsed.flags, "spool") ?? defaultSpoolPath();
+  const scriptPath = defaultHookScriptPath();
+
+  if (action === "install") {
+    ensureSpool(spoolPath);
+    writeHookScript(scriptPath, spoolPath);
+
+    const hooksRaw = tmux(["show-hooks", "-g", hookName]).stdout.trim();
+    const existing = /^pane-title-changed\[\d+\]\s+/m.test(hooksRaw) ? hooksRaw : "";
+    const isOurHook = existing.includes("on-idle-title") || existing.includes(scriptPath);
+    if (existing && !isOurHook && !parsed.flags.force) {
+      throw new HerdError(
+        `a ${hookName} hook already exists; use --force to replace it (current hook: ${existing})`,
+      );
+    }
+    if (existing) writeFileSync(previousHookPath(), `${existing}\n`);
+
+    const command = titleHookCommand(scriptPath);
+    const result = tmux(["set-hook", "-g", hookName, command]);
+    if (!result.ok) throw new HerdError(`tmux set-hook failed: ${result.stderr.trim()}`);
+    writeFileSync(spoolPath, "");
+
+    if (parsed.flags.json) {
+      console.log(JSON.stringify({ action, hook: command, spool: spoolPath, script: scriptPath }, null, 2));
+      return;
+    }
+    console.log(`installed ${hookName} -> ${spoolPath}`);
+    console.log(`hook: ${command}`);
+    return;
+  }
+
+  if (action === "uninstall") {
+    const previous = existsSync(previousHookPath()) ? readFileSync(previousHookPath(), "utf8").trim() : "";
+    const previousLine = previous
+      .split("\n")
+      .map((line) => /^pane-title-changed\[\d+\]\s+(.*)$/s.exec(line)?.[1])
+      .find((line): line is string => Boolean(line) && !line!.includes("on-idle-title"));
+
+    const result = previousLine
+      ? tmux(["set-hook", "-g", hookName, previousLine])
+      : tmux(["set-hook", "-gu", hookName]);
+    if (!result.ok) throw new HerdError(`tmux set-hook failed: ${result.stderr.trim()}`);
+    if (existsSync(scriptPath)) unlinkSync(scriptPath);
+
+    if (parsed.flags.json) {
+      console.log(JSON.stringify({ action, restored: Boolean(previousLine) }, null, 2));
+      return;
+    }
+    console.log(previousLine ? `restored previous ${hookName} hook` : `removed ${hookName} hook`);
+    return;
+  }
+
+  if (action === "status") {
+    const hooks = tmux(["show-hooks", "-g", hookName]);
+    const hookText = hooks.ok ? hooks.stdout.trim() : "";
+    const installed = hookText.includes("on-idle-title");
+    const report = {
+      installed,
+      hook: hookText,
+      spool: spoolPath,
+      spoolExists: existsSync(spoolPath),
+      script: scriptPath,
+      scriptExists: existsSync(scriptPath),
+    };
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(`installed: ${installed ? "yes" : "no"}`);
+    console.log(`hook: ${hookText || "(none)"}`);
+    console.log(`spool: ${spoolPath}${report.spoolExists ? "" : " (missing)"}`);
+    return;
+  }
+
+  throw new HerdError(`unknown hook action "${action}"; use install, status, or uninstall`);
+}
+
 async function cmdNotify(argv: string[]): Promise<void> {
   const parsed = parseArgs(argv, {
     to: { type: "value" },
@@ -565,6 +678,8 @@ async function cmdNotify(argv: string[]): Promise<void> {
     initial: { type: "bool" },
     once: { type: "bool" },
     "dry-run": { type: "bool" },
+    hook: { type: "bool" },
+    spool: { type: "value" },
     jsonl: { type: "value" },
     help: { type: "bool", alias: "h" },
   });
@@ -582,6 +697,15 @@ async function cmdNotify(argv: string[]): Promise<void> {
   const interval = Math.max(0.5, numberFlag(parsed.flags, "interval", 3));
   const jsonl = stringFlag(parsed.flags, "jsonl");
   const dryRun = Boolean(parsed.flags["dry-run"]);
+  const useHook = Boolean(parsed.flags.hook);
+  const customSpool = stringFlag(parsed.flags, "spool");
+  if (useHook && customSpool) throw new HerdError("use --hook or --spool, not both");
+  const spoolPath = useHook ? defaultSpoolPath() : customSpool;
+  let spoolOffset = 0;
+  if (spoolPath) {
+    ensureSpool(spoolPath);
+    spoolOffset = statSync(spoolPath).size;
+  }
 
   const target = to ? resolveOneAgent(to) : undefined;
   let children = collectAgents({ query: parsed.positionals, recentLines: 1 });
@@ -589,6 +713,7 @@ async function cmdNotify(argv: string[]): Promise<void> {
   if (children.length === 0) throw new HerdError("notify has no child agents to watch");
 
   const childTargets = children.map((agent) => agent.target);
+  const allowedTargets = new Set(childTargets);
   const previous = new Map<string, AgentStatus["state"]>();
   const pending = new Map<string, AgentStatus>();
   let lastIdleAt = 0;
@@ -625,7 +750,14 @@ async function cmdNotify(argv: string[]): Promise<void> {
   }
 
   const destination = target ? target.name : `exec: ${execCommand}`;
-  log(`watching ${children.length} agent(s) -> ${destination}`);
+  const source = spoolPath ? ` via hook ${spoolPath}` : "";
+  log(`watching ${children.length} agent(s)${source} -> ${destination}`);
+  if (useHook) {
+    const hookText = tmux(["show-hooks", "-g", "pane-title-changed"]).stdout;
+    if (!hookText.includes("on-idle-title")) {
+      log("warning: title hook not installed; run herdctl hook install");
+    }
+  }
 
   let running = true;
   process.on("SIGINT", () => {
@@ -634,9 +766,51 @@ async function cmdNotify(argv: string[]): Promise<void> {
 
   let failures = 0;
   while (running) {
-    let current: AgentStatus[];
     try {
-      current = collectAgents({ query: childTargets, recentLines: 1 });
+      if (spoolPath) {
+        const events = readNewPaneEvents(spoolPath, spoolOffset);
+        spoolOffset = events.offset;
+        for (const pane of events.panes) {
+          if (pane === target?.target || !allowedTargets.has(pane) || pending.has(pane)) continue;
+          let status: AgentStatus | undefined;
+          try {
+            status = collectAgents({ query: [pane], recentLines: 1 })[0];
+          } catch {
+            continue;
+          }
+          if (!status || status.state !== "idle") continue;
+          pending.set(pane, status);
+          lastIdleAt = Date.now();
+          waitingLogged = false;
+          log(`event ${status.name} idle`);
+          writeEvent("idle", {
+            name: status.name,
+            target: status.target,
+            task: status.task,
+            contextPct: status.contextPct,
+            costUsd: status.costUsd,
+            lastLine: status.lastLine,
+            source: "hook",
+          });
+        }
+      } else {
+        const current = collectAgents({ query: childTargets, recentLines: 1 });
+        for (const agent of idleTransitions(previous, current)) {
+          pending.set(agent.target, agent);
+          lastIdleAt = Date.now();
+          waitingLogged = false;
+          log(`queued ${agent.name} idle`);
+          writeEvent("idle", {
+            name: agent.name,
+            target: agent.target,
+            task: agent.task,
+            contextPct: agent.contextPct,
+            costUsd: agent.costUsd,
+            lastLine: agent.lastLine,
+          });
+        }
+        for (const agent of current) previous.set(agent.target, agent.state);
+      }
       failures = 0;
     } catch (error) {
       failures += 1;
@@ -647,22 +821,6 @@ async function cmdNotify(argv: string[]): Promise<void> {
       await Bun.sleep(interval * 1000);
       continue;
     }
-
-    for (const agent of idleTransitions(previous, current)) {
-      pending.set(agent.target, agent);
-      lastIdleAt = Date.now();
-      waitingLogged = false;
-      log(`queued ${agent.name} idle`);
-      writeEvent("idle", {
-        name: agent.name,
-        target: agent.target,
-        task: agent.task,
-        contextPct: agent.contextPct,
-        costUsd: agent.costUsd,
-        lastLine: agent.lastLine,
-      });
-    }
-    for (const agent of current) previous.set(agent.target, agent.state);
 
     if (pending.size > 0 && Date.now() - lastIdleAt >= debounce * 1000) {
       const batch = [...pending.values()].sort((left, right) => left.name.localeCompare(right.name));
@@ -721,6 +879,7 @@ function cmdSpawn(argv: string[]): void {
     group: { type: "value" },
     "window-name": { type: "value" },
     model: { type: "value" },
+    hook: { type: "value" },
     "no-auto-approve": { type: "bool" },
     json: { type: "bool" },
     help: { type: "bool", alias: "h" },
@@ -761,6 +920,12 @@ function cmdSpawn(argv: string[]): void {
   if (!parsed.flags["no-auto-approve"]) commandParts.push("--auto-approve");
   const model = stringFlag(parsed.flags, "model");
   if (model) commandParts.push("--model", shellQuote(model));
+  const hook = stringFlag(parsed.flags, "hook");
+  if (hook) {
+    const hookPath = resolve(hook);
+    if (!existsSync(hookPath)) throw new HerdError(`hook not found: ${hookPath}`);
+    commandParts.push("--hook", shellQuote(hookPath));
+  }
   commandParts.push(shellQuote(prompt));
   const command = commandParts.join(" ");
 
@@ -860,6 +1025,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "notify":
       await cmdNotify(rest);
+      return;
+    case "hook":
+      cmdHook(rest);
       return;
     case "spawn":
       cmdSpawn(rest);

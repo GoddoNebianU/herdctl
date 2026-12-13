@@ -84,19 +84,26 @@ changes.
 
 ## Get woken on idle
 
-Instead of polling, hand idle transitions to a hook:
+Use the tmux title hook so there is no polling and no omp restart:
 
 ```bash
-herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8
+herdctl hook install
+herdctl notify hcr bunny planewar pvz --hook --to "$TMUX_PANE" --debounce 8
 ```
 
+- The hook appends a pane id only when an omp title becomes idle (`π >`).
+  Busy spinner frames are filtered by `if-shell` and spawn nothing.
 - `--to` waits until that pane is idle before typing, so it will not interrupt
   an active orchestrator turn. The message is batched across the debounce
   window.
+- Without `--hook`, `notify` polls titles every `--interval` seconds.
 - `--exec 'cmd'` runs a shell command instead; the message is on stdin and in
   `HERDCTL_MESSAGE`.
 - `--once` exits after the first batch; `--initial` includes agents already
   idle at startup; `--dry-run` prints the notice.
+- For new sessions started with `--hook`, `hooks/herdctl-idle.ts` emits on a
+  terminal `agent_end` into the same spool. Prefer the tmux hook for sessions
+  that are already running.
 - Keep the message compact. On wake-up, run `digest` for the named agent, not
   for all agents.
 

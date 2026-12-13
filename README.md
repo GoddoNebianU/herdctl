@@ -102,7 +102,11 @@ herdctl wait hcr bunny planewar pvz --timeout 600
 # Cheap monitor: prints only transitions
 herdctl watch --interval 5 --jsonl /tmp/herd.jsonl
 
-# Wake this orchestrator when a child goes idle
+# Event-driven: install the tmux idle-title hook once, then consume it
+herdctl hook install
+herdctl notify hcr bunny planewar pvz --hook --to "$TMUX_PANE" --debounce 8
+
+# Fallback polling (no hook)
 herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8
 
 # Or run any hook; the message arrives on stdin and in HERDCTL_MESSAGE
@@ -140,7 +144,8 @@ a new session named after the agent is created.
 | `wait` | Block until every selected agent is idle, busy, or matches a regex. |
 | `watch` | Print state transitions only; optional JSONL log. |
 | `notify` | Batch idle transitions and inject a compact notice into an idle target pane, or run a hook. |
-| `spawn` | Start omp detached in a new tmux session or window. |
+| `hook` | Install/status/uninstall the tmux `pane-title-changed` idle hook. |
+| `spawn` | Start omp detached in a new tmux session or window. `--hook` loads an omp hook. |
 | `doctor` | Check tmux/omp/bun and count live agents. |
 
 ### Selectors
@@ -162,12 +167,22 @@ With no selector, `herdctl` lists all omp panes and deduplicates linked windows
 `notify` turns idle transitions into a message without polling the parent itself:
 
 ```bash
-herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8 --jsonl /tmp/herd.jsonl
+# One-time per tmux server
+herdctl hook install
+
+herdctl notify hcr bunny planewar pvz --hook --to "$TMUX_PANE" --debounce 8 \
+  --jsonl /tmp/herd.jsonl
 ```
 
 - `--to` must resolve to one omp pane. When a child goes idle, `notify` batches
   idle events for `--debounce` seconds, then waits for the target to be idle
   before typing. It never injects into a busy turn.
+- `--hook` consumes the tmux `pane-title-changed` spool. The hook appends a
+  pane id only when an omp title becomes idle (`π >`), so busy spinner frames
+  do not spawn processes. It works for agents that were already running; no omp
+  restart or extension reload is needed.
+- Without `--hook`, `notify` falls back to polling child pane titles every
+  `--interval` seconds.
 - `--initial` also reports children that are already idle when the watcher
   starts.
 - `--once` exits after the first notification, useful in scripts.
@@ -175,7 +190,40 @@ herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8 --jsonl /tm
 - `--exec CMD` runs a shell hook instead of typing into tmux. The message is on
   stdin and in `HERDCTL_MESSAGE`; agent names are in `HERDCTL_AGENTS`.
 
-Example hook:
+### tmux title hook
+
+```bash
+herdctl hook install       # backs up a previous pane-title-changed hook
+herdctl hook status
+herdctl hook uninstall     # restores the previous hook, if any
+```
+
+The generated hook is:
+
+```text
+if-shell -F "#{m:*π >*,#{pane_title}}" "run-shell -b \"sh .../on-idle-title.sh #{hook_pane}\""
+```
+
+`if-shell` filters every spinner frame cheaply; only the idle title spawns the
+script. The event spool defaults to `~/.cache/herdctl/idle.panes`; use
+`--spool PATH` consistently on `hook install` and `notify`.
+
+### omp agent_end hook (for new sessions)
+
+For sessions started with `--hook`, or copied to
+`~/.omp/agent/hooks/post/`, this repository also ships an omp hook:
+
+```bash
+herdctl spawn hcr --dir ../hill-climb-racing --brief BRIEF.md \
+  --hook "$PWD/hooks/herdctl-idle.ts"
+```
+
+It emits only on a terminal `agent_end` (`willContinue` and
+`awaitingAsyncWork` are ignored) and appends `TMUX_PANE` to the same spool. This
+is the option for headless or non-tmux title setups. The tmux title hook is
+preferred for agents already running.
+
+Example desktop hook:
 
 ```bash
 herdctl notify hcr bunny --exec 'notify-send "herdctl" "$HERDCTL_MESSAGE"'
@@ -252,6 +300,10 @@ The skill emphasizes `status --porcelain` for polling, `digest` on transitions,
   dialog. `--force` overrides it.
 - **Linked panes.** tmux group sessions show the same pane twice. `status`
   deduplicates by pid and prefers the standalone session.
+- **Event sources.** The tmux title hook is a guard on `pane-title-changed`:
+  `if-shell` matches `π >` and only then spawns the spool writer. The omp
+  `agent_end` hook is the event-native alternative when the session starts with
+  `--hook`. Both feed the same consumer.
 - **TUI drift.** The parser is deliberately small. If the footer shape changes,
   unknown fields become `undefined`; `doctor` still works.
 
