@@ -71,6 +71,8 @@ import {
   unsetPreference,
 } from "./prefs";
 import { DEFAULT_OWNER, runShip, type FileAction, type ShipResult } from "./ship";
+import { currentSession, executeReap, selectReapable, sessionWindowCounts } from "./reap";
+import { buildSpawnCommand, removeSessionMarker, writeSessionMarker } from "./session";
 
 const VERSION = "0.1.0";
 
@@ -88,6 +90,7 @@ Commands:
   notify [agent...]       Inject an idle notice into a target pane or hook
   hook                    Install/status/uninstall the tmux idle-title hook
   spawn <name>            Start omp in a new tmux session/window
+  reap                    Close idle omp sessions; --ephemeral workers self-exit
   ship [dir]              Add LICENSE/README/.gitignore, commit, publish to GitHub
   pages [dir]             Add and deploy the GitHub Pages workflow
   reflect [agent...]      Read-only cost/hook/shipping report with suggestions
@@ -161,16 +164,38 @@ restart are needed. Install backs up any previous pane-title-changed hook.
 
 const SPAWN_HELP = `Usage: herdctl spawn <name> --dir DIR (--brief FILE | --prompt TEXT)
        [--group SESSION] [--window-name NAME] [--model MODEL] [--hook FILE]
-       [--no-auto-approve] [--json]
+       [--no-auto-approve] [--ephemeral] [--json]
 
 Starts omp detached in tmux. --brief passes a compact "read this file and do
 it" prompt instead of inlining the brief. --group adds a window to an existing
 session, or creates that session. --hook loads an omp hook module (for example
-hooks/herdctl-idle.ts) in the new session.`;
+hooks/herdctl-idle.ts) in the new session.
+
+--ephemeral marks the worker one-shot: it sets HERD_AUTO_EXIT=1 and
+HERD_AGENT_NAME, writes a session marker under the orchestration state root,
+and the idle hook exits omp on its terminal turn. Because the session runs a
+single command, it disappears instead of lingering as an idle pane. Not valid
+with --group; interactive sessions stay open without this flag.`;
+
+const REAP_HELP = `Usage: herdctl reap [--dry-run] [--idle-minutes N] [--keep a,b] [--json]
+
+Closes idle omp sessions. Only single-window tmux sessions whose omp pane is
+idle for at least N minutes qualify (default 0). The current session ($TMUX_PANE)
+and --keep names are never closed; multi-window sessions are skipped because
+killing them would close unrelated agents.
+
+  --dry-run          Print what would be closed; run no kill-session
+  --idle-minutes N   Minimum idle time (default 0)
+  --keep a,b         Session or agent names to leave alone
+  --json             {killed:[...],skipped:[...],dryRun}
+
+Ephemeral workers started with \`spawn --ephemeral\` exit on their own after the
+final turn; reap is for older, manual, or non-orchestrated sessions.`;
 
 const DOCTOR_HELP = `Usage: herdctl doctor [--json]
 
-Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.`;
+Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.
+Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.`;
 
 const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
        [--message TEXT] [--dry-run] [--json] [--no-push] [--force]
@@ -1013,6 +1038,7 @@ function cmdSpawn(argv: string[]): void {
     model: { type: "value" },
     hook: { type: "value" },
     "no-auto-approve": { type: "bool" },
+    ephemeral: { type: "bool" },
     json: { type: "bool" },
     help: { type: "bool", alias: "h" },
   });
@@ -1048,20 +1074,28 @@ function cmdSpawn(argv: string[]): void {
     prompt = promptFlag!;
   }
 
-  const commandParts = ["omp"];
-  if (!parsed.flags["no-auto-approve"]) commandParts.push("--auto-approve");
-  const model = stringFlag(parsed.flags, "model");
-  if (model) commandParts.push("--model", shellQuote(model));
-  const hook = stringFlag(parsed.flags, "hook");
-  if (hook) {
-    const hookPath = resolve(hook);
-    if (!existsSync(hookPath)) throw new HerdError(`hook not found: ${hookPath}`);
-    commandParts.push("--hook", shellQuote(hookPath));
-  }
-  commandParts.push(shellQuote(prompt));
-  const command = commandParts.join(" ");
-
   const group = stringFlag(parsed.flags, "group");
+  const ephemeral = parsed.flags.ephemeral === true;
+  if (ephemeral && group) {
+    throw new HerdError("--ephemeral cannot be combined with --group; the session would outlive the worker");
+  }
+
+  const hook = stringFlag(parsed.flags, "hook");
+  let hookPath: string | undefined;
+  if (hook) {
+    hookPath = resolve(hook);
+    if (!existsSync(hookPath)) throw new HerdError(`hook not found: ${hookPath}`);
+  }
+
+  const command = buildSpawnCommand({
+    prompt,
+    autoApprove: !parsed.flags["no-auto-approve"],
+    model: stringFlag(parsed.flags, "model"),
+    hook: hookPath,
+    ephemeral,
+    agentName: ephemeral ? name : undefined,
+  });
+
   const windowName = stringFlag(parsed.flags, "window-name") ?? name;
   let target: string;
   if (group) {
@@ -1075,11 +1109,76 @@ function cmdSpawn(argv: string[]): void {
     target = newSession(name, dir, command, windowName);
   }
 
+  let marker: string | undefined;
+  if (ephemeral) {
+    try {
+      marker = writeSessionMarker({
+        name,
+        dir,
+        prompt,
+        target,
+        ephemeral: true,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      tmux(["kill-session", "-t", `=${name}`]);
+      throw error;
+    }
+  }
+
   if (parsed.flags.json) {
-    console.log(JSON.stringify({ name, target, dir, prompt, command }, null, 2));
+    console.log(JSON.stringify({ name, target, dir, prompt, command, ephemeral, marker }, null, 2));
     return;
   }
-  console.log(`spawned ${name} -> ${target} (${shortHome(dir)})`);
+  console.log(`spawned ${name} -> ${target} (${shortHome(dir)})${ephemeral ? " [ephemeral]" : ""}`);
+}
+
+function cmdReap(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    "dry-run": { type: "bool" },
+    "idle-minutes": { type: "value" },
+    keep: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(REAP_HELP);
+    return;
+  }
+  if (parsed.positionals.length > 0) {
+    throw new HerdError(`reap takes no arguments; got "${parsed.positionals.join(" ")}"`);
+  }
+
+  const idleMinutes = numberFlag(parsed.flags, "idle-minutes", 0);
+  const keep = (stringFlag(parsed.flags, "keep") ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const dryRun = parsed.flags["dry-run"] === true;
+
+  const agents = collectAgents({ captureLines: 12 });
+  const selection = selectReapable(agents, {
+    idleMinutes,
+    keep,
+    currentSession: currentSession(),
+    windowCounts: sessionWindowCounts(listPanes()),
+  });
+  const report = executeReap(selection, dryRun);
+
+  if (!dryRun) {
+    for (const session of report.killed) removeSessionMarker(session);
+  }
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  console.log(`${dryRun ? "would kill" : "killed"} ${report.killed.length}, skipped ${report.skipped.length}`);
+  for (const session of report.killed) console.log(`  ${dryRun ? "would close" : "closed"} ${session}`);
+  for (const entry of report.skipped) {
+    console.log(`  skipped ${entry.name}: ${entry.reason}`);
+  }
 }
 
 function fileActionLabel(action: FileAction): string {
@@ -1699,13 +1798,18 @@ function cmdDoctor(argv: string[]): void {
   }
 
   const agents = collectAgents({ captureLines: 12 });
+  const busy = agents.filter((agent) => agent.state === "busy").length;
+  const idle = agents.filter((agent) => agent.state === "idle").length;
+  const reapHint = idle > 0 ? `run herdctl reap --dry-run to review ${idle} idle session(s)` : null;
   const report = {
     tmux: tmuxVersion(),
     omp: commandVersion("omp"),
     bun: Bun.version,
     agents: agents.length,
-    busy: agents.filter((agent) => agent.state === "busy").length,
-    idle: agents.filter((agent) => agent.state === "idle").length,
+    busy,
+    idle,
+    idleSessions: idle,
+    reapHint,
     panes: agents.map((agent) => ({ name: agent.name, state: agent.state, dir: agent.dir })),
   };
 
@@ -1717,6 +1821,7 @@ function cmdDoctor(argv: string[]): void {
   console.log(`omp:  ${report.omp}`);
   console.log(`bun:  ${report.bun}`);
   console.log(`agents: ${report.agents} (${report.busy} busy, ${report.idle} idle)`);
+  console.log(`idle sessions: ${report.idleSessions}${report.reapHint ? `; ${report.reapHint}` : ""}`);
   for (const pane of report.panes) {
     console.log(`  ${pane.name.padEnd(14)} ${pane.state.padEnd(7)} ${shortHome(pane.dir)}`);
   }
@@ -1763,6 +1868,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "spawn":
       cmdSpawn(rest);
+      return;
+    case "reap":
+      cmdReap(rest);
       return;
     case "ship":
       cmdShip(rest);

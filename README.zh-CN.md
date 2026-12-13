@@ -133,6 +133,34 @@ herdctl spawn pvz \
 
 `--brief` 会发送一段紧凑提示，让 omp 去读取并执行该文件，这样 brief 留在磁盘上，而不是进入父 agent 的上下文。`--group` 把窗口加到已有的 tmux 会话（不存在则创建）。不带 `--group` 时，会创建一个以 agent 命名的新会话。
 
+### 一次性 worker 与会话回收
+
+交互式会话是默认形态，永远不会自行关闭。委派的一次性任务应使用 `--ephemeral`：
+
+```bash
+herdctl spawn worker --dir ../project --brief BRIEF.md \
+  --hook "$PWD/hooks/herdctl-idle.ts" --ephemeral
+```
+
+ephemeral spawn 会注入 `HERD_AUTO_EXIT=1` 和 `HERD_AGENT_NAME`，并在
+`${HERD_STATE_DIR:-...}/sessions/<name>.json` 写入标记。空闲钩子看到终止态
+`agent_end` 后删除标记，并在 100 ms 后退出 omp。该会话以单条命令启动，因此
+tmux 会自动移除它，不留下 idle 窗格。`--ephemeral` 不能与 `--group` 组合。
+
+对已存在或手动启动的会话：
+
+```bash
+herdctl reap --dry-run                 # 会关闭哪些？
+herdctl reap --idle-minutes 30         # 关闭空闲 30 分钟以上的会话
+herdctl reap --keep hcr,pvz            # 永不触碰这些
+herdctl reap --json
+```
+
+`reap` 只关闭 omp 窗格空闲时间达到阈值、且只有一个窗口的会话。它永不关闭当前
+会话，跳过 `--keep` 名称和多窗口会话（后者会带走无关 agent），单个
+`kill-session` 失败也不会中断其余操作。编排器必须使用 `spawn --ephemeral`
+（或默认使用它的 `herdctl task run`），不能依赖有人记得执行 `reap`。
+
 ## 命令
 
 | 命令 | 用途 |
@@ -145,13 +173,14 @@ herdctl spawn pvz \
 | `watch` | 只打印状态迁移；可选 JSONL 日志。 |
 | `notify` | 批量处理空闲迁移，把紧凑通知注入空闲目标窗格，或运行钩子。 |
 | `hook` | 安装/查看/卸载 tmux `pane-title-changed` 空闲钩子。 |
-| `spawn` | 在新的 tmux 会话或窗口中分离启动 omp。`--hook` 加载一个 omp 钩子。 |
+| `spawn` | 在新的 tmux 会话或窗口中分离启动 omp。`--hook` 加载一个 omp 钩子；`--ephemeral` 在最后一轮后自行关闭。 |
+| `reap` | 关闭空闲的单窗口 omp 会话。`--dry-run`、`--idle-minutes`、`--keep`、`--json`；永不关闭当前会话。 |
 | `ship` | 发布项目：补齐 LICENSE/README/.gitignore，git init/commit，GitHub create/push。 |
 | `pages` | 添加/提交/推送 `.github/workflows/pages.yml`，并以 `build_type=workflow` 启用 Pages。 |
 | `reflect` | 只读的费用、钩子/spool、通知与发布报告，附有基于证据的建议。 |
 | `prefs` | 列出/读取/设置/删除/编辑持久偏好；写入是原子的。 |
 | `instructions` | 只读的全新会话引导：原则、偏好、关键命令。 |
-| `doctor` | 检查 tmux/omp/bun 并统计活跃 agent。 |
+| `doctor` | 检查 tmux/omp/bun，统计活跃 agent 与 idle 会话，并提示 `reap`。 |
 
 ### 选择器
 

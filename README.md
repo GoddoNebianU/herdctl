@@ -150,6 +150,38 @@ the brief stays on disk instead of in the parent agent's context. `--group`
 adds a window to an existing tmux session (or creates it). Without `--group`,
 a new session named after the agent is created.
 
+### One-shot workers and reaping
+
+Interactive sessions are the default and never close themselves. Delegated
+one-shot work should use `--ephemeral`:
+
+```bash
+herdctl spawn worker --dir ../project --brief BRIEF.md \
+  --hook "$PWD/hooks/herdctl-idle.ts" --ephemeral
+```
+
+Ephemeral spawn injects `HERD_AUTO_EXIT=1` and `HERD_AGENT_NAME` and writes a
+marker under `${HERD_STATE_DIR:-...}/sessions/<name>.json`. When the idle hook
+sees a terminal `agent_end`, it removes the marker and exits omp after 100 ms.
+The session runs a single command, so tmux removes it; no idle pane is left
+behind. `--ephemeral` cannot be combined with `--group`.
+
+For sessions that already exist or were started interactively:
+
+```bash
+herdctl reap --dry-run                 # what would close?
+herdctl reap --idle-minutes 30         # close sessions idle for 30m+
+herdctl reap --keep hcr,pvz            # never touch these
+herdctl reap --json
+```
+
+`reap` only closes single-window sessions whose omp pane is idle for the given
+threshold. It never closes the current session, skips `--keep` names and
+multi-window sessions (which would take unrelated agents with them), and keeps
+going when one `kill-session` fails. Orchestrators must use
+`spawn --ephemeral` (or `herdctl task run`, which defaults to it) instead of
+relying on someone remembering to run `reap`.
+
 ## Commands
 
 | Command | Purpose |
@@ -162,13 +194,14 @@ a new session named after the agent is created.
 | `watch` | Print state transitions only; optional JSONL log. |
 | `notify` | Batch idle transitions and inject a compact notice into an idle target pane, or run a hook. |
 | `hook` | Install/status/uninstall the tmux `pane-title-changed` idle hook. |
-| `spawn` | Start omp detached in a new tmux session or window. `--hook` loads an omp hook. |
+| `spawn` | Start omp detached in a new tmux session or window. `--hook` loads an omp hook; `--ephemeral` closes itself after the final turn. |
+| `reap` | Close idle single-window omp sessions. `--dry-run`, `--idle-minutes`, `--keep`, `--json`; never closes the current session. |
 | `ship` | Publish a project: missing LICENSE/README/.gitignore, git init/commit, GitHub create/push. |
 | `pages` | Add/commit/push `.github/workflows/pages.yml` and enable Pages with `build_type=workflow`. |
 | `reflect` | Read-only cost, hook/spool, notify, and shipping report with evidence-based suggestions. |
 | `prefs` | List/get/set/unset/edit persisted preferences with atomic writes. |
 | `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
-| `doctor` | Check tmux/omp/bun and count live agents. |
+| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. |
 
 ### Selectors
 

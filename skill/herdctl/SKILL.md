@@ -130,6 +130,34 @@ herdctl spawn worker --dir ../project --brief BRIEF.md \
   --hook "$PWD/hooks/herdctl-idle.ts"
 ```
 
+### One-shot work must be ephemeral
+
+Interactive sessions do not close themselves. For delegated work that ends
+when the task ends, pass `--ephemeral`:
+
+```bash
+herdctl spawn worker --dir ../project --brief BRIEF.md \
+  --hook "$PWD/hooks/herdctl-idle.ts" --ephemeral
+```
+
+It sets `HERD_AUTO_EXIT=1` and `HERD_AGENT_NAME`, writes a session marker, and
+the idle hook exits omp after the terminal turn, so the single-command tmux
+session disappears. `--ephemeral` cannot be combined with `--group`. When you
+dispatch through `herdctl task run`, that path already defaults to ephemeral.
+
+Close legacy or manually started idle sessions with:
+
+```bash
+herdctl reap --dry-run
+herdctl reap --idle-minutes 30 --keep reviewer
+herdctl reap --json
+```
+
+`reap` never closes the current session and skips multi-window sessions and
+`--keep` names. Do not rely on reap for work you spawn: an orchestrator must
+use `spawn --ephemeral` or `task run`, not a note to clean up later. `doctor`
+prints the idle-session count and points at `reap` when any remain.
+
 ## Preferences
 
 `herdctl prefs` is the durable policy store at
