@@ -1,5 +1,7 @@
 # herdctl
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 ![ci](https://github.com/GoddoNebianU/herdctl/actions/workflows/ci.yml/badge.svg)
 
 Token-frugal orchestration for [omp](https://omp.sh) agents running in tmux.
