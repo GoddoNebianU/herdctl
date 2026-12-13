@@ -1,7 +1,8 @@
 import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HerdError } from "./errors";
-import { hasSession, newSession, newWindow, shellQuote } from "./tmux";
+import { buildSpawnCommand, writeSessionMarker } from "./session";
+import { hasSession, newSession, newWindow, tmux } from "./tmux";
 
 export interface SpawnOptions {
   name: string;
@@ -13,6 +14,7 @@ export interface SpawnOptions {
   model?: string;
   hook?: string;
   autoApprove?: boolean;
+  ephemeral?: boolean;
 }
 
 export interface SpawnResult {
@@ -21,6 +23,8 @@ export interface SpawnResult {
   dir: string;
   prompt: string;
   command: string;
+  ephemeral: boolean;
+  marker?: string;
 }
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
@@ -41,6 +45,10 @@ export function spawnAgent(options: SpawnOptions): SpawnResult {
   if (!options.prompt && !options.brief) {
     throw new HerdError("spawn needs --brief FILE or --prompt TEXT");
   }
+  const ephemeral = options.ephemeral === true;
+  if (ephemeral && options.group) {
+    throw new HerdError("--ephemeral cannot be combined with --group; the session would outlive the worker");
+  }
 
   let prompt: string;
   if (options.brief) {
@@ -51,16 +59,20 @@ export function spawnAgent(options: SpawnOptions): SpawnResult {
     prompt = options.prompt!;
   }
 
-  const commandParts = ["omp"];
-  if (options.autoApprove !== false) commandParts.push("--auto-approve");
-  if (options.model) commandParts.push("--model", shellQuote(options.model));
+  let hookPath: string | undefined;
   if (options.hook) {
-    const hookPath = resolve(options.hook);
+    hookPath = resolve(options.hook);
     if (!existsSync(hookPath)) throw new HerdError(`hook not found: ${hookPath}`);
-    commandParts.push("--hook", shellQuote(hookPath));
   }
-  commandParts.push(shellQuote(prompt));
-  const command = commandParts.join(" ");
+
+  const command = buildSpawnCommand({
+    prompt,
+    autoApprove: options.autoApprove !== false,
+    model: options.model,
+    hook: hookPath,
+    ephemeral,
+    agentName: ephemeral ? name : undefined,
+  });
 
   const windowName = options.windowName ?? name;
   let target: string;
@@ -75,5 +87,22 @@ export function spawnAgent(options: SpawnOptions): SpawnResult {
     target = newSession(name, dir, command, windowName);
   }
 
-  return { name, target, dir, prompt, command };
+  let marker: string | undefined;
+  if (ephemeral) {
+    try {
+      marker = writeSessionMarker({
+        name,
+        dir,
+        prompt,
+        target,
+        ephemeral: true,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      tmux(["kill-session", "-t", `=${name}`]);
+      throw error;
+    }
+  }
+
+  return { name, target, dir, prompt, command, ephemeral, marker };
 }

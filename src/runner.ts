@@ -11,6 +11,7 @@ import {
   type PlanNode,
   type PlanStatus,
 } from "./plan";
+import { removeSessionMarker } from "./session";
 import { spawnAgent } from "./spawn";
 import {
   applyState,
@@ -203,6 +204,7 @@ function defaultSpawn(
     dir: context.dir,
     brief: context.briefPath,
     autoApprove: true,
+    ephemeral: true,
   });
   return Promise.resolve({ session: context.session, target: result.target });
 }
@@ -260,6 +262,7 @@ function resolveDeps(overrides: Partial<RunnerDeps> | undefined): RunnerDeps {
       overrides?.killSession ??
       ((session: string) => {
         tmux(["kill-session", "-t", session]);
+        removeSessionMarker(session);
       }),
     waitIdle: overrides?.waitIdle ?? defaultWaitIdle,
     runCheck: overrides?.runCheck ?? defaultRunCheck,
@@ -529,6 +532,14 @@ interface NodeResult {
   attempts: number;
 }
 
+function closeSession(deps: RunnerDeps, session: string): void {
+  try {
+    deps.killSession(session);
+  } catch {
+    // session may already be gone (ephemeral workers exit on their own)
+  }
+}
+
 async function runNode(
   plan: Plan,
   node: PlanNode,
@@ -640,6 +651,7 @@ async function runNode(
       stored.lastError = `gate ${node.gate} requires an independent verifier or human; use task mark`;
       stored.endedAt = iso(deps.now());
       writeState(statePath, state);
+      closeSession(deps, session);
       releaseLock(lock);
       return { id: node.id, status, attempts: stored.attempts };
     }
@@ -648,6 +660,7 @@ async function runNode(
     stored.endedAt = iso(deps.now());
     stored.lastError = null;
     writeState(statePath, state);
+    closeSession(deps, session);
     releaseLock(lock);
     return { id: node.id, status: "done", attempts: stored.attempts };
   } catch (error) {
