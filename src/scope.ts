@@ -1,0 +1,153 @@
+const GLOB_CHARS = /[*?]/;
+
+export interface ScopePattern {
+  raw: string;
+  segments: string[];
+  tail: boolean;
+}
+
+function trimSlashes(value: string): string {
+  let result = value.replace(/\/+/g, "/");
+  while (result.startsWith("./")) result = result.slice(2);
+  if (result.length === 0) return ".";
+  if (result.length > 1) result = result.replace(/\/+$/, "");
+  return result;
+}
+
+export function normalizeScope(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  if (/^\.\/+$/.test(trimmed)) return ".";
+  return trimSlashes(trimmed);
+}
+
+export function parseScope(raw: string): ScopePattern | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const trailingSlash = /\/+$/.test(trimmed);
+  const normalized = normalizeScope(trimmed);
+  if (normalized === ".") return { raw: trimmed, segments: [], tail: true };
+  const segments = normalized.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 0) return null;
+  return { raw: trimmed, segments, tail: trailingSlash };
+}
+
+function restIsDoubleStar(segments: string[], index: number): boolean {
+  for (let cursor = index; cursor < segments.length; cursor += 1) {
+    if (segments[cursor] !== "**") return false;
+  }
+  return true;
+}
+
+function pathOverlap(
+  left: ScopePattern,
+  leftIndex: number,
+  right: ScopePattern,
+  rightIndex: number,
+  memo: Map<string, boolean>,
+): boolean {
+  const key = `${leftIndex}:${rightIndex}`;
+  const cached = memo.get(key);
+  if (cached !== undefined) return cached;
+
+  const leftDone = leftIndex >= left.segments.length;
+  const rightDone = rightIndex >= right.segments.length;
+  let result: boolean;
+
+  if (leftDone && rightDone) {
+    result = true;
+  } else if (leftDone) {
+    result = left.tail || restIsDoubleStar(right.segments, rightIndex);
+  } else if (rightDone) {
+    result = right.tail || restIsDoubleStar(left.segments, leftIndex);
+  } else {
+    const leftSegment = left.segments[leftIndex]!;
+    const rightSegment = right.segments[rightIndex]!;
+    if (leftSegment === "**") {
+      result =
+        pathOverlap(left, leftIndex + 1, right, rightIndex, memo) ||
+        pathOverlap(left, leftIndex, right, rightIndex + 1, memo);
+    } else if (rightSegment === "**") {
+      result =
+        pathOverlap(left, leftIndex, right, rightIndex + 1, memo) ||
+        pathOverlap(left, leftIndex + 1, right, rightIndex, memo);
+    } else {
+      result =
+        segmentsOverlap(leftSegment, rightSegment) &&
+        pathOverlap(left, leftIndex + 1, right, rightIndex + 1, memo);
+    }
+  }
+
+  memo.set(key, result);
+  return result;
+}
+
+function restIsStars(value: string, index: number): boolean {
+  for (let cursor = index; cursor < value.length; cursor += 1) {
+    if (value[cursor] !== "*") return false;
+  }
+  return true;
+}
+
+function segmentsOverlap(left: string, right: string): boolean {
+  const memo = new Map<string, boolean>();
+
+  const walk = (leftIndex: number, rightIndex: number): boolean => {
+    const key = `${leftIndex}:${rightIndex}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    const leftDone = leftIndex >= left.length;
+    const rightDone = rightIndex >= right.length;
+    let result: boolean;
+
+    if (leftDone && rightDone) {
+      result = true;
+    } else if (leftDone) {
+      result = restIsStars(right, rightIndex);
+    } else if (rightDone) {
+      result = restIsStars(left, leftIndex);
+    } else {
+      const leftChar = left[leftIndex]!;
+      const rightChar = right[rightIndex]!;
+      if (leftChar === "*" && walk(leftIndex + 1, rightIndex)) {
+        result = true;
+      } else if (rightChar === "*" && walk(leftIndex, rightIndex + 1)) {
+        result = true;
+      } else if (leftChar === "*" && rightChar === "*") {
+        result = false;
+      } else {
+        const compatible =
+          leftChar === "*" ||
+          rightChar === "*" ||
+          leftChar === "?" ||
+          rightChar === "?" ||
+          leftChar === rightChar;
+        if (!compatible) {
+          result = false;
+        } else {
+          const nextLeft = leftChar === "*" ? leftIndex : leftIndex + 1;
+          const nextRight = rightChar === "*" ? rightIndex : rightIndex + 1;
+          result = walk(nextLeft, nextRight);
+        }
+      }
+    }
+
+    memo.set(key, result);
+    return result;
+  };
+
+  return walk(0, 0);
+}
+
+/**
+ * True when two write scopes can name the same path. Glob syntax is limited to
+ * `*` (within a segment), `**` (whole segments) and `?`. An entry ending in `/`
+ * is a directory prefix; every other entry names one exact path.
+ */
+export function scopesOverlap(left: string, right: string): boolean {
+  const leftPattern = parseScope(left);
+  const rightPattern = parseScope(right);
+  if (!leftPattern || !rightPattern) return false;
+  return pathOverlap(leftPattern, 0, rightPattern, 0, new Map());
+}

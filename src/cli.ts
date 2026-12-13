@@ -45,6 +45,19 @@ import {
   inspectSpool,
 } from "./reflect";
 import { buildInstructions, formatInstructions } from "./instructions";
+import {
+  defaultPlanPath,
+  dependentsOf,
+  evaluatePlan,
+  loadPlan,
+  nodeToJson,
+  planLevels,
+  type EvaluationState,
+  type LoadedPlan,
+  type Plan,
+  type PlanEvaluation,
+  type PlanStatus,
+} from "./plan";
 import { runPages, type PagesAction, type PagesResult, type WorkflowAction } from "./pages";
 import {
   editPreferences,
@@ -80,6 +93,8 @@ Commands:
   reflect [agent...]      Read-only cost/hook/shipping report with suggestions
   prefs [action]          Show or edit persisted preferences
   instructions            Bootstrap a fresh orchestrator session
+  plan validate|graph     Validate a task plan or print its dependency graph
+  task next|list|show     Read-only dispatch readiness for a task plan
   doctor                  Check tmux/omp/bun and count agents
 
 Agent selectors: session name, session:window, pane id (%12), window name,
@@ -224,6 +239,24 @@ const INSTRUCTIONS_HELP = `Usage: herdctl instructions [--json] [--path PATH]
 Print a compact bootstrap for a fresh orchestrator: delegation and evolution
 principles, current preferences, and the key herdctl commands. Read-only; no
 model calls and no mutations.`;
+
+const PLAN_HELP = `Usage: herdctl plan validate|graph [--file PATH] [--json] [--mermaid]
+
+validate  Parse the plan, then check schema, dependencies, cycles and write
+          conflicts. Prints warnings for unverifiable done nodes.
+graph     Group nodes by topological level. --mermaid prints a Mermaid diagram.
+
+The default plan is .herd/plan.json. P0 is read-only: it never spawns or runs
+a node. Exit 0 means valid; exit 1 means invalid or a usage error.`;
+
+const TASK_HELP = `Usage: herdctl task next|list|show <id> [--file PATH] [--json]
+
+next   Nodes whose dependencies are done and that may be dispatched now
+list   Every node with its stored status and derived readiness
+show   One node contract, direct dependents and readiness reason
+
+Readiness is computed from the plan file and never writes it. One writer per
+worktree is enforced: a second write node waits for the first.`;
 
 function printHelp(): void {
   console.log(HELP);
@@ -1356,6 +1389,295 @@ function cmdInstructions(argv: string[]): void {
   console.log(formatInstructions(report));
 }
 
+function requirePlan(loaded: LoadedPlan): Plan {
+  if (!loaded.validation.plan) {
+    const details = loaded.validation.errors.map((issue) => `  - ${issue.message}`).join("\n");
+    throw new HerdError(`plan ${loaded.path} is invalid:\n${details}`);
+  }
+  return loaded.validation.plan;
+}
+
+function planState(state: EvaluationState | PlanStatus, width = 8): string {
+  const label = state.padEnd(width);
+  if (state === "ready") return color.green(label);
+  if (state === "running" || state === "waiting") return color.yellow(label);
+  if (state === "blocked" || state === "failed") return color.red(label);
+  return color.dim(label);
+}
+
+function formatPlanGraph(plan: Plan, file: string): string {
+  const levels = planLevels(plan);
+  const lines = [
+    `plan "${plan.project}": ${plan.nodes.length} node(s), ${levels.length} level(s)`,
+    `file: ${shortHome(file)}`,
+  ];
+  levels.forEach((nodes, index) => {
+    lines.push(`level ${index}`);
+    for (const node of nodes) {
+      lines.push(
+        `  ${node.id.padEnd(18)} ${node.role.padEnd(10)} ${planState(node.status, 7)} ${node.title}`,
+      );
+    }
+  });
+  return lines.join("\n");
+}
+
+function formatPlanMermaid(plan: Plan): string {
+  const ids = new Map(plan.nodes.map((node, index) => [node.id, `n${index}`]));
+  const lines = ["graph TD"];
+  for (const node of plan.nodes) {
+    const title = node.title.replace(/[\r\n]+/g, " ").replace(/"/g, "'");
+    lines.push(`  ${ids.get(node.id)!}["${node.id}: ${title} (${node.status})"]`);
+  }
+  for (const node of plan.nodes) {
+    const to = ids.get(node.id)!;
+    for (const need of node.needs) {
+      const from = ids.get(need);
+      if (from) lines.push(`  ${from} --> ${to}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function stateCounts(evaluation: PlanEvaluation): string {
+  const order: EvaluationState[] = [
+    "ready",
+    "running",
+    "waiting",
+    "blocked",
+    "failed",
+    "skipped",
+    "done",
+  ];
+  const counts = new Map<EvaluationState, number>();
+  for (const entry of evaluation.nodes) {
+    counts.set(entry.state, (counts.get(entry.state) ?? 0) + 1);
+  }
+  return order
+    .filter((state) => (counts.get(state) ?? 0) > 0)
+    .map((state) => `${state} ${counts.get(state)}`)
+    .join(", ");
+}
+
+function cmdPlan(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    file: { type: "value", alias: "f" },
+    json: { type: "bool" },
+    mermaid: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help || parsed.positionals.length === 0) {
+    console.log(PLAN_HELP);
+    return;
+  }
+
+  const action = parsed.positionals[0]!;
+  if (parsed.positionals.length > 1) {
+    throw new HerdError(`plan ${action} takes no arguments`);
+  }
+  const path = stringFlag(parsed.flags, "file") ?? defaultPlanPath();
+
+  if (action === "validate") {
+    if (parsed.flags.mermaid) throw new HerdError("--mermaid is only valid for plan graph");
+    const loaded = loadPlan(path);
+    const { validation } = loaded;
+    const ok = validation.errors.length === 0 && validation.plan !== null;
+
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify(
+          {
+            ok,
+            file: loaded.path,
+            project: validation.plan?.project ?? null,
+            nodes: validation.plan?.nodes.length ?? 0,
+            errors: validation.errors,
+            warnings: validation.warnings,
+          },
+          null,
+          2,
+        ),
+      );
+      if (!ok) process.exitCode = 1;
+      return;
+    }
+
+    if (!ok) {
+      for (const issue of validation.errors) console.error(`error: ${issue.message}`);
+      for (const issue of validation.warnings) console.error(`warning: ${issue.message}`);
+      console.error(`plan invalid: ${validation.errors.length} error(s)`);
+      process.exitCode = 1;
+      return;
+    }
+
+    const plan = validation.plan!;
+    console.log(`ok: ${plan.nodes.length} node(s), project "${plan.project}"`);
+    for (const issue of validation.warnings) console.log(`warning: ${issue.message}`);
+    console.log(`file: ${shortHome(loaded.path)}`);
+    return;
+  }
+
+  if (action === "graph") {
+    if (parsed.flags.json) throw new HerdError("--json is not supported for plan graph");
+    const loaded = loadPlan(path);
+    const plan = requirePlan(loaded);
+    console.log(
+      parsed.flags.mermaid ? formatPlanMermaid(plan) : formatPlanGraph(plan, loaded.path),
+    );
+    return;
+  }
+
+  throw new HerdError(`unknown plan action "${action}"; use validate or graph`);
+}
+
+function cmdTask(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    file: { type: "value", alias: "f" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help || parsed.positionals.length === 0) {
+    console.log(TASK_HELP);
+    return;
+  }
+
+  const action = parsed.positionals[0]!;
+  if (!["next", "list", "show"].includes(action)) {
+    if (action === "mark") {
+      throw new HerdError(
+        "task mark lands with P1; P0 only validates and computes readiness from the plan file",
+      );
+    }
+    throw new HerdError(`unknown task action "${action}"; use next, list or show`);
+  }
+  const path = stringFlag(parsed.flags, "file") ?? defaultPlanPath();
+  const loaded = loadPlan(path);
+  const plan = requirePlan(loaded);
+  const evaluation = evaluatePlan(plan);
+
+  if (action === "next") {
+    if (parsed.positionals.length > 1) throw new HerdError("task next takes no arguments");
+    const ready = evaluation.ready;
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify(
+          ready.map((node) => ({ ...nodeToJson(node), state: "ready" })),
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (ready.length === 0) {
+      console.log(`no ready nodes (${stateCounts(evaluation)})`);
+      return;
+    }
+    const rows = [
+      ["ID", "ROLE", "GATE", "WORKTREE", "TITLE"],
+      ...ready.map((node) => [node.id, node.role, node.gate, node.worktree, node.title]),
+    ];
+    console.log(`ready: ${ready.length}`);
+    console.log(renderTable(rows));
+    return;
+  }
+
+  if (action === "list") {
+    if (parsed.positionals.length > 1) throw new HerdError("task list takes no arguments");
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify(
+          {
+            project: plan.project,
+            file: loaded.path,
+            nodes: evaluation.nodes.map((entry) => ({
+              ...nodeToJson(entry.node),
+              state: entry.state,
+              reason: entry.reason,
+            })),
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    const rows = [
+      ["ID", "STATE", "ROLE", "GATE", "NEEDS", "WORKTREE", "TITLE"],
+      ...evaluation.nodes.map((entry) => [
+        entry.node.id,
+        entry.state.padEnd(8),
+        entry.node.role,
+        entry.node.gate,
+        entry.node.needs.join(",") || "-",
+        entry.node.worktree,
+        entry.node.title,
+      ]),
+    ];
+    console.log(renderTable(rows));
+    return;
+  }
+
+  if (action === "show") {
+    const id = parsed.positionals[1];
+    if (!id || parsed.positionals.length > 2) {
+      throw new HerdError("task show needs exactly one node id");
+    }
+    const entry = evaluation.nodes.find((candidate) => candidate.node.id === id);
+    if (!entry) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
+    const node = entry.node;
+    const dependents = dependentsOf(plan, node.id);
+
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify(
+          {
+            ...nodeToJson(node),
+            state: entry.state,
+            reason: entry.reason,
+            dependents,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    const lines = [
+      `id: ${node.id}`,
+      `title: ${node.title}`,
+      `role: ${node.role}  status: ${node.status}  state: ${planState(entry.state, 0)}`,
+    ];
+    if (entry.reason) lines.push(`reason: ${entry.reason}`);
+    lines.push(`worktree: ${node.worktree}  branch: ${node.branch ?? "-"}`);
+    lines.push(
+      `gate: ${node.gate}  on_fail: ${node.onFail}  parallel_group: ${node.parallelGroup ?? "-"}`,
+    );
+    lines.push(`needs: ${node.needs.join(", ") || "-"}`);
+    lines.push(`dependents: ${dependents.join(", ") || "-"}`);
+    lines.push(`write_scope: ${node.writeScope.join(", ") || "-"}`);
+    lines.push(`read_scope: ${node.readScope.join(", ") || "-"}`);
+    lines.push(`artifacts: ${node.artifacts.join(", ") || "-"}`);
+    if (node.checks.length === 0) {
+      lines.push("checks: -");
+    } else {
+      lines.push("checks:");
+      for (const check of node.checks) {
+        lines.push(`  - ${check.name ? `${check.name}: ` : ""}${check.run}`);
+      }
+    }
+    const budget = [
+      node.budget.maxTurns === undefined ? null : `turns=${node.budget.maxTurns}`,
+      node.budget.maxMinutes === undefined ? null : `minutes=${node.budget.maxMinutes}`,
+      node.budget.maxTokens === undefined ? null : `tokens=${node.budget.maxTokens}`,
+      `stop_after=${node.budget.stopAfter ?? 1}`,
+    ].filter((part): part is string => part !== null);
+    lines.push(`budget: ${budget.join(" ")}`);
+    console.log(lines.join("\n"));
+    return;
+  }
+}
+
 function commandVersion(command: string): string {
   const result = Bun.spawnSync([command, "--version"], { stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) return "unavailable";
@@ -1452,6 +1774,12 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "instructions":
       cmdInstructions(rest);
+      return;
+    case "plan":
+      cmdPlan(rest);
+      return;
+    case "task":
+      cmdTask(rest);
       return;
     case "doctor":
       cmdDoctor(rest);
