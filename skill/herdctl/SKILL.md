@@ -143,7 +143,9 @@ herdctl spawn worker --dir ../project --brief BRIEF.md \
 It sets `HERD_AUTO_EXIT=1` and `HERD_AGENT_NAME`, writes a session marker, and
 the idle hook exits omp after the terminal turn, so the single-command tmux
 session disappears. `--ephemeral` cannot be combined with `--group`. When you
-dispatch through `herdctl task run`, that path already defaults to ephemeral.
+dispatch through `herdctl task run`, that path already defaults to ephemeral
+and also kills the node session (removing its marker) after `done`, `failed`,
+`blocked`, or a `max_minutes` timeout, so it does not depend on the hook.
 
 Close legacy or manually started idle sessions with:
 

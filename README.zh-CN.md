@@ -194,6 +194,9 @@ herdctl task next --file examples/plan.json
 herdctl task run --file examples/plan.json --dry-run   # 只打印下一步动作
 herdctl task run --file examples/plan.json             # worktree、spawn、checks、状态
 herdctl task status --file examples/plan.json
+
+# 两个节点、秒级 checks：produce 写 demo/a.txt，consume 依赖它
+herdctl task run --file examples/two-node-plan.json --dry-run
 ```
 
 `task run` 为每个节点创建或复用 worktree，在稳定的 tmux 会话
@@ -206,6 +209,12 @@ checks 并写证据，不改变状态；`task mark <id> <status>` 是人工覆�
 `locks/`、`runs/`，不会写进仓库。退出码：0 成功，1 用法/校验错误，2 有节点
 失败，3 阻塞或锁冲突。`--max-parallel N` 让不同 worktree 并行；同一个
 worktree 始终单写者。计划变更后可用 `--reset-state` 丢弃旧状态。
+
+runner 启动的节点都是一次性会话（`HERD_AUTO_EXIT=1`，并在
+`state-root/sessions/` 写 marker）。节点 `done`、`failed`、`blocked` 或
+`max_minutes` 超时后，runner 会关闭该会话并删除 marker，因此即使没有加载空闲
+钩子，计划结束后也不会留下 idle 的 `hctl-*` 会话。`reap` 只兜底手工启动或旧
+版本留下的会话。
 
 ### 选择器
 

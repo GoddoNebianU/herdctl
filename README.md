@@ -216,6 +216,9 @@ herdctl task next --file examples/plan.json
 herdctl task run --file examples/plan.json --dry-run   # print the next actions
 herdctl task run --file examples/plan.json             # worktree, spawn, checks, state
 herdctl task status --file examples/plan.json
+
+# Two nodes, checks in seconds: produce writes demo/a.txt, consume needs it
+herdctl task run --file examples/two-node-plan.json --dry-run
 ```
 
 `task run` creates or reuses each node's worktree, spawns omp in a stable tmux
@@ -230,6 +233,13 @@ the orchestration state root (`state/`, `locks/`, `runs/`), never in the repo.
 Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked or lock
 conflict. `--max-parallel N` parallelizes different worktrees; one worktree is
 always single-writer. `--reset-state` discards state after a plan change.
+
+Runner-started nodes are ephemeral (`HERD_AUTO_EXIT=1` plus a session marker
+under `state-root/sessions/`). The runner kills each node's session after
+`done`, `failed`, `blocked`, or a `max_minutes` timeout and removes its marker,
+so a finished plan leaves no idle `hctl-*` session behind even without the idle
+hook. `reap` remains the fallback for sessions started by hand or by older
+versions.
 
 ### Selectors
 

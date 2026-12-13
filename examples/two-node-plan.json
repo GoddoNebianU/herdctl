@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "project": "herdctl two-node demo",
+  "defaults": {
+    "role": "implement",
+    "gate": "auto",
+    "worktree": ".",
+    "on_fail": "block",
+    "budget": { "max_minutes": 5, "max_turns": 12 }
+  },
+  "nodes": [
+    {
+      "id": "produce",
+      "title": "Write demo/a.txt with the handoff line",
+      "write_scope": ["demo/"],
+      "artifacts": ["demo/a.txt"],
+      "checks": [
+        { "name": "a-exists", "run": "test -f demo/a.txt" },
+        { "name": "a-content", "run": "grep -q from-node-a demo/a.txt" }
+      ]
+    },
+    {
+      "id": "consume",
+      "title": "Read demo/a.txt and write demo/b.txt",
+      "needs": ["produce"],
+      "read_scope": ["demo/"],
+      "write_scope": ["demo/b.txt"],
+      "artifacts": ["demo/b.txt"],
+      "checks": [
+        { "name": "a-readable", "run": "grep -q from-node-a demo/a.txt" },
+        { "name": "b-exists", "run": "test -f demo/b.txt" }
+      ]
+    }
+  ]
+}

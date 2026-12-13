@@ -218,7 +218,7 @@ function defaultWaitIdle(
     if (timeoutMs <= 0) return "timeout" as const;
     let agent;
     try {
-      agent = collectAgents({ query: [target] })[0];
+      agent = collectAgents({ query: [session] })[0] ?? collectAgents({ query: [target] })[0];
     } catch {
       return "timeout" as const;
     }

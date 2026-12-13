@@ -1,6 +1,6 @@
 # 任务委派器（Task Dispatcher）设计
 
-> 状态：P0 与 P1 已实现（P1 在 `runtime` 分支）；P2-P3 仍是设计。
+> 状态：P0、P1 与一次性会话生命周期已在 `main` 实现；P2-P3 仍是设计。
 > 关系：`PLUGIN-DESIGN.md` 讨论插件边界；本文把“委派”从散文 brief 变成可校验、可调度的任务图。
 > 原则：无守护进程（no daemon）、状态落盘、模型不持有 DAG、插件只做接口。
 
@@ -417,6 +417,8 @@ herdctl task status [--json]
 
 `task run` 是一次性命令，不是 daemon：读取/初始化状态，取 ready 节点，按 worktree 锁与 `--max-parallel` 选批，建/复用 worktree，写 brief，spawn tmux omp，等 idle，跑 checks 与 artifacts，全绿才 `done`，然后继续下一批。会话名稳定为 `hctl-<project-slug>-<node>`。
 
+runner 通过 `spawnAgent({ ephemeral: true })` 启动节点：命令带 `HERD_AUTO_EXIT=1` 和 `HERD_AGENT_NAME`，并在 `<root>/sessions/<session>.json` 写 marker。加载了 `hooks/herdctl-idle.ts` 的 worker 在终止回合自行退出，单命令 tmux 会话随之消失。runner 不依赖这个钩子：节点 `done`、`failed`、`blocked` 或超时后都会调用 `kill-session` 并删除 marker，作为双保险。因此失败/超时不会留下 idle session，下一批不会撞上旧的 `hctl-*` 会话。`reap` 只兜底手工或旧会话，不参与 `task run` 的正常生命周期。
+
 - `--max-parallel` 默认 1；同一 worktree 永不并行。`--stop-after N` 在完成 N 个节点尝试后停止。
 - `--dry-run` 只打印将建/复用的 worktree、会话、brief 和 checks；不写状态、不建 worktree、不 spawn。
 - `--reset-state` 丢弃现有状态（含 attempts/checks），用于计划变更后重新开始。
@@ -554,7 +556,7 @@ On success: call herd_report with check results; do not claim done yourself.
 | 阶段 | 范围 | 验收 |
 |---|---|---|
 | **P0（已实现）** | schema 类型/解析/校验、写冲突、环、就绪计算、`plan validate|graph`、`task next|list|show`、示例计划、单测/CLI 测试 | `bun test` 全绿；`tsc --noEmit` 全绿；`bun run build` 成功；带环计划退出 1；示例计划可校验；`task next --json` 只返回 ready 节点。 |
-| **P1 执行（已实现）** | `task run/verify/report/mark/logs/status`、状态 overlay、原子写/锁、check runner、worktree 创建、每节点 brief、失败报告、预算超时 | `bun test`/`tsc`/`build` 全绿；两节点串行自动推进；checks 失败节点不能 `done`；失败报告含日志路径；损坏状态可恢复；stale lock 可回收；保留 worktree。 |
+| **P1 执行（已实现）** | `task run/verify/report/mark/logs/status`、状态 overlay、原子写/锁、check runner、worktree 创建、每节点 brief、失败报告、预算超时、ephemeral 会话生命周期 | `bun test`/`tsc`/`build` 全绿；两节点串行自动推进（`examples/two-node-plan.json`）；checks 失败节点不能 `done`；失败报告含日志路径；节点结束（含超时）后无残留 session 或 marker；损坏状态可恢复；stale lock 可回收；保留 worktree。 |
 | **P2 插件** | `herd_plan`/`next`/`report`/`verify`、`session_start` 注入、写 guard、预算上报 | 真实 omp 会话能看到工具；契约块包含正确 `write_scope`/checks；research 越界写被 block；插件禁用后 CLI 路径仍通过。 |
 | **P3 集成** | 合并/集成队列、多仓库、前台 `watch`、通知、清理助手 | 集成节点在所有依赖 `done` 后才 ready；跨仓库写者互不阻塞；清理拒绝脏/未合并 worktree。 |
 
@@ -587,14 +589,18 @@ On success: call herd_report with check results; do not claim done yourself.
 | `src/state.ts` | 运行状态、计划 hash、原子写、状态 overlay |
 | `src/locks.ts` | 每 worktree 的 mkdir 锁、stale 回收、锁列表 |
 | `src/runner.ts` | `runPlan`/`verifyNode`、批调度、worktree、brief、等待、checks、证据 |
-| `src/spawn.ts` | tmux + omp 启动（`spawn` 与 runner 共用） |
+| `src/spawn.ts` | tmux + omp 启动（`spawn` 与 runner 共用；`--ephemeral` 注入 `HERD_AUTO_EXIT=1` 并写 marker） |
+| `src/session.ts` | ephemeral 命令构造与 `<root>/sessions/<name>.json` marker 读写 |
+| `src/reap.ts` | 空闲会话选择与关闭（当前会话/多窗口/`--keep` 永不误杀） |
 | `src/wait.ts` | 状态轮询等待（`wait` 与 runner 共用） |
 | `test/scope.test.ts` | glob/前缀重叠边界 |
 | `test/plan.test.ts` | schema、环、重复 id、未知依赖、写冲突、菱形就绪、门控、警告、示例计划 |
 | `test/plan-cli.test.ts` | 退出码、JSON 输出、默认路径、`show/list/next` |
 | `test/runner.test.ts` | 注入 fake spawn/wait/check 的调度、重试、超时、锁、状态与 dry-run |
 | `test/task-runtime.test.ts` | `task run/verify/mark/report/logs/status` 参数与退出码 |
+| `test/reap.test.ts` | reap 选择/执行、ephemeral 命令与 marker、钩子自退、单命令会话消失 |
 | `examples/plan.json` | 可校验的示例计划 |
+| `examples/two-node-plan.json` | 两节点串行 demo：`produce` 写 `demo/a.txt`，`consume` 依赖它并写 `demo/b.txt` |
 
 ## 附录 B：验证命令
 
@@ -607,6 +613,8 @@ bun run src/cli.ts plan graph --file examples/plan.json --mermaid
 bun run src/cli.ts task next --file examples/plan.json --json
 bun run src/cli.ts task run --file examples/plan.json --dry-run
 bun run src/cli.ts task status --file examples/plan.json --json
+bun run src/cli.ts task run --file examples/two-node-plan.json --dry-run
+bun run src/cli.ts reap --dry-run
 ```
 
 带环计划：在临时文件里构造 `a -> b -> c -> a`，`plan validate` 退出 1，文本模式 stderr 包含 `dependency cycle`，`--json` 的 `errors[0].code` 为 `cycle`。
