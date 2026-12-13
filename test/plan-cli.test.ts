@@ -252,7 +252,7 @@ describe("task command", () => {
     });
   });
 
-  test("rejects unknown ids, short shows and P1 mark", () => {
+  test("rejects unknown ids, short shows and an incomplete mark", () => {
     withTempPlan(diamond(), (file, dir) => {
       const unknown = runCli(["task", "show", "ghost", "--file", file], dir);
       expect(unknown.code).toBe(1);
@@ -264,7 +264,7 @@ describe("task command", () => {
 
       const mark = runCli(["task", "mark", "a", "--file", file], dir);
       expect(mark.code).toBe(1);
-      expect(mark.stderr).toContain("P1");
+      expect(mark.stderr).toContain("needs <id> <status>");
     });
   });
 });

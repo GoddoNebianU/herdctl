@@ -168,7 +168,35 @@ a new session named after the agent is created.
 | `reflect` | Read-only cost, hook/spool, notify, and shipping report with evidence-based suggestions. |
 | `prefs` | List/get/set/unset/edit persisted preferences with atomic writes. |
 | `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
+| `plan` | Validate a task plan or print its dependency graph. |
+| `task` | Plan readiness plus `run`, `verify`, `report`, `mark`, `logs`, `status`. |
 | `doctor` | Check tmux/omp/bun and count live agents. |
+
+### Task plans
+
+`plan` validates a JSON task graph and `task` reports readiness. Since P1 the
+same graph can also be executed:
+
+```bash
+herdctl plan validate --file examples/plan.json
+herdctl task next --file examples/plan.json
+herdctl task run --file examples/plan.json --dry-run   # print the next actions
+herdctl task run --file examples/plan.json             # worktree, spawn, checks, state
+herdctl task status --file examples/plan.json
+```
+
+`task run` creates or reuses each node's worktree, spawns omp in a stable tmux
+session (`hctl-<project>-<node>`), waits for idle, runs the node's `checks` in
+the worktree, verifies the declared `artifacts`, and only then marks the node
+`done`. A node with neither checks nor artifacts cannot be completed by the
+runner. `task verify <id>` re-runs checks and writes evidence without changing
+status; `task mark <id> <status>` is the human override and needs `--force`
+past missing or red checks; `task report <id> --status failed --error "..."` is
+for agents or humans recording a failure. State, locks, and evidence live under
+the orchestration state root (`state/`, `locks/`, `runs/`), never in the repo.
+Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked or lock
+conflict. `--max-parallel N` parallelizes different worktrees; one worktree is
+always single-writer. `--reset-state` discards state after a plan change.
 
 ### Selectors
 

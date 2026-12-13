@@ -151,7 +151,32 @@ herdctl spawn pvz \
 | `reflect` | 只读的费用、钩子/spool、通知与发布报告，附有基于证据的建议。 |
 | `prefs` | 列出/读取/设置/删除/编辑持久偏好；写入是原子的。 |
 | `instructions` | 只读的全新会话引导：原则、偏好、关键命令。 |
+| `plan` | 校验任务计划或打印依赖图。 |
+| `task` | 计划就绪状态，以及 `run`、`verify`、`report`、`mark`、`logs`、`status`。 |
 | `doctor` | 检查 tmux/omp/bun 并统计活跃 agent。 |
+
+### 任务计划
+
+`plan` 校验 JSON 任务图，`task` 报告就绪状态；从 P1 起同一个图也可以直接执行：
+
+```bash
+herdctl plan validate --file examples/plan.json
+herdctl task next --file examples/plan.json
+herdctl task run --file examples/plan.json --dry-run   # 只打印下一步动作
+herdctl task run --file examples/plan.json             # worktree、spawn、checks、状态
+herdctl task status --file examples/plan.json
+```
+
+`task run` 为每个节点创建或复用 worktree，在稳定的 tmux 会话
+（`hctl-<project>-<node>`）里启动 omp，等待空闲，在 worktree 中运行节点的
+`checks`，检查声明的 `artifacts`，只有全部通过才把节点标为 `done`。既没有
+checks 也没有 artifacts 的节点不能由 runner 完成。`task verify <id>` 只重跑
+checks 并写证据，不改变状态；`task mark <id> <status>` 是人工覆盖，越过缺失或
+红色 checks 时需要 `--force`；`task report <id> --status failed --error "..."`
+供 agent 或人记录失败。状态、锁和证据都放在编排状态根目录下的 `state/`、
+`locks/`、`runs/`，不会写进仓库。退出码：0 成功，1 用法/校验错误，2 有节点
+失败，3 阻塞或锁冲突。`--max-parallel N` 让不同 worktree 并行；同一个
+worktree 始终单写者。计划变更后可用 `--reset-state` 丢弃旧状态。
 
 ### 选择器
 

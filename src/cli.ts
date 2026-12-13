@@ -1,5 +1,13 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
@@ -15,17 +23,7 @@ import {
   titleHookCommand,
   writeHookScript,
 } from "./spool";
-import {
-  capturePane,
-  hasSession,
-  listPanes,
-  newSession,
-  newWindow,
-  sendText,
-  shellQuote,
-  tmux,
-  tmuxVersion,
-} from "./tmux";
+import { capturePane, listPanes, sendText, tmux, tmuxVersion } from "./tmux";
 import {
   color,
   formatAge,
@@ -51,13 +49,31 @@ import {
   loadPlan,
   nodeToJson,
   planLevels,
+  PLAN_STATUSES,
   resolvePlanPath,
+  stateRoot,
   type EvaluationState,
   type LoadedPlan,
   type Plan,
   type PlanEvaluation,
   type PlanStatus,
 } from "./plan";
+import { runPlan, summaryText, verifyNode, type RunSummary } from "./runner";
+import { spawnAgent } from "./spawn";
+import {
+  applyState,
+  evidenceDirFor,
+  newState,
+  nodeStateOf,
+  planHash,
+  readState,
+  statePathFor,
+  writeState,
+  type NodeState,
+  type RunState,
+} from "./state";
+import { listLocks } from "./locks";
+import { compactAgentStatus, waitForAgents } from "./wait";
 import { runPages, type PagesAction, type PagesResult, type WorkflowAction } from "./pages";
 import {
   editPreferences,
@@ -94,7 +110,7 @@ Commands:
   prefs [action]          Show or edit persisted preferences
   instructions            Bootstrap a fresh orchestrator session
   plan validate|graph     Validate a task plan or print its dependency graph
-  task next|list|show     Read-only dispatch readiness for a task plan
+  task next|run|...       Dispatch readiness and the P1 plan runner
   doctor                  Check tmux/omp/bun and count agents
 
 Agent selectors: session name, session:window, pane id (%12), window name,
@@ -251,25 +267,36 @@ The default plan is
 --file PATH and HERD_PLAN override it. P0 is read-only: it never spawns or
 runs a node. Exit 0 means valid; exit 1 means invalid or a usage error.`;
 
-const TASK_HELP = `Usage: herdctl task next|list|show <id> [--file PATH] [--json]
+const TASK_HELP = `Usage: herdctl task <action> [options]
 
-next   Nodes whose dependencies are done and that may be dispatched now
-list   Every node with its stored status and derived readiness
-show   One node contract, direct dependents and readiness reason
+Read-only:
+  next|list|show <id>   Readiness and node contracts, with runtime state overlaid
 
-Readiness is computed from the plan file and never writes it. The default plan
-is plans/default.json under the herdctl orchestration state root (see
-\`herdctl plan --help\`); --file PATH and HERD_PLAN override it. One writer per
-worktree is enforced: a second write node waits for the first.`;
+Runtime (writes state under the orchestration state root):
+  run [--file PATH] [--max-parallel N] [--stop-after N] [--dry-run] [--reset-state]
+        Create/reuse worktrees, spawn omp, wait, run checks and artifacts,
+        mark done only when everything is green, then advance the next node.
+        --max-parallel defaults to 1. --dry-run prints actions without writing.
+  verify <id> [--mark-done]
+        Run checks and artifact checks in the existing worktree; write evidence.
+        Does not change status unless --mark-done and everything is green.
+  report <id> [--status S] [--error TEXT]
+        Record an agent or human failure/blocked report. Refuses done.
+  mark <id> <status> [--force]
+        Human override. Marking done past absent or red checks requires --force.
+  logs <id> [--attempt N]
+        Print the latest evidence summary and its path.
+  status
+        Stored status, attempts, checks, locks, and last error per node.
+
+The default plan is plans/default.json under the herdctl orchestration state
+root (see \`herdctl plan --help\`); --file PATH and HERD_PLAN override it.
+Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked/lock.`;
 
 function printHelp(): void {
   console.log(HELP);
 }
 
-function compactStatus(agent: AgentStatus): string {
-  const time = agent.elapsed ?? "-";
-  return `${agent.name} ${agent.state} ${time} ctx ${formatPct(agent.contextPct)} cost ${formatUsd(agent.costUsd)}`;
-}
 
 function resolveOneAgent(selector: string): AgentStatus {
   const agents = collectAgents({ query: [selector] });
@@ -455,50 +482,6 @@ function cmdTail(argv: string[]): void {
   }
 }
 
-interface WaitOptions {
-  mode: "idle" | "busy" | "pattern";
-  pattern?: RegExp;
-  timeoutSeconds: number;
-  intervalSeconds: number;
-  settle: number;
-}
-
-async function waitForAgents(agents: AgentStatus[], options: WaitOptions): Promise<AgentStatus[]> {
-  const targets = agents.map((agent) => agent.paneId);
-  const deadline = options.timeoutSeconds > 0 ? Date.now() + options.timeoutSeconds * 1000 : Number.POSITIVE_INFINITY;
-  const interval = Math.max(0.2, options.intervalSeconds);
-  let stable = 0;
-  let latest = agents;
-
-  for (;;) {
-    try {
-      latest = collectAgents({ query: targets, captureLines: 60 });
-    } catch (error) {
-      if (error instanceof HerdError) throw error;
-      throw new HerdError(error instanceof Error ? error.message : String(error));
-    }
-
-    const matches = latest.map((agent) => {
-      if (options.mode === "idle") return agent.state === "idle";
-      if (options.mode === "busy") return agent.state === "busy";
-      const raw = capturePane(agent.target, 80, true);
-      return options.pattern?.test(raw) === true || options.pattern?.test(cleanPane(raw).join("\n")) === true;
-    });
-
-    if (matches.length > 0 && matches.every(Boolean)) {
-      stable += 1;
-      if (stable >= Math.max(1, options.settle)) return latest;
-    } else {
-      stable = 0;
-    }
-
-    if (Date.now() >= deadline) {
-      const states = latest.map((agent) => compactStatus(agent)).join("; ");
-      throw new HerdError(`timeout after ${options.timeoutSeconds}s waiting for ${options.mode}; ${states}`, 2);
-    }
-    await Bun.sleep(interval * 1000);
-  }
-}
 
 async function cmdSend(argv: string[]): Promise<void> {
   const parsed = parseArgs(argv, {
@@ -610,7 +593,7 @@ async function cmdWait(argv: string[]): Promise<void> {
     console.log(JSON.stringify(result, null, 2));
     return;
   }
-  for (const agent of result) console.log(compactStatus(agent));
+  for (const agent of result) console.log(compactAgentStatus(agent));
 }
 
 function cmdWatch(argv: string[]): Promise<void> | void {
@@ -1023,63 +1006,26 @@ function cmdSpawn(argv: string[]): void {
 
   const name = parsed.positionals[0];
   if (!name) throw new HerdError("spawn needs a name");
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(name)) {
-    throw new HerdError("name must be 1-48 chars: letters, digits, dot, underscore, dash");
-  }
-
   const dirFlag = stringFlag(parsed.flags, "dir");
   if (!dirFlag) throw new HerdError("spawn needs --dir");
-  const dir = resolve(dirFlag);
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
-    throw new HerdError(`--dir is not a directory: ${dir}`);
-  }
 
-  const promptFlag = stringFlag(parsed.flags, "prompt");
-  const briefFlag = stringFlag(parsed.flags, "brief");
-  if (!promptFlag && !briefFlag) throw new HerdError("spawn needs --brief FILE or --prompt TEXT");
-  if (promptFlag && briefFlag) throw new HerdError("use --brief or --prompt, not both");
-
-  let prompt: string;
-  if (briefFlag) {
-    const briefPath = briefFlag.startsWith("/") ? briefFlag : join(dir, briefFlag);
-    if (!existsSync(briefPath)) throw new HerdError(`brief not found: ${briefPath}`);
-    prompt = `Read ${briefFlag} in this folder and execute it end to end. Work autonomously: do not ask questions, make reasonable decisions, and do not stop until the deliverable is complete and verified.`;
-  } else {
-    prompt = promptFlag!;
-  }
-
-  const commandParts = ["omp"];
-  if (!parsed.flags["no-auto-approve"]) commandParts.push("--auto-approve");
-  const model = stringFlag(parsed.flags, "model");
-  if (model) commandParts.push("--model", shellQuote(model));
-  const hook = stringFlag(parsed.flags, "hook");
-  if (hook) {
-    const hookPath = resolve(hook);
-    if (!existsSync(hookPath)) throw new HerdError(`hook not found: ${hookPath}`);
-    commandParts.push("--hook", shellQuote(hookPath));
-  }
-  commandParts.push(shellQuote(prompt));
-  const command = commandParts.join(" ");
-
-  const group = stringFlag(parsed.flags, "group");
-  const windowName = stringFlag(parsed.flags, "window-name") ?? name;
-  let target: string;
-  if (group) {
-    if (hasSession(group)) {
-      target = newWindow(group, windowName, dir, command);
-    } else {
-      target = newSession(group, dir, command, windowName);
-    }
-  } else {
-    if (hasSession(name)) throw new HerdError(`tmux session "${name}" already exists`);
-    target = newSession(name, dir, command, windowName);
-  }
+  const result = spawnAgent({
+    name,
+    dir: dirFlag,
+    prompt: stringFlag(parsed.flags, "prompt"),
+    brief: stringFlag(parsed.flags, "brief"),
+    group: stringFlag(parsed.flags, "group"),
+    windowName: stringFlag(parsed.flags, "window-name"),
+    model: stringFlag(parsed.flags, "model"),
+    hook: stringFlag(parsed.flags, "hook"),
+    autoApprove: !parsed.flags["no-auto-approve"],
+  });
 
   if (parsed.flags.json) {
-    console.log(JSON.stringify({ name, target, dir, prompt, command }, null, 2));
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
-  console.log(`spawned ${name} -> ${target} (${shortHome(dir)})`);
+  console.log(`spawned ${result.name} -> ${result.target} (${shortHome(result.dir)})`);
 }
 
 function fileActionLabel(action: FileAction): string {
@@ -1534,10 +1480,35 @@ function cmdPlan(argv: string[]): void {
   throw new HerdError(`unknown plan action "${action}"; use validate or graph`);
 }
 
-function cmdTask(argv: string[]): void {
+function loadRuntimeState(plan: Plan): { root: string; path: string; state: RunState | null; error: string | null } {
+  const root = stateRoot();
+  const path = statePathFor(root, plan);
+  const read = readState(path);
+  return { root, path, state: read.state, error: read.error };
+}
+
+function taskStateFor(plan: Plan, path: string, state: RunState | null): RunState {
+  return state ?? newState(plan, path);
+}
+
+function formatChecks(checks: NodeState["checks"]): string {
+  if (checks.length === 0) return "-";
+  return checks.map((check) => `${check.name ?? check.run}=${check.exitCode}`).join(", ");
+}
+
+async function cmdTask(argv: string[]): Promise<void> {
   const parsed = parseArgs(argv, {
     file: { type: "value", alias: "f" },
     json: { type: "bool" },
+    "max-parallel": { type: "value" },
+    "stop-after": { type: "value" },
+    "dry-run": { type: "bool" },
+    "reset-state": { type: "bool" },
+    force: { type: "bool" },
+    status: { type: "value" },
+    error: { type: "value" },
+    "mark-done": { type: "bool" },
+    attempt: { type: "value" },
     help: { type: "bool", alias: "h" },
   });
   if (parsed.flags.help || parsed.positionals.length === 0) {
@@ -1546,18 +1517,254 @@ function cmdTask(argv: string[]): void {
   }
 
   const action = parsed.positionals[0]!;
-  if (!["next", "list", "show"].includes(action)) {
-    if (action === "mark") {
-      throw new HerdError(
-        "task mark lands with P1; P0 only validates and computes readiness from the plan file",
-      );
-    }
-    throw new HerdError(`unknown task action "${action}"; use next, list or show`);
+  const known = ["next", "list", "show", "run", "verify", "report", "mark", "logs", "status"];
+  if (!known.includes(action)) {
+    throw new HerdError(`unknown task action "${action}"; use ${known.join(", ")}`);
   }
   const path = resolvePlanPath(stringFlag(parsed.flags, "file"));
   const loaded = loadPlan(path);
   const plan = requirePlan(loaded);
-  const evaluation = evaluatePlan(plan);
+  const root = stateRoot();
+  const runtime = loadRuntimeState(plan);
+
+  if (action === "run") {
+    if (parsed.positionals.length > 1) throw new HerdError("task run takes no arguments");
+    const maxParallel = numberFlag(parsed.flags, "max-parallel", 1);
+    if (!Number.isInteger(maxParallel) || maxParallel < 1) {
+      throw new HerdError("--max-parallel needs a positive integer");
+    }
+    const stopAfter = numberFlag(parsed.flags, "stop-after", 0);
+    const summary: RunSummary = await runPlan(plan, {
+      planFile: loaded.path,
+      root,
+      cwd: process.cwd(),
+      maxParallel,
+      stopAfter: stopAfter > 0 ? Math.floor(stopAfter) : 0,
+      resetState: Boolean(parsed.flags["reset-state"]),
+      dryRun: Boolean(parsed.flags["dry-run"]),
+      onEvent: (line) => {
+        if (!parsed.flags.json) console.log(line);
+      },
+    });
+    if (parsed.flags.json) console.log(JSON.stringify(summary, null, 2));
+    else console.log(summaryText(summary));
+    if (summary.error) console.error(`error: ${summary.error}`);
+    process.exitCode = summary.exitCode;
+    return;
+  }
+
+  if (action === "verify") {
+    const id = parsed.positionals[1];
+    if (!id || parsed.positionals.length > 2) throw new HerdError("task verify needs exactly one node id");
+    const result = await verifyNode(plan, id, {
+      planFile: loaded.path,
+      root,
+      cwd: process.cwd(),
+      markDone: Boolean(parsed.flags["mark-done"]),
+    });
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`node ${result.node}: ${result.ok ? "green" : "failed"} (status ${result.status})`);
+      for (const check of result.checks) {
+        console.log(`  ${check.exitCode === 0 ? "ok  " : "FAIL"} ${check.name ?? check.run}`);
+      }
+      if (result.missingArtifacts.length) console.log(`missing: ${result.missingArtifacts.join(", ")}`);
+      if (result.error) console.log(`error: ${result.error}`);
+      console.log(`evidence: ${result.evidenceDir}`);
+      if (result.markedDone) console.log("marked done");
+    }
+    process.exitCode = result.exitCode;
+    return;
+  }
+
+  if (action === "report") {
+    const id = parsed.positionals[1];
+    if (!id || parsed.positionals.length > 2) throw new HerdError("task report needs exactly one node id");
+    const node = plan.nodes.find((candidate) => candidate.id === id);
+    if (!node) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
+    const statusFlag = stringFlag(parsed.flags, "status");
+    if (statusFlag === "done") {
+      throw new HerdError("task report cannot set done; run checks with task verify and use task mark --force");
+    }
+    if (statusFlag && !(PLAN_STATUSES as readonly string[]).includes(statusFlag)) {
+      throw new HerdError(`unknown status "${statusFlag}"; use ${PLAN_STATUSES.join(", ")}`);
+    }
+    const errorText = stringFlag(parsed.flags, "error");
+    if (!statusFlag && !errorText) throw new HerdError("task report needs --status or --error");
+    if (runtime.error) throw new HerdError(runtime.error);
+    if (runtime.state && runtime.state.planHash !== planHash(plan)) {
+      throw new HerdError(`plan changed since state was written (${runtime.path}); run task run --reset-state`);
+    }
+    const state = taskStateFor(plan, loaded.path, runtime.state);
+    const stored = (state.nodes[id] ??= nodeStateOf(state, node));
+    if (statusFlag) {
+      stored.status = statusFlag as PlanStatus;
+      stored.endedAt = ["failed", "blocked", "skipped", "done"].includes(statusFlag)
+        ? new Date().toISOString()
+        : null;
+    }
+    if (errorText) stored.lastError = errorText;
+    writeState(runtime.path, state);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify({ node: id, status: stored.status, lastError: stored.lastError }, null, 2));
+    } else {
+      console.log(`node ${id}: ${stored.status}`);
+      if (stored.lastError) console.log(`last error: ${stored.lastError}`);
+    }
+    return;
+  }
+
+  if (action === "mark") {
+    const id = parsed.positionals[1];
+    const status = parsed.positionals[2];
+    if (!id || !status || parsed.positionals.length > 3) {
+      throw new HerdError("task mark needs <id> <status>");
+    }
+    if (!(PLAN_STATUSES as readonly string[]).includes(status)) {
+      throw new HerdError(`unknown status "${status}"; use ${PLAN_STATUSES.join(", ")}`);
+    }
+    if (runtime.error) throw new HerdError(runtime.error);
+    if (runtime.state && runtime.state.planHash !== planHash(plan)) {
+      throw new HerdError(`plan changed since state was written (${runtime.path}); run task run --reset-state`);
+    }
+    const node = plan.nodes.find((candidate) => candidate.id === id);
+    if (!node) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
+    const state = taskStateFor(plan, loaded.path, runtime.state);
+    const stored = (state.nodes[id] ??= nodeStateOf(state, node));
+    const checksGreen =
+      node.checks.length > 0 &&
+      stored.checks.length === node.checks.length &&
+      stored.checks.every((check) => check.exitCode === 0);
+    if (status === "done" && !checksGreen && !parsed.flags.force) {
+      throw new HerdError(
+        `node "${id}" has no green checks recorded; use --force to mark done past checks`,
+      );
+    }
+    stored.status = status as PlanStatus;
+    stored.endedAt = status === "pending" ? null : new Date().toISOString();
+    if (status === "done" || status === "pending") stored.lastError = null;
+    writeState(runtime.path, state);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify({ node: id, status: stored.status, attempts: stored.attempts }, null, 2));
+      return;
+    }
+    console.log(`node ${id}: ${stored.status} (attempts ${stored.attempts})`);
+    return;
+  }
+
+  if (action === "logs") {
+    const id = parsed.positionals[1];
+    if (!id || parsed.positionals.length > 2) throw new HerdError("task logs needs exactly one node id");
+    const node = plan.nodes.find((candidate) => candidate.id === id);
+    if (!node) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
+    if (runtime.error) throw new HerdError(runtime.error);
+    const state = runtime.state;
+    if (!state?.nodes[id]?.evidenceDir) throw new HerdError(`no evidence recorded for "${id}"; run task verify`);
+    const attemptFlag = numberFlag(parsed.flags, "attempt", 0);
+    const stored = state.nodes[id]!;
+    const dir = attemptFlag > 0 ? evidenceDirFor(root, plan, id, attemptFlag) : stored.evidenceDir!;
+    let checks: NodeState["checks"] = stored.checks;
+    try {
+      checks = JSON.parse(readFileSync(join(dir, "checks.json"), "utf8")) as NodeState["checks"];
+    } catch {
+      // checks.json is absent for failures before the first check
+    }
+    let failure: string | null = null;
+    try {
+      failure = readFileSync(join(dir, "failure.md"), "utf8");
+    } catch {
+      failure = null;
+    }
+    let files: string[] = [];
+    try {
+      files = readdirSync(dir).sort();
+    } catch {
+      files = [];
+    }
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify({ node: id, status: stored.status, attempts: stored.attempts, evidenceDir: dir, checks, failure, files }, null, 2),
+      );
+      return;
+    }
+    console.log(`node ${id}: ${stored.status} (attempts ${stored.attempts})`);
+    console.log(`evidence: ${dir}`);
+    for (const check of checks) console.log(`  ${check.exitCode === 0 ? "ok  " : "FAIL"} ${check.name ?? check.run}`);
+    if (files.length) console.log(`files: ${files.join(", ")}`);
+    if (failure) console.log(`\n${failure.trim()}`);
+    return;
+  }
+
+  if (action === "status") {
+    if (parsed.positionals.length > 1) throw new HerdError("task status takes no arguments");
+    if (runtime.state && runtime.state.planHash !== planHash(plan)) {
+      console.error(`warning: state belongs to a different plan version; ignoring ${runtime.path}`);
+      runtime.state = null;
+    }
+    const effective = applyState(plan, runtime.state);
+    const evaluation = evaluatePlan(effective);
+    const locks = listLocks(root);
+    const nodes = evaluation.nodes.map((entry) => {
+      const stored = runtime.state?.nodes[entry.node.id];
+      const lock = locks.find((candidate) => candidate.info?.node === entry.node.id)?.info ?? null;
+      return {
+        ...nodeToJson(entry.node),
+        id: entry.node.id,
+        state: entry.state,
+        reason: entry.reason,
+        attempts: stored?.attempts ?? 0,
+        checks: stored?.checks ?? [],
+        evidenceDir: stored?.evidenceDir ?? null,
+        lastError: stored?.lastError ?? null,
+        lock,
+      };
+    });
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify(
+          {
+            project: plan.project,
+            file: loaded.path,
+            state: runtime.path,
+            stateError: runtime.error,
+            nodes,
+            locks,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (runtime.error) console.log(`warning: ${runtime.error}`);
+    const rows = [
+      ["ID", "STATUS", "ATTEMPTS", "CHECKS", "LOCK", "LAST ERROR"],
+      ...nodes.map((entry) => [
+        entry.id,
+        entry.state.padEnd(8),
+        String(entry.attempts),
+        formatChecks(entry.checks),
+        entry.lock ? `pid ${entry.lock.pid}` : "-",
+        entry.lastError ?? "-",
+      ]),
+    ];
+    console.log(renderTable(rows));
+    console.log(`state: ${runtime.path}`);
+    for (const lock of locks) {
+      if (!lock.info) continue;
+      console.log(`lock ${lock.info.worktree}: pid ${lock.info.pid} node ${lock.info.node || "-"} since ${lock.info.time}`);
+    }
+    return;
+  }
+
+  if (runtime.state && runtime.state.planHash !== planHash(plan)) {
+    console.error(`warning: state belongs to a different plan version; ignoring ${runtime.path}`);
+    runtime.state = null;
+  }
+  const effective = applyState(plan, runtime.state);
+  const evaluation = evaluatePlan(effective);
+  if (runtime.error) console.error(`warning: ${runtime.error}`);
 
   if (action === "next") {
     if (parsed.positionals.length > 1) throw new HerdError("task next takes no arguments");
@@ -1593,11 +1800,17 @@ function cmdTask(argv: string[]): void {
           {
             project: plan.project,
             file: loaded.path,
-            nodes: evaluation.nodes.map((entry) => ({
-              ...nodeToJson(entry.node),
-              state: entry.state,
-              reason: entry.reason,
-            })),
+            state: runtime.path,
+            nodes: evaluation.nodes.map((entry) => {
+              const stored = runtime.state?.nodes[entry.node.id];
+              return {
+                ...nodeToJson(entry.node),
+                state: entry.state,
+                reason: entry.reason,
+                attempts: stored?.attempts ?? 0,
+                lastError: stored?.lastError ?? null,
+              };
+            }),
           },
           null,
           2,
@@ -1621,65 +1834,72 @@ function cmdTask(argv: string[]): void {
     return;
   }
 
-  if (action === "show") {
-    const id = parsed.positionals[1];
-    if (!id || parsed.positionals.length > 2) {
-      throw new HerdError("task show needs exactly one node id");
-    }
-    const entry = evaluation.nodes.find((candidate) => candidate.node.id === id);
-    if (!entry) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
-    const node = entry.node;
-    const dependents = dependentsOf(plan, node.id);
+  const id = parsed.positionals[1];
+  if (!id || parsed.positionals.length > 2) {
+    throw new HerdError("task show needs exactly one node id");
+  }
+  const entry = evaluation.nodes.find((candidate) => candidate.node.id === id);
+  if (!entry) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
+  const node = entry.node;
+  const dependents = dependentsOf(plan, node.id);
+  const stored = runtime.state?.nodes[node.id];
 
-    if (parsed.flags.json) {
-      console.log(
-        JSON.stringify(
-          {
-            ...nodeToJson(node),
-            state: entry.state,
-            reason: entry.reason,
-            dependents,
-          },
-          null,
-          2,
-        ),
-      );
-      return;
-    }
-
-    const lines = [
-      `id: ${node.id}`,
-      `title: ${node.title}`,
-      `role: ${node.role}  status: ${node.status}  state: ${planState(entry.state, 0)}`,
-    ];
-    if (entry.reason) lines.push(`reason: ${entry.reason}`);
-    lines.push(`worktree: ${node.worktree}  branch: ${node.branch ?? "-"}`);
-    lines.push(
-      `gate: ${node.gate}  on_fail: ${node.onFail}  parallel_group: ${node.parallelGroup ?? "-"}`,
+  if (parsed.flags.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ...nodeToJson(node),
+          state: entry.state,
+          reason: entry.reason,
+          dependents,
+          attempts: stored?.attempts ?? 0,
+          checks: stored?.checks ?? [],
+          evidenceDir: stored?.evidenceDir ?? null,
+          lastError: stored?.lastError ?? null,
+        },
+        null,
+        2,
+      ),
     );
-    lines.push(`needs: ${node.needs.join(", ") || "-"}`);
-    lines.push(`dependents: ${dependents.join(", ") || "-"}`);
-    lines.push(`write_scope: ${node.writeScope.join(", ") || "-"}`);
-    lines.push(`read_scope: ${node.readScope.join(", ") || "-"}`);
-    lines.push(`artifacts: ${node.artifacts.join(", ") || "-"}`);
-    if (node.checks.length === 0) {
-      lines.push("checks: -");
-    } else {
-      lines.push("checks:");
-      for (const check of node.checks) {
-        lines.push(`  - ${check.name ? `${check.name}: ` : ""}${check.run}`);
-      }
-    }
-    const budget = [
-      node.budget.maxTurns === undefined ? null : `turns=${node.budget.maxTurns}`,
-      node.budget.maxMinutes === undefined ? null : `minutes=${node.budget.maxMinutes}`,
-      node.budget.maxTokens === undefined ? null : `tokens=${node.budget.maxTokens}`,
-      `stop_after=${node.budget.stopAfter ?? 1}`,
-    ].filter((part): part is string => part !== null);
-    lines.push(`budget: ${budget.join(" ")}`);
-    console.log(lines.join("\n"));
     return;
   }
+
+  const lines = [
+    `id: ${node.id}`,
+    `title: ${node.title}`,
+    `role: ${node.role}  status: ${node.status}  state: ${planState(entry.state, 0)}`,
+  ];
+  if (entry.reason) lines.push(`reason: ${entry.reason}`);
+  lines.push(`worktree: ${node.worktree}  branch: ${node.branch ?? "-"}`);
+  lines.push(
+    `gate: ${node.gate}  on_fail: ${node.onFail}  parallel_group: ${node.parallelGroup ?? "-"}`,
+  );
+  lines.push(`needs: ${node.needs.join(", ") || "-"}`);
+  lines.push(`dependents: ${dependents.join(", ") || "-"}`);
+  lines.push(`write_scope: ${node.writeScope.join(", ") || "-"}`);
+  lines.push(`read_scope: ${node.readScope.join(", ") || "-"}`);
+  lines.push(`artifacts: ${node.artifacts.join(", ") || "-"}`);
+  if (stored) {
+    lines.push(`attempts: ${stored.attempts}  checks: ${formatChecks(stored.checks)}`);
+    if (stored.evidenceDir) lines.push(`evidence: ${stored.evidenceDir}`);
+    if (stored.lastError) lines.push(`last error: ${stored.lastError}`);
+  }
+  if (node.checks.length === 0) {
+    lines.push("checks: -");
+  } else {
+    lines.push("checks:");
+    for (const check of node.checks) {
+      lines.push(`  - ${check.name ? `${check.name}: ` : ""}${check.run}`);
+    }
+  }
+  const budget = [
+    node.budget.maxTurns === undefined ? null : `turns=${node.budget.maxTurns}`,
+    node.budget.maxMinutes === undefined ? null : `minutes=${node.budget.maxMinutes}`,
+    node.budget.maxTokens === undefined ? null : `tokens=${node.budget.maxTokens}`,
+    `stop_after=${node.budget.stopAfter ?? 1}`,
+  ].filter((part): part is string => part !== null);
+  lines.push(`budget: ${budget.join(" ")}`);
+  console.log(lines.join("\n"));
 }
 
 function commandVersion(command: string): string {
@@ -1783,7 +2003,7 @@ async function main(argv: string[]): Promise<void> {
       cmdPlan(rest);
       return;
     case "task":
-      cmdTask(rest);
+      await cmdTask(rest);
       return;
     case "doctor":
       cmdDoctor(rest);

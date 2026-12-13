@@ -1,13 +1,13 @@
 # 任务委派器（Task Dispatcher）设计
 
-> 状态：P0 已在本分支（`task-dispatcher`）实现；P1-P3 是设计，不含代码。
+> 状态：P0 与 P1 已实现（P1 在 `runtime` 分支）；P2-P3 仍是设计。
 > 关系：`PLUGIN-DESIGN.md` 讨论插件边界；本文把“委派”从散文 brief 变成可校验、可调度的任务图。
 > 原则：无守护进程（no daemon）、状态落盘、模型不持有 DAG、插件只做接口。
 
 ## 0. 结论摘要
 
 1. **计划是唯一真相。** 一个 JSON 文件声明节点、依赖、写范围、产物、验收命令、预算和人工门；编排模型只读它，不把它放在上下文里维护。
-2. **P0 只回答两个问题。** “计划是否合法？”和“现在哪些节点可以派？”。P0 不 spawn、不建 worktree、不执行 checks、不写状态。
+2. **P0 回答两个问题，P1 负责推进。** P0 校验“计划是否合法”和“现在哪些节点可以派”；P1 的 `task run` 建/复用 worktree、spawn、等待、跑 checks、原子写状态，并且只在全绿时推进。
 3. **写冲突在计划校验时失败，不在运行时打补丁。** 同一 worktree 单写者；无依赖关系的写范围重叠直接判计划非法。
 4. **完成不是模型说了算。** 节点 `done` 必须有 checks；`reviewer`/`human_approve` 门由 verifier、reviewer 或人关闭。P0 用警告暴露“无 checks 的 done”。
 5. **状态与计划分离。** 计划是人工编写的契约；运行状态在 P1 落到中心目录的 `state/<project>.json`，原子写，不回写计划文件。
@@ -280,12 +280,15 @@ P0 只做静态检查：`status: "done"` 但 `checks` 为空的节点会产生�
 ### 5.3 证据落点（P1）
 
 ```text
-<root>/runs/<node>/<attempt>/
+<root>/runs/<project>/<node>/<attempt>/
+  BRIEF.md           # 节点契约、写范围、产物、checks、停止条件
   checks.json        # name, command, exitCode, startedAt, durationMs, log
-  stdout.log
-  stderr.log
+  01-<check>.stdout.log
+  01-<check>.stderr.log
   failure.md         # 仅失败时
 ```
+
+`task verify` 写到同一 attempt 的 `verify/` 子目录，避免覆盖运行证据。
 
 `<root>` 是中心状态目录（见 §9.1）。`state/<project>.json` 只存摘要和路径，不把完整日志塞进状态或模型上下文。
 
@@ -400,22 +403,49 @@ level 1
 
 `plan graph --mermaid` 使用合成的 `n0`、`n1` 作为 Mermaid id，标签保留节点 id、标题和状态；节点 id 里的 `-`/`.` 不会破坏语法。
 
-### 8.4 P1 CLI 增量（设计）
+### 8.4 P1 CLI（已实现）
 
 ```text
-herdctl task mark <id> pending|running|done|failed|blocked|skipped [--note TEXT]
-herdctl task report <id> --checks-json FILE [--summary TEXT]
-herdctl plan dispatch [--file PATH] [--dry-run] [--limit N]
-herdctl task logs <id> [--attempt N]
+herdctl task run [--file PATH] [--max-parallel N] [--dry-run]
+                 [--stop-after N] [--reset-state] [--json]
+herdctl task verify <id> [--mark-done] [--json]
+herdctl task report <id> [--status S] [--error TEXT] [--json]
+herdctl task mark <id> <status> [--force] [--json]
+herdctl task logs <id> [--attempt N] [--json]
+herdctl task status [--json]
 ```
 
-`task mark`/`task report` 写状态 overlay；`plan dispatch` 读取 ready、调用既有 `spawn`、生成每节点 brief，仍然是一次性命令而不是 daemon。
+`task run` 是一次性命令，不是 daemon：读取/初始化状态，取 ready 节点，按 worktree 锁与 `--max-parallel` 选批，建/复用 worktree，写 brief，spawn tmux omp，等 idle，跑 checks 与 artifacts，全绿才 `done`，然后继续下一批。会话名稳定为 `hctl-<project-slug>-<node>`。
+
+- `--max-parallel` 默认 1；同一 worktree 永不并行。`--stop-after N` 在完成 N 个节点尝试后停止。
+- `--dry-run` 只打印将建/复用的 worktree、会话、brief 和 checks；不写状态、不建 worktree、不 spawn。
+- `--reset-state` 丢弃现有状态（含 attempts/checks），用于计划变更后重新开始。
+- `task report` 接受 `pending|running|failed|blocked|skipped`，拒绝 `done`；`task mark` 在缺少全部绿色 checks 证据时标记 `done` 必须 `--force`。
+- `task verify` 只跑 checks 与 artifacts 并写证据，除非 `--mark-done` 且全绿，否则不改状态。
+
+#### 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功；dry-run 正常完成；verify 全绿；mark/report 写入成功。 |
+| 1 | 用法/参数错误、计划非法、状态损坏或计划 hash 变更、缺失节点。 |
+| 2 | 运行或 verify 中有节点失败（红色 check、缺失产物、预算超时）。 |
+| 3 | 被阻塞：worktree 锁被占用、worktree 无法创建、gate 需要人工/评审。 |
+
+#### 失败与预算
+
+- 每次尝试独立计 `max_minutes`（墙钟，从 spawn 前开始）；超时只 kill 本节点自己 spawn 的 tmux session，标 `failed` 并写 `failure.md`。
+- `max_turns`/`max_tokens` 仍未强制执行（P2 从 provider footer 上报）；`stop_after` 控制尝试次数。
+- `on_fail`：`retry` 在 `stop_after` 内回到 `pending` 并重新入队；`block` 转 `failed`；`skip` 转 `skipped`。下游按 §3 派生 `blocked`/`skipped`。
+- 没有 checks 且没有 artifacts 的节点永远不能由 runner 标 `done`；只能走 `task mark`。
+- `gate: reviewer|human_approve` 的节点在 checks 全绿后停在 `blocked`，等待独立验证或人工 `task mark`。
+- 失败不删除 worktree/branch；证据保留在 `<root>/runs/<project>/<node>/<attempt>/`。
 
 ### 8.5 P0/P1 分期
 
-- **P0（本分支）**：`validate`、`graph`、`next`、`list`、`show`；只读。
-- **P1**：状态 overlay、`mark`/`report`、check runner、worktree 创建、失败报告、`dispatch --dry-run`。
-- **P2**：插件工具、`session_start` 契约注入、写边界 guard、预算上报。
+- **P0（已实现）**：`validate`、`graph`、`next`、`list`、`show`；只读。
+- **P1（已实现）**：状态 overlay、`task run/verify/report/mark/logs/status`、check runner、worktree 创建/复用、每节点 brief、锁、失败报告、预算超时、dry-run。
+- **P2**：插件工具、`session_start` 契约注入、写边界 guard、turns/tokens 预算上报。
 - **P3**：集成/合并队列、多仓库、`watch` 前台循环、通知与清理。
 
 ## 9. 文件与锁
@@ -427,9 +457,10 @@ ${HERD_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration}/
   plans/
     default.json       # 无 --file/HERD_PLAN 时的默认计划
   state/
-    <project>.json     # P1：运行状态 overlay
-  locks/               # P1：写者锁
-  runs/<node>/<n>/     # P1：checks 日志与失败报告
+    <slug>.json        # P1：运行状态 overlay（项目名 slug 化）
+  locks/
+    <worktree>-<hash>.lock/  # P1：每 worktree 一个 mkdir 锁
+  runs/<project>/<node>/<n>/ # P1：brief、checks 日志与失败报告
   STATUS.md
   current.json
 ```
@@ -453,12 +484,11 @@ ${HERD_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration}/
 ### 9.3 原子写与并发
 
 - 写状态：同目录临时文件 + `rename`（与 `src/prefs.ts` 相同的模式）；读者只会看到旧文件或新文件，不会看到半个 JSON。
-- 写者锁：中心 `locks/state.lock` 用 `O_EXCL` 创建，内容包含 pid、时间、命令；进程退出时删除；启动时清理明显过期的锁（P1）。
-- 读命令（`validate`/`graph`/`next`/`list`/`show`）不取锁：它们只读一个已完整落盘的文件。
+- 写者锁（P1）：`locks/<normalized-worktree>-<hash>.lock/` 用 `mkdir` 原子获取，`lock.json` 内含 pid、host、time、node、worktree。同一 worktree 同时只允许一个节点；不同 worktree 可并行。获取时若 pid 在本机不存在或超过 TTL（默认 4 小时），回收并打印警告；节点结束（含失败/重试）后释放。
+- 读命令（`validate`/`graph`/`next`/`list`/`show`/`status`）不取锁：它们只读一个已完整落盘的文件。
 - 多编排者同时写同一计划不是支持场景；锁用于把“读-改-写”串行化，而不是分布式共识。
 - 任何写失败都必须返回非 0，不得留下“看起来成功”的状态。
-
-P0 没有写路径，因此没有锁；上面的锁设计属于 P1。
+- 计划 hash 存在状态文件内；计划变更后 runner 默认拒绝继续，`--reset-state` 才丢弃旧状态。损坏状态不崩溃：`readState` 返回可恢复错误，读命令忽略并警告，写命令要求 `--reset-state`。
 
 ## 10. 插件接口
 
@@ -523,8 +553,8 @@ On success: call herd_report with check results; do not claim done yourself.
 
 | 阶段 | 范围 | 验收 |
 |---|---|---|
-| **P0（本次）** | schema 类型/解析/校验、写冲突、环、就绪计算、`plan validate|graph`、`task next|list|show`、示例计划、单测/CLI 测试 | `bun test` 全绿；`tsc --noEmit` 全绿；`bun run build` 成功；带环计划退出 1；示例计划可校验；`task next --json` 只返回 ready 节点。 |
-| **P1 执行** | `task mark`/`task report`、状态 overlay、原子写/锁、check runner、worktree 创建、每节点 brief、失败报告、`plan dispatch --dry-run` | 两次派发同 worktree 不会并行；checks 失败节点不能 `done`；失败报告含日志路径；状态写崩溃后仍可读；保留 worktree。 |
+| **P0（已实现）** | schema 类型/解析/校验、写冲突、环、就绪计算、`plan validate|graph`、`task next|list|show`、示例计划、单测/CLI 测试 | `bun test` 全绿；`tsc --noEmit` 全绿；`bun run build` 成功；带环计划退出 1；示例计划可校验；`task next --json` 只返回 ready 节点。 |
+| **P1 执行（已实现）** | `task run/verify/report/mark/logs/status`、状态 overlay、原子写/锁、check runner、worktree 创建、每节点 brief、失败报告、预算超时 | `bun test`/`tsc`/`build` 全绿；两节点串行自动推进；checks 失败节点不能 `done`；失败报告含日志路径；损坏状态可恢复；stale lock 可回收；保留 worktree。 |
 | **P2 插件** | `herd_plan`/`next`/`report`/`verify`、`session_start` 注入、写 guard、预算上报 | 真实 omp 会话能看到工具；契约块包含正确 `write_scope`/checks；research 越界写被 block；插件禁用后 CLI 路径仍通过。 |
 | **P3 集成** | 合并/集成队列、多仓库、前台 `watch`、通知、清理助手 | 集成节点在所有依赖 `done` 后才 ready；跨仓库写者互不阻塞；清理拒绝脏/未合并 worktree。 |
 
@@ -547,16 +577,23 @@ On success: call herd_report with check results; do not claim done yourself.
 
 ---
 
-## 附录 A：P0 文件对照
+## 附录 A：文件对照
 
 | 文件 | 职责 |
 |---|---|
 | `src/plan.ts` | 类型、解析、严格校验、环、写冲突、拓扑层级、就绪计算、JSON 序列化 |
 | `src/scope.ts` | 路径归一化、glob/前缀解析、写范围重叠 |
 | `src/cli.ts` | `plan`/`task` 命令、文本/Mermaid/JSON 输出、退出码 |
+| `src/state.ts` | 运行状态、计划 hash、原子写、状态 overlay |
+| `src/locks.ts` | 每 worktree 的 mkdir 锁、stale 回收、锁列表 |
+| `src/runner.ts` | `runPlan`/`verifyNode`、批调度、worktree、brief、等待、checks、证据 |
+| `src/spawn.ts` | tmux + omp 启动（`spawn` 与 runner 共用） |
+| `src/wait.ts` | 状态轮询等待（`wait` 与 runner 共用） |
 | `test/scope.test.ts` | glob/前缀重叠边界 |
 | `test/plan.test.ts` | schema、环、重复 id、未知依赖、写冲突、菱形就绪、门控、警告、示例计划 |
-| `test/plan-cli.test.ts` | 退出码、JSON 输出、默认路径、`show/list/next`、P1 报错 |
+| `test/plan-cli.test.ts` | 退出码、JSON 输出、默认路径、`show/list/next` |
+| `test/runner.test.ts` | 注入 fake spawn/wait/check 的调度、重试、超时、锁、状态与 dry-run |
+| `test/task-runtime.test.ts` | `task run/verify/mark/report/logs/status` 参数与退出码 |
 | `examples/plan.json` | 可校验的示例计划 |
 
 ## 附录 B：验证命令
@@ -568,6 +605,8 @@ bun run build
 bun run src/cli.ts plan validate --file examples/plan.json
 bun run src/cli.ts plan graph --file examples/plan.json --mermaid
 bun run src/cli.ts task next --file examples/plan.json --json
+bun run src/cli.ts task run --file examples/plan.json --dry-run
+bun run src/cli.ts task status --file examples/plan.json --json
 ```
 
 带环计划：在临时文件里构造 `a -> b -> c -> a`，`plan validate` 退出 1，文本模式 stderr 包含 `dependency cycle`，`--json` 的 `errors[0].code` 为 `cycle`。
