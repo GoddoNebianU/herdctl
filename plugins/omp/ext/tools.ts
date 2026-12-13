@@ -16,7 +16,6 @@ import {
   truncateText,
   usageFailure,
   herdStateDir,
-  detectHerdSession,
   isRecord,
   type HerdResult,
   type OmpContext,
@@ -512,7 +511,7 @@ async function herdWait(params: Record<string, unknown>, ctx: OmpContext): Promi
 }
 
 function register(pi: OmpExtensionAPI, definition: OmpToolDefinition): void {
-  pi.registerTool({ ...definition, defaultInactive: true });
+  pi.registerTool(definition);
 }
 
 export default function herdTools(pi: OmpExtensionAPI): void {
@@ -629,20 +628,6 @@ export default function herdTools(pi: OmpExtensionAPI): void {
     parameters: t({ "agents?": t("string[]"), "timeoutSeconds?": t("number"), "settle?": t("number") }),
     approval: "read",
     execute: async (_id, params, _signal, _update, ctx) => herdWait(params, ctx),
-  });
-
-  // Tool schemas stay invisible outside herd sessions. Activation runs after
-  // every extension has registered, so getAllTools() sees this feature's tools.
-  pi.on("session_start", async (_event, ctx: OmpContext) => {
-    try {
-      if (!detectHerdSession(ctx.cwd).active) return;
-      const known = new Set(pi.getAllTools().map((tool) => tool.name));
-      const active = new Set(pi.getActiveTools());
-      const add = HERD_TOOL_NAMES.filter((name) => known.has(name) && !active.has(name));
-      if (add.length > 0) await pi.setActiveTools([...active, ...add]);
-    } catch (error) {
-      pi.logger.warn("herdctl tool activation failed", { error: String(error) });
-    }
   });
 }
 

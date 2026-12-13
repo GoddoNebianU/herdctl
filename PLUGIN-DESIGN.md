@@ -128,7 +128,7 @@
 
 | 工具 | approval | load | 参数（要点） | 输出预算 | 错误语义 |
 |---|---|---|---|---|---|
-| `herd_status` | `read` | essential（仅 herd 会话激活） | `agents?: string[]` | 4 KiB；每 agent 一行 | CLI 失败原样返回；无 agent 返回空数组 |
+| `herd_status` | `read` | essential（默认激活） | `agents?: string[]` | 4 KiB；每 agent 一行 | CLI 失败原样返回；无 agent 返回空数组 |
 | `herd_digest` | `read` | discoverable | `agent: string, lines?: 1..20, files?: boolean` | 8 KiB | 找不到 agent 报可读错误 |
 | `herd_tail` | `read` | discoverable | `agent: string, lines?: 1..80, grep?: string` | 8 KiB | 无匹配返回 `(no match)`，不 dump 全屏 |
 | `herd_wait` | `read` | discoverable | `agents?: string[], timeoutSeconds?: 1..600, settle?: 1..5` | 2 KiB | timeout 返回 `{timedOut:true, states}`，不抛错 |
@@ -160,13 +160,13 @@ herd_spawn: {
 - approval tier 只是 UI/策略元数据，不是硬守卫：omp 的 `tools.approvalMode` schema 默认是 `yolo`，`--auto-approve` 会强制 yolo。`[实测-源码]` `src/tools/approval.ts:96-108`。所以 `herd_spawn`/`herd_send` 仍要在代码里做参数和状态检查。
 - 工具输出必须截断，不能把 pane 内容原样返回。`herd_tail` 默认 40 行，`--grep` 优先；`herd_digest` 默认 2 行；`herd_reflect` 只返回结构化摘要。
 - 工具错误用普通 Error（显示为 tool error），不要静默 fallback。`wait` 的 timeout 是正常结果，因为它需要把当前状态带回给模型。
-- `loadMode: "essential"` + `defaultInactive: true`：herd 会话在 `session_start` 用 `pi.setActiveTools([...pi.getActiveTools(), "herd_status", ...])` 激活；非 herd 会话完全看不到 schema。`[实测-源码]` `defaultInactive` 与 `setActiveTools` 类型见 `extensions/types.d.ts:1027-1029, 1949`，注释明确说 `session_start` 可以塑造首轮工具。
+- 工具默认激活（不设 `defaultInactive`）：`tools` feature 打开后 `herd_*` schema 在任何会话都进入请求。早期设计用 `defaultInactive: true` + `session_start` 里 `pi.setActiveTools(...)` 激活，实测 `omp plugin link` 后 features 可能全关、fixture 会话没有 `session_start` 激活路径，工具会报 "isn't registered"；默认激活更可靠。`defaultInactive` / `setActiveTools` 类型见 `extensions/types.d.ts:1027-1029, 1949`。
 
 ### 3.4 Hook 设计
 
 | 事件 | 插件动作 | 成本/时序 |
 |---|---|---|
-| `session_start` | 读 `HERD_*`；若 managed：加载 prefs（一次 `herdctl prefs list --json`）、激活 `herd_*` 工具；**顶层会话才写 registry**；subagent（`forkTrigger:"task"`）只继承 policy，不写 registry | 每会话一次；CLI 调用约几十 ms，失败则降级 |
+| `session_start` | 读 `HERD_*`；若 managed：加载 prefs（一次 `herdctl prefs list --json`）；**顶层会话才写 registry**；subagent（`forkTrigger:"task"`）只继承 policy，不写 registry | 每会话一次；CLI 调用约几十 ms，失败则降级 |
 | `before_agent_start` | 把稳定 policy/prefs 块追加到 `event.systemPrompt`；返回 `{systemPrompt: [...event.systemPrompt, block]}` | 每轮一次；块内容稳定，约 150–250 tokens `[推断]` |
 | `agent_start` | 仅顶层：registry `state=busy`，`updatedAt=now` | 每轮一次，纯文件写 |
 | `agent_end` | 仅顶层：若 `willContinue`/`awaitingAsyncWork` 则跳过；否则 registry `state=idle`，追加结构化 idle 事件 | 每轮结束一次；替代 title 解析 |
@@ -177,10 +177,10 @@ herd_spawn: {
 
 **启用 gate。** 插件安装在用户级，会出现在所有 cwd，不能无条件注入策略。`session_start` 按以下顺序判断：
 
-1. `HERD_MODE=off` → 全关；`herd_*` 工具不激活，模型只能走 CLI。
-2. `HERD_AGENT_NAME` 存在 → managed worker：注入 policy、写 registry、激活工具。
-3. 当前 cwd 在 `orchestration.roots`（prefs 里的数组，例如 `["~/Code/FOSS"]`）之下，或存在 `.herd/` 标记 → orchestrator 会话：注入 policy、激活工具，但不写 worker registry。
-4. 其他会话 → 不注入、不激活；插件工具保持 inactive，schema 不进入请求。
+1. `HERD_MODE=off` → 关闭 policy 注入与 guard 判定；`herd_*` 工具仍默认注册。
+2. `HERD_AGENT_NAME` 存在 → managed worker：注入 policy、写 registry。
+3. 当前 cwd 在 `orchestration.roots`（prefs 里的数组，例如 `["~/Code/FOSS"]`）之下，或存在 `.herd/` 标记 → orchestrator 会话：注入 policy，但不写 worker registry。
+4. 其他会话 → 不注入 policy；工具照常可用，模型仍可显式调用。
 
 **subagent 必须识别。** `task` 子会话会加载同一批扩展并继承 `HERD_*`；如果它也写 registry/idle，会把父 agent 的状态覆盖成子会话，或产生假 idle。`ctx.sessionManager.getHeader()?.forkTrigger === "task"` 可以识别 Task 子会话；`parentSession` 只说明有父会话，普通 fork 也有，不能单独用。`[实测-源码]` `src/session/session-entries.ts:95,148-157`。subagent 仍然要注入 policy 和运行 guard，但不写 agent registry、不发 idle 事件。
 
@@ -409,7 +409,7 @@ worktree 的边界：
 
 | 阶段 | 内容 | 验收 | 回滚 |
 |---|---|---|---|
-| **P0 只读工具 + policy 注入** | 插件骨架；`tools` feature 先只注册 `herd_status/digest/tail/prefs/reflect/doctor`；`session_start` 激活；`before_agent_start` 注入 policy/prefs；顶层 registry 写 `session_start/agent_start/agent_end`；CLI `--json` 稳定；`HERD_TMUX_SOCKET` | 真实 omp 会话里工具可见；policy 块出现在 system prompt；非 herd 会话无 schema；`status` 仍工作 | `omp plugin disable @herdctl/omp-plugin`；skill/AGENTS.md 原样可用 |
+| **P0 只读工具 + policy 注入** | 插件骨架；`tools` feature 先只注册 `herd_status/digest/tail/prefs/reflect/doctor`，默认激活；`before_agent_start` 注入 policy/prefs；顶层 registry 写 `session_start/agent_start/agent_end`；CLI `--json` 稳定；`HERD_TMUX_SOCKET` | 真实 omp 会话里工具可见且可直接调用；policy 块只出现在 herd 会话 system prompt；`status` 仍工作 | `omp plugin disable @herdctl/omp-plugin`；skill/AGENTS.md 原样可用 |
 | **P1 spawn/worktree/owner** | `herd_spawn`；CLI `spawn --role/--worktree/--env/--no-title`；brief 落盘；writer 锁；`herd_cleanup`；`status` 优先 registry | 两次 spawn 同 repo 第二次返回 reuse；worktree/branch 正确；cwd 正确；清理拒绝脏树 | 继续用 `herdctl spawn` 手动指定 `--dir`；不启用 spawn 工具 |
 | **P2 写边界 guard** | `guard` feature；research/review 角色 block 写工具/bash/eval/task；implement 的 write/edit 路径 containment；bash 默认 observe；可选 bwrap | research 越界写被阻止；implement 写 worktree 外被阻止；bash 绕过案例记录在案；bwrap 下写入失败 | `omp plugin features @herdctl/omp-plugin --set policy,tools`（保持默认集合，不含 guard）；`HERD_MODE=observe` |
 | **P3 统一 idle** | 打开 `idle` feature（默认改为 true）；插件 `agent_end` 写 JSONL；`notify --hook` 兼容新旧；managed 会话不再要求 tmux title hook；`status` registry 优先 | 短会话 `agent_end` 产生一个事件；`notify` 收到 agent 名；不装 title hook 也能工作 | 旧 `hook install` + `idle.panes` 路径保留；插件 idle feature 可关 |
@@ -494,7 +494,7 @@ E2E 必须让“插件没加载”时失败：例如 `herd_status` 不在工具�
 - `before_agent_start` 的 `systemPrompt` 输入与返回值：`extensions/types.d.ts:1139-1147, 1598-1602`。`[实测-源码]`
 - 每轮 override 只活一轮：`src/session/session-tools.ts:826-839`、`src/session/agent-session.ts:11762`。`[实测-源码]`
 - Hooks 的 `BeforeAgentStartEventResult` 只有 `message`，不能替换 system prompt：`dist/types/extensibility/hooks/types.d.ts:198-201`。`[实测-源码]`
-- `defaultInactive` / `setActiveTools`：`extensions/types.d.ts:1027-1029, 1949`。`[实测-源码]`
+- `defaultInactive` / `setActiveTools`（当前不用，工具默认激活）：`extensions/types.d.ts:1027-1029, 1949`。`[实测-源码]`
 - 插件工具通过 `getAllPluginToolPaths` 进入 custom tools：`src/extensibility/custom-tools/loader.ts:323-328`；manifest entry 解析：`src/extensibility/plugins/loader.ts:376-443`。`[实测-源码]`
 - 插件 settings 没有运行时注入：`rg -n "getPluginSettings\\(" src` 只命中 `cli/plugin-cli.ts` 和 `extensibility/plugins/loader.ts`；`ExtensionAPI`/`CustomToolAPI` 无该字段。`[实测-源码]`
 - `omp --no-title`、`--no-extensions`、`--no-tools`、`--auto-approve`：`omp --help`。`[实测]`

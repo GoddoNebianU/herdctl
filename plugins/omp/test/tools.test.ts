@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  HERD_TOOL_NAMES,
   digestArgs,
   nextArgs,
   planArgs,
@@ -12,6 +13,7 @@ import {
   timeoutStates,
   waitArgs,
 } from "../ext/tools";
+import herdTools from "../ext/tools";
 
 describe("read-only tool arguments", () => {
   test("status forwards selectors and --json", () => {
@@ -135,5 +137,22 @@ describe("wait timeout", () => {
   test("other failures stay failures", () => {
     expect(timeoutStates({ ok: false, code: 1, stdout: "", stderr: "boom" })).toBeUndefined();
     expect(timeoutStates({ ok: false, code: 3, stdout: "", stderr: "busy" })).toBeUndefined();
+  });
+});
+
+describe("tool registration", () => {
+  test("every herd tool registers active by default", () => {
+    const registered: Array<{ name: string; defaultInactive?: boolean }> = [];
+    const fakePi = {
+      arktype: ((shape: unknown) => shape) as never,
+      registerTool: (definition: { name: string; defaultInactive?: boolean }) => {
+        registered.push(definition);
+      },
+      on: () => {},
+      logger: { warn: () => {} },
+    };
+    herdTools(fakePi as never);
+    expect(registered.map((tool) => tool.name)).toEqual([...HERD_TOOL_NAMES]);
+    expect(registered.every((tool) => tool.defaultInactive !== true)).toBe(true);
   });
 });

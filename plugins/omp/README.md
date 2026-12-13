@@ -8,12 +8,16 @@ wait / send / prefs / plan 的解析逻辑；插件被关闭时 CLI 仍是唯一
 
 ```sh
 omp plugin link plugins/omp
+omp plugin features @herdctl/omp-plugin --enable policy,tools,idle
 omp plugin list
 omp plugin features @herdctl/omp-plugin
 ```
 
 `link` 只写 omp 的插件目录；插件本身不会修改你的全局 omp 配置或 herdctl
-prefs。卸载：`omp plugin uninstall @herdctl/omp-plugin`。
+prefs。`link` 之后 features 可能全关，必须显式 `--enable` 打开
+`policy,tools,idle`；`guard` 默认关，需要时再加
+`omp plugin features @herdctl/omp-plugin --enable guard`。卸载：
+`omp plugin uninstall @herdctl/omp-plugin`。
 
 ## Features
 
@@ -35,14 +39,15 @@ omp plugin features @herdctl/omp-plugin --set policy,tools,guard,idle
 
 ## 激活条件
 
-插件安装在用户级，但只在 herd 上下文中注入策略并激活工具：
+`tools` feature 打开后，`herd_*` 工具在任何会话默认注册且可用，不需要
+herd 上下文。`policy` feature 只在 herd 上下文中注入策略块：
 
 - `HERD_AGENT_NAME` 存在（managed worker）；或
 - 项目根向上存在 `.herd/` 标记、`plans/default.json`、`.herd/plan.json`；或
 - `HERD_PLAN` 指向一个计划文件；或
 - 当前目录在 prefs 的 `orchestration.roots` 之下。
 
-`HERD_MODE=off` 全关。非 herd 会话不注入、不激活工具，schema 不进入请求。
+`HERD_MODE=off` 关闭策略注入与 guard 写入边界判断，工具仍然注册。
 
 ## 工具
 
@@ -98,7 +103,7 @@ bun test plugins/omp
 bunx tsc --noEmit -p plugins/omp
 omp plugin link plugins/omp
 omp plugin list
-HERD_AGENT_NAME=e2e omp -p "call herd_status"
+omp -p "call herd_status"
 ```
 
 `omp plugin link` 会写用户级插件目录；CI/临时环境请用临时 `HOME` 或
