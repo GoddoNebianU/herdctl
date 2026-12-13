@@ -4,6 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
 import { HerdError } from "./errors";
+import { buildIdleMessage, idleTransitions } from "./notify";
 import { cleanPane, parseFooter } from "./omp";
 import {
   capturePane,
@@ -39,6 +40,7 @@ Commands:
   send <agent> <text>     Paste a message and press Enter
   wait [agent...]         Block until idle/busy/pattern
   watch [agent...]        Print state transitions only
+  notify [agent...]       Inject an idle notice into a target pane or hook
   spawn <name>            Start omp in a new tmux session/window
   doctor                  Check tmux/omp/bun and count agents
 
@@ -85,6 +87,15 @@ const WATCH_HELP = `Usage: herdctl watch [agent...] [--interval SECONDS] [--hear
 Prints only state transitions. With --jsonl, appends one JSON object per
 transition. Safe to background and tail; no model calls are made.`;
 
+const NOTIFY_HELP = `Usage: herdctl notify [agent...] (--to TARGET | --exec CMD)
+       [--debounce SECONDS] [--interval SECONDS] [--initial] [--once]
+       [--dry-run] [--jsonl PATH]
+
+Watches child agents and, when one goes idle, batches idle events and injects a
+compact notice into TARGET (an omp pane) after TARGET is idle. It never types
+into a busy turn. --exec receives the message on stdin and in HERDCTL_MESSAGE.
+--initial also reports agents that are already idle at startup.`;
+
 const SPAWN_HELP = `Usage: herdctl spawn <name> --dir DIR (--brief FILE | --prompt TEXT)
        [--group SESSION] [--window-name NAME] [--model MODEL]
        [--no-auto-approve] [--json]
@@ -104,6 +115,17 @@ function printHelp(): void {
 function compactStatus(agent: AgentStatus): string {
   const time = agent.elapsed ?? "-";
   return `${agent.name} ${agent.state} ${time} ctx ${formatPct(agent.contextPct)} cost ${formatUsd(agent.costUsd)}`;
+}
+
+function resolveOneAgent(selector: string): AgentStatus {
+  const agents = collectAgents({ query: [selector] });
+  if (agents.length !== 1) {
+    const names = agents.map((agent) => agent.name).join(", ");
+    throw new HerdError(
+      `"${selector}" matched ${agents.length} panes${names ? ` (${names})` : ""}; use a more specific selector`,
+    );
+  }
+  return agents[0]!;
 }
 
 function cmdStatus(argv: string[]): void {
@@ -346,13 +368,7 @@ async function cmdSend(argv: string[]): Promise<void> {
   if (file) text = file === "-" ? (await Bun.stdin.text()).trim() : readFileSync(resolve(file), "utf8").trim();
   if (!text) throw new HerdError("send needs text or --file");
 
-  const agents = collectAgents({ query: [target] });
-  if (agents.length !== 1) {
-    throw new HerdError(
-      `"${target}" matched ${agents.length} panes (${agents.map((agent) => agent.name).join(", ")}); use a more specific selector`,
-    );
-  }
-  const agent = agents[0]!;
+  const agent = resolveOneAgent(target);
   if (!parsed.flags.force) {
     if (agent.attention) throw new HerdError(`"${agent.name}" is waiting: ${agent.attention}; use --force`, 3);
     if (agent.state === "busy") {
@@ -524,6 +540,179 @@ function cmdWatch(argv: string[]): Promise<void> | void {
   })();
 }
 
+function runExecHook(command: string, message: string, agents: AgentStatus[]): boolean {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[key] = value;
+  }
+  env.HERDCTL_MESSAGE = message;
+  env.HERDCTL_AGENTS = agents.map((agent) => agent.name).join(",");
+  const result = Bun.spawnSync(["sh", "-c", command], {
+    stdin: new TextEncoder().encode(message),
+    env,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  return result.exitCode === 0;
+}
+
+async function cmdNotify(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    to: { type: "value" },
+    exec: { type: "value" },
+    debounce: { type: "value" },
+    interval: { type: "value" },
+    initial: { type: "bool" },
+    once: { type: "bool" },
+    "dry-run": { type: "bool" },
+    jsonl: { type: "value" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(NOTIFY_HELP);
+    return;
+  }
+
+  const to = stringFlag(parsed.flags, "to");
+  const execCommand = stringFlag(parsed.flags, "exec");
+  if (!to && !execCommand) throw new HerdError("notify needs --to TARGET or --exec CMD");
+  if (to && execCommand) throw new HerdError("use --to or --exec, not both");
+
+  const debounce = numberFlag(parsed.flags, "debounce", 8);
+  const interval = Math.max(0.5, numberFlag(parsed.flags, "interval", 3));
+  const jsonl = stringFlag(parsed.flags, "jsonl");
+  const dryRun = Boolean(parsed.flags["dry-run"]);
+
+  const target = to ? resolveOneAgent(to) : undefined;
+  let children = collectAgents({ query: parsed.positionals, recentLines: 1 });
+  if (target) children = children.filter((agent) => agent.target !== target.target);
+  if (children.length === 0) throw new HerdError("notify has no child agents to watch");
+
+  const childTargets = children.map((agent) => agent.target);
+  const previous = new Map<string, AgentStatus["state"]>();
+  const pending = new Map<string, AgentStatus>();
+  let lastIdleAt = 0;
+  let waitingLogged = false;
+
+  const writeEvent = (event: string, data: Record<string, unknown> = {}): void => {
+    if (!jsonl) return;
+    appendFileSync(
+      resolve(jsonl),
+      `${JSON.stringify({ at: new Date().toISOString(), event, ...data })}\n`,
+    );
+  };
+  const log = (message: string): void => {
+    const stamp = new Date().toLocaleTimeString("en-GB", { hour12: false });
+    console.log(`[${stamp}] ${message}`);
+  };
+
+  for (const agent of children) {
+    previous.set(agent.target, agent.state);
+    if (parsed.flags.initial && agent.state === "idle") {
+      pending.set(agent.target, agent);
+      lastIdleAt = Date.now();
+      log(`queued initial ${agent.name} idle`);
+      writeEvent("idle", {
+        name: agent.name,
+        target: agent.target,
+        task: agent.task,
+        contextPct: agent.contextPct,
+        costUsd: agent.costUsd,
+        lastLine: agent.lastLine,
+        initial: true,
+      });
+    }
+  }
+
+  const destination = target ? target.name : `exec: ${execCommand}`;
+  log(`watching ${children.length} agent(s) -> ${destination}`);
+
+  let running = true;
+  process.on("SIGINT", () => {
+    running = false;
+  });
+
+  let failures = 0;
+  while (running) {
+    let current: AgentStatus[];
+    try {
+      current = collectAgents({ query: childTargets, recentLines: 1 });
+      failures = 0;
+    } catch (error) {
+      failures += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      log(`watch error (${failures}/5): ${message}`);
+      writeEvent("error", { message });
+      if (failures >= 5) throw error;
+      await Bun.sleep(interval * 1000);
+      continue;
+    }
+
+    for (const agent of idleTransitions(previous, current)) {
+      pending.set(agent.target, agent);
+      lastIdleAt = Date.now();
+      waitingLogged = false;
+      log(`queued ${agent.name} idle`);
+      writeEvent("idle", {
+        name: agent.name,
+        target: agent.target,
+        task: agent.task,
+        contextPct: agent.contextPct,
+        costUsd: agent.costUsd,
+        lastLine: agent.lastLine,
+      });
+    }
+    for (const agent of current) previous.set(agent.target, agent.state);
+
+    if (pending.size > 0 && Date.now() - lastIdleAt >= debounce * 1000) {
+      const batch = [...pending.values()].sort((left, right) => left.name.localeCompare(right.name));
+      const message = buildIdleMessage(batch);
+
+      if (dryRun) {
+        console.log(message);
+        log(`dry-run ${batch.length} agent(s)`);
+        writeEvent("dry-run", { names: batch.map((agent) => agent.name) });
+        pending.clear();
+        lastIdleAt = 0;
+        waitingLogged = false;
+        if (parsed.flags.once) break;
+      } else if (execCommand) {
+        const ok = runExecHook(execCommand, message, batch);
+        log(`${ok ? "exec ok" : "exec failed"} for ${batch.length} agent(s)`);
+        writeEvent("exec", { names: batch.map((agent) => agent.name), ok });
+        pending.clear();
+        lastIdleAt = 0;
+        waitingLogged = false;
+        if (parsed.flags.once) break;
+      } else if (target) {
+        const targetNow = collectAgents({ query: [target.target] })[0];
+        if (!targetNow) throw new HerdError(`target pane ${target.target} disappeared`);
+        if (targetNow.attention) {
+          if (!waitingLogged) log(`waiting: ${target.name} shows ${targetNow.attention}`);
+          waitingLogged = true;
+        } else if (targetNow.state !== "idle") {
+          if (!waitingLogged) log(`waiting for ${target.name} to be idle`);
+          waitingLogged = true;
+        } else {
+          await sendText(target.target, message, true);
+          log(`notified ${batch.length} agent(s) -> ${target.name}`);
+          writeEvent("notified", {
+            names: batch.map((agent) => agent.name),
+            target: target.target,
+          });
+          pending.clear();
+          lastIdleAt = 0;
+          waitingLogged = false;
+          if (parsed.flags.once) break;
+        }
+      }
+    }
+
+    if (!running) break;
+    await Bun.sleep(interval * 1000);
+  }
+}
+
 function cmdSpawn(argv: string[]): void {
   const parsed = parseArgs(argv, {
     dir: { type: "value" },
@@ -668,6 +857,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "watch":
       await cmdWatch(rest);
+      return;
+    case "notify":
+      await cmdNotify(rest);
       return;
     case "spawn":
       cmdSpawn(rest);

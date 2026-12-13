@@ -101,6 +101,12 @@ herdctl wait hcr bunny planewar pvz --timeout 600
 
 # Cheap monitor: prints only transitions
 herdctl watch --interval 5 --jsonl /tmp/herd.jsonl
+
+# Wake this orchestrator when a child goes idle
+herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8
+
+# Or run any hook; the message arrives on stdin and in HERDCTL_MESSAGE
+herdctl notify hcr bunny --exec 'notify-send herdctl "$HERDCTL_MESSAGE"'
 ```
 
 ### Spawning
@@ -133,6 +139,7 @@ a new session named after the agent is created.
 | `send` | Paste text and press Enter, with busy/approval guards. `--force`, `--file`, `--wait`. |
 | `wait` | Block until every selected agent is idle, busy, or matches a regex. |
 | `watch` | Print state transitions only; optional JSONL log. |
+| `notify` | Batch idle transitions and inject a compact notice into an idle target pane, or run a hook. |
 | `spawn` | Start omp detached in a new tmux session or window. |
 | `doctor` | Check tmux/omp/bun and count live agents. |
 
@@ -149,6 +156,33 @@ An agent can be addressed by any of:
 
 With no selector, `herdctl` lists all omp panes and deduplicates linked windows
 (the same pane shown in a group session and a standalone session counts once).
+
+## Idle notifications
+
+`notify` turns idle transitions into a message without polling the parent itself:
+
+```bash
+herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8 --jsonl /tmp/herd.jsonl
+```
+
+- `--to` must resolve to one omp pane. When a child goes idle, `notify` batches
+  idle events for `--debounce` seconds, then waits for the target to be idle
+  before typing. It never injects into a busy turn.
+- `--initial` also reports children that are already idle when the watcher
+  starts.
+- `--once` exits after the first notification, useful in scripts.
+- `--dry-run` prints the message and does not send.
+- `--exec CMD` runs a shell hook instead of typing into tmux. The message is on
+  stdin and in `HERDCTL_MESSAGE`; agent names are in `HERDCTL_AGENTS`.
+
+Example hook:
+
+```bash
+herdctl notify hcr bunny --exec 'notify-send "herdctl" "$HERDCTL_MESSAGE"'
+```
+
+Notifications are intentionally small: one header, one line per agent, and the
+last activity line. Run `herdctl digest <name>` after the wake-up for detail.
 
 ## Exit codes
 

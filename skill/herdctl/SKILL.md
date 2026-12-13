@@ -82,6 +82,24 @@ It prints only state transitions, not screens. Run it in the background and
 read the log later. `--heartbeat 300` emits a periodic snapshot if nothing
 changes.
 
+## Get woken on idle
+
+Instead of polling, hand idle transitions to a hook:
+
+```bash
+herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8
+```
+
+- `--to` waits until that pane is idle before typing, so it will not interrupt
+  an active orchestrator turn. The message is batched across the debounce
+  window.
+- `--exec 'cmd'` runs a shell command instead; the message is on stdin and in
+  `HERDCTL_MESSAGE`.
+- `--once` exits after the first batch; `--initial` includes agents already
+  idle at startup; `--dry-run` prints the notice.
+- Keep the message compact. On wake-up, run `digest` for the named agent, not
+  for all agents.
+
 ## Spawn a new agent
 
 ```bash
