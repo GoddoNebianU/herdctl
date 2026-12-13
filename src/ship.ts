@@ -14,6 +14,11 @@ export const GITIGNORE_ENTRIES = [
 
 export type FileAction = "created" | "exists" | "would-create";
 
+export interface GitIdentity {
+  name: string;
+  email: string;
+}
+
 export interface ShipOptions {
   dir?: string;
   repo: string;
@@ -23,6 +28,7 @@ export interface ShipOptions {
   dryRun?: boolean;
   noPush?: boolean;
   force?: boolean;
+  gitUser?: GitIdentity;
 }
 
 export interface ShipResult {
@@ -363,7 +369,17 @@ export function runShip(options: ShipOptions): ShipResult {
     commit = null;
   } else if (staged.code === 1) {
     const message = options.message?.trim() || `chore: publish ${repo}`;
-    git(dir, ["commit", "-m", message], "git commit");
+    const commitArgs = ["commit"];
+    if (options.gitUser) {
+      commitArgs.unshift(
+        "-c",
+        `user.name=${options.gitUser.name}`,
+        "-c",
+        `user.email=${options.gitUser.email}`,
+      );
+    }
+    commitArgs.push("-m", message);
+    git(dir, commitArgs, "git commit");
     commit = currentCommit(dir);
   } else {
     throw new HerdError(`git diff --cached failed: ${detail(staged) || `exit ${staged.code}`}`);

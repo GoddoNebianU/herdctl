@@ -171,22 +171,19 @@ describe("runShip", () => {
 
   test("initializes main when the directory is not a repository", () => {
     const dir = tempDir("herdctl-ship-init-");
-    const configDir = tempDir("herdctl-ship-config-");
-    const configPath = join(configDir, "gitconfig");
-    const previous = process.env.GIT_CONFIG_GLOBAL;
     try {
-      writeFileSync(configPath, "[user]\n\tname = herdctl test\n\temail = herdctl@example.com\n");
-      process.env.GIT_CONFIG_GLOBAL = configPath;
-      const result = runShip({ dir, repo: "fresh", noPush: true });
+      const result = runShip({
+        dir,
+        repo: "fresh",
+        noPush: true,
+        gitUser: { name: "herdctl test", email: "herdctl@example.com" },
+      });
       expect(result.gitInit).toBe(true);
       expect(result.commit).not.toBeNull();
       expect(git(dir, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("main");
       expect(git(dir, "log", "-1", "--pretty=%s").trim()).toBe("chore: publish fresh");
     } finally {
-      if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-      else process.env.GIT_CONFIG_GLOBAL = previous;
       rmSync(dir, { recursive: true, force: true });
-      rmSync(configDir, { recursive: true, force: true });
     }
   });
 
