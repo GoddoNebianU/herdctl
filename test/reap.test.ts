@@ -98,6 +98,56 @@ describe("selectReapable", () => {
     const selection = selectReapable([agent({ elapsedSeconds: 0 })], {});
     expect(selection.kill).toHaveLength(1);
   });
+
+  test("idle agents without elapsed qualify at threshold zero", () => {
+    const selection = selectReapable(
+      [agent({ elapsed: undefined, elapsedSeconds: undefined, sessionCreatedAt: undefined })],
+      {},
+    );
+    expect(selection.kill.map((entry) => entry.session)).toEqual(["alpha"]);
+    expect(selection.skipped).toEqual([]);
+  });
+
+  test("idle agents without elapsed fall back to session age", () => {
+    const now = Date.UTC(2026, 0, 1);
+    const nowSeconds = Math.floor(now / 1000);
+    const selection = selectReapable(
+      [
+        agent({ name: "old", session: "old", elapsed: undefined, elapsedSeconds: undefined, sessionCreatedAt: nowSeconds - 20 * 60 }),
+        agent({ name: "fresh", session: "fresh", elapsed: undefined, elapsedSeconds: undefined, sessionCreatedAt: nowSeconds - 5 * 60 }),
+      ],
+      { idleMinutes: 10, now },
+    );
+    expect(selection.kill.map((entry) => entry.session)).toEqual(["old"]);
+    expect(selection.skipped).toEqual([{ name: "fresh", session: "fresh", reason: "idle 5m < 10m" }]);
+  });
+
+  test("idle agents without elapsed or session age are skipped past threshold zero", () => {
+    const selection = selectReapable(
+      [agent({ elapsed: undefined, elapsedSeconds: undefined, sessionCreatedAt: undefined })],
+      { idleMinutes: 10 },
+    );
+    expect(selection.kill).toHaveLength(0);
+    expect(selection.skipped.map((entry) => entry.reason)).toEqual(["no idle duration"]);
+  });
+
+  test("keep, current and multi-window still win without elapsed", () => {
+    const stale = { elapsed: undefined, elapsedSeconds: undefined, sessionCreatedAt: 1 };
+    const selection = selectReapable(
+      [
+        agent({ name: "kept", session: "kept", ...stale }),
+        agent({ name: "here", session: "here", ...stale }),
+        agent({ name: "group", session: "group", ...stale }),
+      ],
+      { keep: ["kept"], currentSession: "here", windowCounts: new Map([["group", 2]]), idleMinutes: 10 },
+    );
+    expect(selection.kill).toHaveLength(0);
+    expect(selection.skipped.map((entry) => entry.reason)).toEqual([
+      "kept (--keep)",
+      "current session",
+      "multi-window session (2 windows)",
+    ]);
+  });
 });
 
 describe("executeReap", () => {

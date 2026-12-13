@@ -10,6 +10,7 @@ export interface Pane {
   command: string;
   path: string;
   attached: boolean;
+  createdAt?: number;
   title: string;
 }
 
@@ -30,6 +31,7 @@ const PANE_FORMAT = [
   "#{pane_current_command}",
   "#{pane_current_path}",
   "#{session_attached}",
+  "#{session_created}",
   "#{pane_title}",
 ].join("\t");
 
@@ -66,7 +68,7 @@ export function listPanes(): Pane[] {
   for (const line of result.stdout.split("\n")) {
     if (!line) continue;
     const fields = line.split("\t");
-    if (fields.length < 10) continue;
+    if (fields.length < 11) continue;
     panes.push({
       session: fields[0] ?? "",
       windowIndex: Number(fields[1]),
@@ -77,7 +79,8 @@ export function listPanes(): Pane[] {
       command: fields[6] ?? "",
       path: fields[7] ?? "",
       attached: fields[8] === "1",
-      title: fields.slice(9).join("\t"),
+      createdAt: Number(fields[9]),
+      title: fields.slice(10).join("\t"),
     });
   }
   return panes;

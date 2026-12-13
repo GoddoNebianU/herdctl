@@ -30,6 +30,7 @@ export interface AgentStatus {
   state: AgentState;
   elapsed?: string;
   elapsedSeconds?: number;
+  sessionCreatedAt?: number;
   contextPct?: number;
   contextWindow?: string;
   costUsd?: number;
@@ -223,6 +224,7 @@ function readAgent(pane: Pane, panes: Pane[], options: CollectOptions): AgentSta
     state,
     elapsed: footer.elapsed,
     elapsedSeconds: footer.elapsedSeconds,
+    sessionCreatedAt: pane.createdAt,
     contextPct: footer.contextPct,
     contextWindow: footer.contextWindow,
     costUsd: footer.costUsd,

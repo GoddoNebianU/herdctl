@@ -13,6 +13,7 @@ export interface ReapOptions {
   keep?: string[];
   currentSession?: string | null;
   windowCounts?: Map<string, number>;
+  now?: number;
 }
 
 export interface ReapSelection {
@@ -47,6 +48,13 @@ export function sessionWindowCounts(panes: Pane[]): Map<string, number> {
   return counts;
 }
 
+function idleSeconds(agent: AgentStatus, threshold: number, now: number): number | undefined {
+  if (agent.elapsedSeconds !== undefined) return agent.elapsedSeconds;
+  if (threshold <= 0) return 0;
+  if (agent.sessionCreatedAt === undefined) return undefined;
+  return Math.max(0, Math.floor(now / 1000) - agent.sessionCreatedAt);
+}
+
 function keepMatches(agent: AgentStatus, keep: string[]): boolean {
   const keys = new Set([
     agent.name,
@@ -60,6 +68,7 @@ function keepMatches(agent: AgentStatus, keep: string[]): boolean {
 
 export function selectReapable(agents: AgentStatus[], options: ReapOptions = {}): ReapSelection {
   const threshold = (options.idleMinutes ?? 0) * 60;
+  const now = options.now ?? Date.now();
   const keep = (options.keep ?? []).map((entry) => entry.trim()).filter(Boolean);
   const counts = options.windowCounts ?? new Map<string, number>();
   const kill: AgentStatus[] = [];
@@ -74,12 +83,13 @@ export function selectReapable(agents: AgentStatus[], options: ReapOptions = {})
       skip(`state=${agent.state}`);
       continue;
     }
-    if (agent.elapsedSeconds === undefined) {
-      skip("no elapsed time");
+    const idle = idleSeconds(agent, threshold, now);
+    if (idle === undefined) {
+      skip("no idle duration");
       continue;
     }
-    if (agent.elapsedSeconds < threshold) {
-      skip(`idle ${formatDuration(agent.elapsedSeconds)} < ${formatDuration(threshold)}`);
+    if (idle < threshold) {
+      skip(`idle ${formatDuration(idle)} < ${formatDuration(threshold)}`);
       continue;
     }
     if (keepMatches(agent, keep)) {
