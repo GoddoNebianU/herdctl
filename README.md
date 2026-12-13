@@ -1,0 +1,240 @@
+# herdctl
+
+![ci](https://github.com/GoddoNebianU/herdctl/actions/workflows/ci.yml/badge.svg)
+
+Token-frugal orchestration for [omp](https://omp.sh) agents running in tmux.
+
+`herdctl` lets one agent supervise several long-running omp sessions without
+dumping entire terminal panes into its context. It reads the pane title for
+busy/idle state and only a few footer lines for model, context, and cost. One
+`status` call is a single line per agent; `digest` adds the last activity and
+workspace state only when you ask for it.
+
+```text
+$ herdctl status
+AGENT     STATE  TIME  CTX    COST   DIR                TASK
+hcr       busy   14m   8.0%   $0.05  hill-climb-racing  🏎️ CLIMB: Build playable Hill Climb Racing
+bunny     busy   14m   9.8%   $0.07  bunny-shooter      🐰 BUNNY: Build bunny shooter game
+planewar  busy   14m   6.7%   $0.04  plane-war          ✈️ PLANE: Build plane war shmup
+pvz       idle   15m   12.8%  $0.08  plants-vs-zombies  🧟 PVZ: Build Plants vs. Zombies
+```
+
+No daemon, no API calls, no session database. It is a thin, auditable layer
+over `tmux list-panes`, `tmux capture-pane` with a small line budget, and
+`tmux send-keys`.
+
+## Why
+
+When you run four or more coding agents in parallel, the expensive part is not
+starting them. It is checking on them. A raw `tmux capture-pane` can be
+hundreds of lines of TUI chrome and stale output. Doing that for every agent,
+every few minutes, burns context and hides the one signal you need: is it still
+working, did it stop, and what was the last thing it did?
+
+`herdctl` turns that into a few hundred bytes per agent:
+
+- `status --porcelain` for a polling loop.
+- `digest` when an agent goes idle.
+- `tail --grep` only when something looks wrong.
+- `send --wait` to steer and block for exactly one turn.
+- `watch` to emit state transitions, not screens.
+
+## How it works
+
+omp paints a small status title on its tmux pane:
+
+| Pane title | Meaning |
+| --- | --- |
+| `π > 🐰 BUNNY: ...` | idle, waiting for input |
+| `π ⠇ 🐰 BUNNY: ...` | busy, working |
+
+The footer carries the rest:
+
+```text
+⠙ 2s · ◒ DeepSeek V4.1 Flash 1017 · 🗑 omp-probe · ◫ 1.4%/1M ⟲ · $0.00
+```
+
+`herdctl` recognizes any Braille spinner frame as busy, treats `π >` as idle,
+and parses the footer for elapsed time, context percentage, model, and cost.
+If omp changes its chrome, the state degrades to `unknown`; nothing else is
+guessed.
+
+## Install
+
+Bun 1.2+ and tmux are required. omp is optional for the CLI itself, but the
+status parser targets its TUI.
+
+```bash
+git clone https://github.com/GoddoNebianU/herdctl.git
+cd herdctl
+bun install
+bun link          # puts herdctl on PATH
+herdctl doctor
+```
+
+Or build a standalone binary:
+
+```bash
+bun run build
+./dist/herdctl doctor
+```
+
+## Quick start
+
+```bash
+# What is running?
+herdctl status
+herdctl status --porcelain          # pipe-friendly, no header
+herdctl status games                # all windows in the "games" session
+
+# What did the idle agent just do?
+herdctl digest hcr --lines 2
+
+# Inspect only failures
+herdctl tail hcr -n 60 --grep 'error|failed|ENOENT'
+
+# Send a correction and wait for the turn to finish
+herdctl send hcr "Build fails on the wheel constraint. Fix it and run bun run build." --wait
+
+# Block until all four are idle (or 10 minutes)
+herdctl wait hcr bunny planewar pvz --timeout 600
+
+# Cheap monitor: prints only transitions
+herdctl watch --interval 5 --jsonl /tmp/herd.jsonl
+```
+
+### Spawning
+
+```bash
+herdctl spawn hcr \
+  --dir ../hill-climb-racing \
+  --brief BRIEF.md \
+  --group games
+
+herdctl spawn pvz \
+  --dir ../plants-vs-zombies \
+  --brief BRIEF.md \
+  --group games \
+  --model deepseek-chat
+```
+
+`--brief` sends a compact prompt telling omp to read and execute the file, so
+the brief stays on disk instead of in the parent agent's context. `--group`
+adds a window to an existing tmux session (or creates it). Without `--group`,
+a new session named after the agent is created.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `status`, `ls` | One compact line per agent. `--json`, `--porcelain`, `--wide`. |
+| `digest` | Status, workspace file counts, newest file, last N lines, errors/prompts. |
+| `tail` | Clean recent output. `--raw`, `--grep`, `--footer`, `-n`. |
+| `send` | Paste text and press Enter, with busy/approval guards. `--force`, `--file`, `--wait`. |
+| `wait` | Block until every selected agent is idle, busy, or matches a regex. |
+| `watch` | Print state transitions only; optional JSONL log. |
+| `spawn` | Start omp detached in a new tmux session or window. |
+| `doctor` | Check tmux/omp/bun and count live agents. |
+
+### Selectors
+
+An agent can be addressed by any of:
+
+- tmux session name: `hcr`
+- `session:window`: `games:2`
+- pane id: `%12`
+- window name
+- directory basename: `hill-climb-racing`
+- substring of the task title
+
+With no selector, `herdctl` lists all omp panes and deduplicates linked windows
+(the same pane shown in a group session and a standalone session counts once).
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1 | usage or runtime error |
+| 2 | `wait` timed out |
+| 3 | refused to send because the agent is busy or waiting for approval |
+
+## JSON and scripting
+
+`status --json` returns the full agent array:
+
+```json
+[
+  {
+    "name": "hcr",
+    "state": "busy",
+    "target": "%12",
+    "dir": "/home/me/Code/hill-climb-racing",
+    "task": "🏎️ CLIMB: Build playable Hill Climb Racing",
+    "elapsed": "14m",
+    "contextPct": 8.0,
+    "contextWindow": "1M",
+    "costUsd": 0.05,
+    "model": "DeepSeek V4.1 Flash 1017",
+    "lastLine": "⎋ Running bun run build"
+  }
+]
+```
+
+For polling loops, prefer `--porcelain`:
+
+```bash
+herdctl status --porcelain | while IFS='|' read -r name state time ctx cost dir task; do
+  [ "$state" = idle ] && echo "$name finished: $task"
+done
+```
+
+`watch --jsonl FILE` appends one JSON object per transition. That is the
+cheapest way to keep a long-running audit trail without a daemon.
+
+## Skill
+
+The repository ships an omp skill that teaches an orchestrator when to use
+each command. omp 19.x discovers user skills in `~/.omp/agent/skills`:
+
+```bash
+mkdir -p ~/.omp/agent/skills
+ln -sfn "$PWD/skill/herdctl" ~/.omp/agent/skills/herdctl
+omp render-system | grep herdctl
+```
+
+The skill emphasizes `status --porcelain` for polling, `digest` on transitions,
+`tail --grep` for failures, and `send --wait` for one-turn steering.
+
+## Design notes
+
+- **One signal per call.** `status` reads the title plus the last 18 lines and
+  returns one line per agent. `digest` is opt-in.
+- **No direct process control.** It never sends signals. `send` types into the
+  omp composer, exactly like a human at the keyboard. `tmux` remains the
+  supervisor.
+- **Approval guard.** `send` refuses when a pane shows an Allow/Deny menu or a
+  y/n prompt, so an orchestrator does not type a prompt into a confirmation
+  dialog. `--force` overrides it.
+- **Linked panes.** tmux group sessions show the same pane twice. `status`
+  deduplicates by pid and prefers the standalone session.
+- **TUI drift.** The parser is deliberately small. If the footer shape changes,
+  unknown fields become `undefined`; `doctor` still works.
+
+## Development
+
+```bash
+bun install
+bun test
+bunx tsc --noEmit
+bun run build
+```
+
+The test suite covers title/footer parsing, TUI cleaning, argument parsing,
+shell quoting, and workspace inspection. Live checks use throwaway tmux
+sessions with a one-word omp prompt. CI runs typecheck, tests, and the compiled
+build on every push.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

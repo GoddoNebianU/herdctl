@@ -1,0 +1,690 @@
+#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { collectAgents, type AgentStatus } from "./agents";
+import { numberFlag, parseArgs, stringFlag } from "./args";
+import { HerdError } from "./errors";
+import { cleanPane, parseFooter } from "./omp";
+import {
+  capturePane,
+  hasSession,
+  newSession,
+  newWindow,
+  sendText,
+  shellQuote,
+  tmuxVersion,
+} from "./tmux";
+import {
+  color,
+  formatAge,
+  formatPct,
+  formatUsd,
+  renderTable,
+  shortHome,
+  stateColor,
+  truncate,
+} from "./ui";
+import { formatBytes, inspectWorkspace, type WorkspaceInfo } from "./workspace";
+
+const VERSION = "0.1.0";
+
+const HELP = `herdctl ${VERSION} - token-frugal orchestration for omp agents in tmux
+
+Usage: herdctl <command> [agent...] [options]
+
+Commands:
+  status, ls [agent...]   One compact line per agent
+  digest [agent...]       Status + workspace + last activity
+  tail <agent...>         Clean recent screen output
+  send <agent> <text>     Paste a message and press Enter
+  wait [agent...]         Block until idle/busy/pattern
+  watch [agent...]        Print state transitions only
+  spawn <name>            Start omp in a new tmux session/window
+  doctor                  Check tmux/omp/bun and count agents
+
+Agent selectors: session name, session:window, pane id (%12), window name,
+directory basename, or a substring of the task title. No selector = all
+deduped omp panes.
+
+Global: --help, --version
+Docs: https://github.com/GoddoNebianU/herdctl`;
+
+const STATUS_HELP = `Usage: herdctl status [agent...] [--json|--porcelain|--wide]
+
+Prints NAME STATE TIME CTX COST DIR TASK. Reads only the tmux pane title and
+the last screen lines, so it is cheap enough to call every few seconds.
+
+  --json        Full machine-readable array
+  --porcelain   name|state|elapsed|ctx|cost|dir|task (no header)
+  --wide        Full directory and task text`;
+
+const DIGEST_HELP = `Usage: herdctl digest [agent...] [--lines N] [--no-files] [--json]
+
+Per agent: header line, workspace file count/size/newest file, last N screen
+lines, and any detected error or approval prompt.`;
+
+const TAIL_HELP = `Usage: herdctl tail <agent...> [-n N] [--raw] [--grep REGEX] [--footer]
+
+Strips TUI borders, composer rows and the status footer. --raw keeps the pane
+verbatim. --footer prints only the parsed model/context/cost line.`;
+
+const SEND_HELP = `Usage: herdctl send <agent> <text...> [--file PATH] [--force] [--no-enter]
+       [--wait] [--timeout SECONDS] [--json]
+
+Refuses to send while the agent is busy or showing an approval prompt unless
+--force is given. --file - reads stdin. --wait waits for the turn to finish.`;
+
+const WAIT_HELP = `Usage: herdctl wait [agent...] [--busy] [--pattern REGEX]
+       [--timeout SECONDS] [--interval SECONDS] [--settle N] [--json]
+
+Default waits for idle. Exit 0 when every agent matches, 2 on timeout.`;
+
+const WATCH_HELP = `Usage: herdctl watch [agent...] [--interval SECONDS] [--heartbeat SECONDS]
+       [--jsonl PATH] [--once]
+
+Prints only state transitions. With --jsonl, appends one JSON object per
+transition. Safe to background and tail; no model calls are made.`;
+
+const SPAWN_HELP = `Usage: herdctl spawn <name> --dir DIR (--brief FILE | --prompt TEXT)
+       [--group SESSION] [--window-name NAME] [--model MODEL]
+       [--no-auto-approve] [--json]
+
+Starts omp detached in tmux. --brief passes a compact "read this file and do
+it" prompt instead of inlining the brief. --group adds a window to an existing
+session, or creates that session.`;
+
+const DOCTOR_HELP = `Usage: herdctl doctor [--json]
+
+Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.`;
+
+function printHelp(): void {
+  console.log(HELP);
+}
+
+function compactStatus(agent: AgentStatus): string {
+  const time = agent.elapsed ?? "-";
+  return `${agent.name} ${agent.state} ${time} ctx ${formatPct(agent.contextPct)} cost ${formatUsd(agent.costUsd)}`;
+}
+
+function cmdStatus(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    porcelain: { type: "bool" },
+    wide: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(STATUS_HELP);
+    return;
+  }
+
+  const agents = collectAgents({ query: parsed.positionals });
+  if (agents.length === 0) {
+    console.log("no omp agents in tmux");
+    return;
+  }
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(agents, null, 2));
+    return;
+  }
+
+  if (parsed.flags.porcelain) {
+    for (const agent of agents) {
+      console.log(
+        [
+          agent.name,
+          agent.state,
+          agent.elapsed ?? "-",
+          agent.contextPct?.toFixed(1) ?? "-",
+          agent.costUsd?.toFixed(2) ?? "-",
+          shortHome(agent.dir),
+          agent.task.replaceAll("|", "/"),
+        ].join("|"),
+      );
+    }
+    return;
+  }
+
+  const wide = Boolean(parsed.flags.wide);
+  const rows: string[][] = [
+    ["AGENT", "STATE", "TIME", "CTX", "COST", "DIR", "TASK"],
+    ...agents.map((agent) => [
+      agent.name,
+      agent.state,
+      agent.elapsed ?? "-",
+      formatPct(agent.contextPct),
+      formatUsd(agent.costUsd),
+      wide ? shortHome(agent.dir) : basename(agent.dir),
+      truncate(agent.task, wide ? 70 : 40),
+    ]),
+  ];
+  console.log(renderTable(rows));
+}
+
+function cmdDigest(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    lines: { type: "value", alias: "n" },
+    "no-files": { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(DIGEST_HELP);
+    return;
+  }
+
+  const recentLines = Math.min(20, numberFlag(parsed.flags, "lines", 1));
+  const agents = collectAgents({ query: parsed.positionals, recentLines });
+  if (agents.length === 0) {
+    console.log("no omp agents in tmux");
+    return;
+  }
+
+  const workspaces = new Map<string, WorkspaceInfo>();
+  if (!parsed.flags["no-files"]) {
+    for (const agent of agents) {
+      if (!workspaces.has(agent.dir)) workspaces.set(agent.dir, inspectWorkspace(agent.dir));
+    }
+  }
+
+  if (parsed.flags.json) {
+    const enriched = agents.map((agent) => ({
+      ...agent,
+      workspace: workspaces.get(agent.dir),
+    }));
+    console.log(JSON.stringify(enriched, null, 2));
+    return;
+  }
+
+  for (const agent of agents) {
+    console.log(
+      `${agent.name} ${stateColor(agent.state)} ${agent.elapsed ?? "-"} ctx ${formatPct(agent.contextPct)} cost ${formatUsd(agent.costUsd)}`,
+    );
+    const workspace = workspaces.get(agent.dir);
+    if (workspace) {
+      const bits = [
+        `${workspace.files} files`,
+        formatBytes(workspace.bytes),
+        workspace.hasPackage ? "pkg" : "no-pkg",
+        workspace.hasNodeModules ? "deps" : "no-deps",
+        workspace.hasDist ? "dist" : "no-dist",
+      ];
+      if (workspace.scripts.length > 0) bits.push(`scripts:${workspace.scripts.slice(0, 4).join("/")}`);
+      console.log(`  ${shortHome(agent.dir)} · ${bits.join(" ")}`);
+      if (workspace.newest) {
+        console.log(
+          `  newest ${workspace.newest.path} ${formatAge(workspace.newest.mtime)}`,
+        );
+      }
+    }
+    for (const line of agent.recent ?? []) console.log(`  ${color.dim("·")} ${line}`);
+    if (agent.attention) console.log(`  ${color.red("!")} ${agent.attention}`);
+    if (agent.error) console.log(`  ${color.red("!")} ${agent.error}`);
+  }
+}
+
+function cmdTail(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    lines: { type: "value", alias: "n" },
+    raw: { type: "bool" },
+    grep: { type: "value" },
+    footer: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(TAIL_HELP);
+    return;
+  }
+
+  const lines = numberFlag(parsed.flags, "lines", 40);
+  const agents = collectAgents({ query: parsed.positionals });
+  if (agents.length === 0) {
+    console.log("no omp agents in tmux");
+    return;
+  }
+
+  const grepSource = stringFlag(parsed.flags, "grep");
+  let grep: RegExp | undefined;
+  if (grepSource) {
+    try {
+      grep = new RegExp(grepSource);
+    } catch (error) {
+      throw new HerdError(`invalid --grep: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  for (const agent of agents) {
+    if (agents.length > 1) console.log(`== ${agent.name} ==`);
+    if (parsed.flags.footer) {
+      const footer = parseFooter(capturePane(agent.target, 18, true));
+      console.log(footer.raw ?? "(no footer)");
+      continue;
+    }
+
+    const raw = capturePane(agent.target, lines, !parsed.flags.raw);
+    let output = raw;
+    if (!parsed.flags.raw) {
+      let cleaned = cleanPane(raw);
+      if (grep) {
+        cleaned = cleaned.filter((line) => grep.test(line));
+      }
+      output = cleaned.join("\n");
+    } else if (grep) {
+      output = output
+        .split("\n")
+        .filter((line) => grep.test(line))
+        .join("\n");
+    }
+    console.log(output.trimEnd() || "(empty)");
+  }
+}
+
+interface WaitOptions {
+  mode: "idle" | "busy" | "pattern";
+  pattern?: RegExp;
+  timeoutSeconds: number;
+  intervalSeconds: number;
+  settle: number;
+}
+
+async function waitForAgents(agents: AgentStatus[], options: WaitOptions): Promise<AgentStatus[]> {
+  const targets = agents.map((agent) => agent.paneId);
+  const deadline = options.timeoutSeconds > 0 ? Date.now() + options.timeoutSeconds * 1000 : Number.POSITIVE_INFINITY;
+  const interval = Math.max(0.2, options.intervalSeconds);
+  let stable = 0;
+  let latest = agents;
+
+  for (;;) {
+    try {
+      latest = collectAgents({ query: targets, captureLines: 60 });
+    } catch (error) {
+      if (error instanceof HerdError) throw error;
+      throw new HerdError(error instanceof Error ? error.message : String(error));
+    }
+
+    const matches = latest.map((agent) => {
+      if (options.mode === "idle") return agent.state === "idle";
+      if (options.mode === "busy") return agent.state === "busy";
+      const raw = capturePane(agent.target, 80, true);
+      return options.pattern?.test(raw) === true || options.pattern?.test(cleanPane(raw).join("\n")) === true;
+    });
+
+    if (matches.length > 0 && matches.every(Boolean)) {
+      stable += 1;
+      if (stable >= Math.max(1, options.settle)) return latest;
+    } else {
+      stable = 0;
+    }
+
+    if (Date.now() >= deadline) {
+      const states = latest.map((agent) => compactStatus(agent)).join("; ");
+      throw new HerdError(`timeout after ${options.timeoutSeconds}s waiting for ${options.mode}; ${states}`, 2);
+    }
+    await Bun.sleep(interval * 1000);
+  }
+}
+
+async function cmdSend(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    file: { type: "value" },
+    force: { type: "bool" },
+    "no-enter": { type: "bool" },
+    wait: { type: "bool" },
+    timeout: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(SEND_HELP);
+    return;
+  }
+
+  const target = parsed.positionals[0];
+  if (!target) throw new HerdError("send needs an agent selector");
+  let text = parsed.positionals.slice(1).join(" ").trim();
+  const file = stringFlag(parsed.flags, "file");
+  if (file) text = file === "-" ? (await Bun.stdin.text()).trim() : readFileSync(resolve(file), "utf8").trim();
+  if (!text) throw new HerdError("send needs text or --file");
+
+  const agents = collectAgents({ query: [target] });
+  if (agents.length !== 1) {
+    throw new HerdError(
+      `"${target}" matched ${agents.length} panes (${agents.map((agent) => agent.name).join(", ")}); use a more specific selector`,
+    );
+  }
+  const agent = agents[0]!;
+  if (!parsed.flags.force) {
+    if (agent.attention) throw new HerdError(`"${agent.name}" is waiting: ${agent.attention}; use --force`, 3);
+    if (agent.state === "busy") {
+      throw new HerdError(`"${agent.name}" is busy (${agent.elapsed ?? "working"}); use --force to queue`, 3);
+    }
+  }
+
+  const enter = !parsed.flags["no-enter"];
+  await sendText(agent.target, text, enter);
+
+  let finished: AgentStatus | undefined;
+  if (parsed.flags.wait) {
+    const timeout = numberFlag(parsed.flags, "timeout", 600);
+    const start = Date.now();
+    let sawBusy = false;
+    while (Date.now() - start < 5_000) {
+      const current = collectAgents({ query: [agent.target] })[0];
+      if (current?.state === "busy") {
+        sawBusy = true;
+        break;
+      }
+      await Bun.sleep(250);
+    }
+    if (sawBusy) {
+      const done = await waitForAgents([agent], {
+        mode: "idle",
+        timeoutSeconds: timeout,
+        intervalSeconds: 2,
+        settle: 1,
+      });
+      finished = done[0];
+    }
+  }
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify({ sent: text, enter, agent, finished }, null, 2));
+    return;
+  }
+  const done = finished
+    ? `; done ctx ${formatPct(finished.contextPct)} cost ${formatUsd(finished.costUsd)}`
+    : "";
+  console.log(`sent ${enter ? "and submitted " : ""}to ${agent.name}${done}`);
+}
+
+
+async function cmdWait(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    busy: { type: "bool" },
+    pattern: { type: "value" },
+    timeout: { type: "value" },
+    interval: { type: "value" },
+    settle: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(WAIT_HELP);
+    return;
+  }
+
+  const patternSource = stringFlag(parsed.flags, "pattern");
+  if (parsed.flags.busy && patternSource) throw new HerdError("use --busy or --pattern, not both");
+
+  let pattern: RegExp | undefined;
+  if (patternSource) {
+    try {
+      pattern = new RegExp(patternSource);
+    } catch (error) {
+      throw new HerdError(`invalid --pattern: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const agents = collectAgents({ query: parsed.positionals });
+  if (agents.length === 0) throw new HerdError("no omp agents in tmux");
+
+  const result = await waitForAgents(agents, {
+    mode: patternSource ? "pattern" : parsed.flags.busy ? "busy" : "idle",
+    pattern,
+    timeoutSeconds: numberFlag(parsed.flags, "timeout", 300),
+    intervalSeconds: numberFlag(parsed.flags, "interval", 2),
+    settle: numberFlag(parsed.flags, "settle", 2),
+  });
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  for (const agent of result) console.log(compactStatus(agent));
+}
+
+function cmdWatch(argv: string[]): Promise<void> | void {
+  const parsed = parseArgs(argv, {
+    interval: { type: "value" },
+    heartbeat: { type: "value" },
+    jsonl: { type: "value" },
+    once: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(WATCH_HELP);
+    return;
+  }
+
+  const interval = Math.max(1, numberFlag(parsed.flags, "interval", 5));
+  const heartbeat = numberFlag(parsed.flags, "heartbeat", 300);
+  const jsonl = stringFlag(parsed.flags, "jsonl");
+
+  const agents = collectAgents({ query: parsed.positionals });
+  if (agents.length === 0) throw new HerdError("no omp agents in tmux");
+
+  const printSnapshot = (agent: AgentStatus, prefix = ""): void => {
+    const time = new Date().toLocaleTimeString("en-GB", { hour12: false });
+    const line = `[${time}] ${prefix}${agent.name} ${agent.state} ${agent.elapsed ?? "-"} ctx ${formatPct(agent.contextPct)} cost ${formatUsd(agent.costUsd)}${agent.attention ? ` ! ${agent.attention}` : ""}`;
+    console.log(line);
+    if (jsonl) {
+      appendFileSync(
+        resolve(jsonl),
+        `${JSON.stringify({
+          at: new Date().toISOString(),
+          name: agent.name,
+          state: agent.state,
+          elapsed: agent.elapsed,
+          contextPct: agent.contextPct,
+          costUsd: agent.costUsd,
+          task: agent.task,
+          attention: agent.attention,
+          error: agent.error,
+          lastLine: agent.lastLine,
+        })}\n`,
+      );
+    }
+  };
+
+  if (parsed.flags.once) {
+    for (const agent of agents) printSnapshot(agent);
+    return;
+  }
+
+  let running = true;
+  process.on("SIGINT", () => {
+    running = false;
+  });
+
+  return (async () => {
+    const lastState = new Map<string, string>();
+    let lastHeartbeat = Date.now();
+    for (const agent of agents) {
+      lastState.set(agent.target, agent.state);
+      printSnapshot(agent, "start ");
+    }
+
+    while (running) {
+      await Bun.sleep(interval * 1000);
+      if (!running) break;
+      const current = collectAgents({ query: agents.map((agent) => agent.paneId) });
+      let heartbeatDue = heartbeat > 0 && Date.now() - lastHeartbeat >= heartbeat * 1000;
+      for (const agent of current) {
+        const previous = lastState.get(agent.target);
+        if (previous !== agent.state) {
+          printSnapshot(agent, "change ");
+          lastState.set(agent.target, agent.state);
+          heartbeatDue = false;
+        } else if (heartbeatDue) {
+          printSnapshot(agent);
+        }
+      }
+      if (heartbeatDue) lastHeartbeat = Date.now();
+    }
+  })();
+}
+
+function cmdSpawn(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    dir: { type: "value" },
+    brief: { type: "value" },
+    prompt: { type: "value" },
+    group: { type: "value" },
+    "window-name": { type: "value" },
+    model: { type: "value" },
+    "no-auto-approve": { type: "bool" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(SPAWN_HELP);
+    return;
+  }
+
+  const name = parsed.positionals[0];
+  if (!name) throw new HerdError("spawn needs a name");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(name)) {
+    throw new HerdError("name must be 1-48 chars: letters, digits, dot, underscore, dash");
+  }
+
+  const dirFlag = stringFlag(parsed.flags, "dir");
+  if (!dirFlag) throw new HerdError("spawn needs --dir");
+  const dir = resolve(dirFlag);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    throw new HerdError(`--dir is not a directory: ${dir}`);
+  }
+
+  const promptFlag = stringFlag(parsed.flags, "prompt");
+  const briefFlag = stringFlag(parsed.flags, "brief");
+  if (!promptFlag && !briefFlag) throw new HerdError("spawn needs --brief FILE or --prompt TEXT");
+  if (promptFlag && briefFlag) throw new HerdError("use --brief or --prompt, not both");
+
+  let prompt: string;
+  if (briefFlag) {
+    const briefPath = briefFlag.startsWith("/") ? briefFlag : join(dir, briefFlag);
+    if (!existsSync(briefPath)) throw new HerdError(`brief not found: ${briefPath}`);
+    prompt = `Read ${briefFlag} in this folder and execute it end to end. Work autonomously: do not ask questions, make reasonable decisions, and do not stop until the deliverable is complete and verified.`;
+  } else {
+    prompt = promptFlag!;
+  }
+
+  const commandParts = ["omp"];
+  if (!parsed.flags["no-auto-approve"]) commandParts.push("--auto-approve");
+  const model = stringFlag(parsed.flags, "model");
+  if (model) commandParts.push("--model", shellQuote(model));
+  commandParts.push(shellQuote(prompt));
+  const command = commandParts.join(" ");
+
+  const group = stringFlag(parsed.flags, "group");
+  const windowName = stringFlag(parsed.flags, "window-name") ?? name;
+  let target: string;
+  if (group) {
+    if (hasSession(group)) {
+      target = newWindow(group, windowName, dir, command);
+    } else {
+      target = newSession(group, dir, command, windowName);
+    }
+  } else {
+    if (hasSession(name)) throw new HerdError(`tmux session "${name}" already exists`);
+    target = newSession(name, dir, command, windowName);
+  }
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify({ name, target, dir, prompt, command }, null, 2));
+    return;
+  }
+  console.log(`spawned ${name} -> ${target} (${shortHome(dir)})`);
+}
+
+function commandVersion(command: string): string {
+  const result = Bun.spawnSync([command, "--version"], { stdout: "pipe", stderr: "pipe" });
+  if (result.exitCode !== 0) return "unavailable";
+  return result.stdout.toString().trim().split("\n")[0] ?? "unavailable";
+}
+
+function cmdDoctor(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(DOCTOR_HELP);
+    return;
+  }
+
+  const agents = collectAgents({ captureLines: 12 });
+  const report = {
+    tmux: tmuxVersion(),
+    omp: commandVersion("omp"),
+    bun: Bun.version,
+    agents: agents.length,
+    busy: agents.filter((agent) => agent.state === "busy").length,
+    idle: agents.filter((agent) => agent.state === "idle").length,
+    panes: agents.map((agent) => ({ name: agent.name, state: agent.state, dir: agent.dir })),
+  };
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(`tmux: ${report.tmux}`);
+  console.log(`omp:  ${report.omp}`);
+  console.log(`bun:  ${report.bun}`);
+  console.log(`agents: ${report.agents} (${report.busy} busy, ${report.idle} idle)`);
+  for (const pane of report.panes) {
+    console.log(`  ${pane.name.padEnd(14)} ${pane.state.padEnd(7)} ${shortHome(pane.dir)}`);
+  }
+}
+
+async function main(argv: string[]): Promise<void> {
+  const command = argv[0];
+  const rest = argv.slice(1);
+
+  if (!command || command === "help" || command === "--help" || command === "-h") {
+    printHelp();
+    return;
+  }
+  if (command === "version" || command === "--version" || command === "-v") {
+    console.log(VERSION);
+    return;
+  }
+
+  switch (command) {
+    case "status":
+    case "ls":
+      cmdStatus(rest);
+      return;
+    case "digest":
+      cmdDigest(rest);
+      return;
+    case "tail":
+      cmdTail(rest);
+      return;
+    case "send":
+      await cmdSend(rest);
+      return;
+    case "wait":
+      await cmdWait(rest);
+      return;
+    case "watch":
+      await cmdWatch(rest);
+      return;
+    case "spawn":
+      cmdSpawn(rest);
+      return;
+    case "doctor":
+      cmdDoctor(rest);
+      return;
+    default:
+      throw new HerdError(`unknown command "${command}"; run herdctl help`);
+  }
+}
+
+main(process.argv.slice(2)).catch((error: unknown) => {
+  if (error instanceof HerdError) {
+    console.error(`herdctl: ${error.message}`);
+    process.exit(error.exitCode);
+  }
+  console.error(`herdctl: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+});

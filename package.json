@@ -1,0 +1,42 @@
+{
+  "name": "herdctl",
+  "version": "0.1.0",
+  "description": "Token-frugal orchestration for omp agents running in tmux",
+  "type": "module",
+  "bin": {
+    "herdctl": "./src/cli.ts"
+  },
+  "files": [
+    "src",
+    "skill",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "dev": "bun run src/cli.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "build": "bun build src/cli.ts --compile --outfile dist/herdctl"
+  },
+  "keywords": [
+    "omp",
+    "tmux",
+    "orchestration",
+    "agents",
+    "cli",
+    "bun"
+  ],
+  "license": "MIT",
+  "author": "GoddoNebianU",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoddoNebianU/herdctl.git"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "latest"
+  }
+}
