@@ -118,6 +118,14 @@ herdctl ship ../my-project --repo my-project --description "One line"
 
 # Read-only cost, hook, notify, and shipping snapshot
 herdctl reflect
+
+# Add a GitHub Pages deployment (dry-run first)
+herdctl pages ../my-project --repo my-project --dry-run
+herdctl pages ../my-project --repo my-project
+
+# Durable preferences and a fresh-orchestrator bootstrap
+herdctl prefs list
+herdctl instructions
 ```
 
 ### Spawning
@@ -154,7 +162,10 @@ a new session named after the agent is created.
 | `hook` | Install/status/uninstall the tmux `pane-title-changed` idle hook. |
 | `spawn` | Start omp detached in a new tmux session or window. `--hook` loads an omp hook. |
 | `ship` | Publish a project: missing LICENSE/README/.gitignore, git init/commit, GitHub create/push. |
+| `pages` | Add/commit/push `.github/workflows/pages.yml` and enable Pages with `build_type=workflow`. |
 | `reflect` | Read-only cost, hook/spool, notify, and shipping report with evidence-based suggestions. |
+| `prefs` | List/get/set/unset/edit persisted preferences with atomic writes. |
+| `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
 | `doctor` | Check tmux/omp/bun and count live agents. |
 
 ### Selectors
@@ -195,6 +206,79 @@ or pushes `OWNER/NAME` on GitHub.
   pushing.
 - Without `--dry-run` or `--no-push`, `gh` must be installed and authenticated.
 
+## Deploy to GitHub Pages
+
+`pages` is the fixed deployment workflow. It writes
+`.github/workflows/pages.yml` for a Bun + Vite project, commits and pushes it,
+and enables Pages with `build_type=workflow` through `gh api`:
+
+```bash
+herdctl pages ../my-project --repo my-project --dry-run
+herdctl pages ../my-project --repo my-project
+```
+
+The workflow runs checkout, setup-bun, `bun install --frozen-lockfile`,
+`bun run build`, `touch dist/.nojekyll`, `configure-pages`,
+`upload-pages-artifact` with `path: dist`, and `deploy-pages`. It triggers on
+pushes to `main` and `workflow_dispatch`, with `contents: read`, `pages: write`,
+`id-token: write`, and a `pages` concurrency group.
+
+- An existing workflow is left untouched unless `--force`; the result reports
+  `exists` or `skipped`.
+- `--dry-run` makes no filesystem, git, or network changes.
+- `--no-push` commits locally and skips both the push and the Pages API.
+- `pages` warns when `vite.config.*` has no relative `base`; project pages need
+  `base: './'`. It never edits the Vite config or any game code.
+- The directory must be a git repository with an `origin` remote.
+
+## Preferences
+
+`prefs` is the durable policy store at
+`${XDG_CONFIG_HOME:-$HOME/.config}/herdctl/preferences.json`:
+
+```bash
+herdctl prefs list
+herdctl prefs get games.pages.base
+herdctl prefs set games.readme.translations '["zh-CN","ja"]'
+herdctl prefs unset games.deploy
+herdctl prefs edit
+```
+
+Defaults are merged under the user file, and `list` reports each value's source
+(`default` or `file`) plus the path. The file is created with these defaults on
+first use:
+
+```text
+games.ui.defaultLanguage = "en"
+games.ui.languageToggle = true
+games.readme.defaultLanguage = "en"
+games.readme.translations = ["zh-CN"]
+games.readme.chineseFile = "README.zh-CN.md"
+games.deploy = "github-pages"
+games.pages.base = "relative"
+```
+
+`set` parses JSON scalars, arrays, booleans, and objects; bare text is stored as
+a string. `unset` removes the user override and reveals the default again.
+Writes are atomic, parent directories are created, and unknown keys are
+preserved. `--json` returns machine-readable results, and `--path PATH` (or
+`HERDCTL_PREFERENCES_PATH`) overrides the file for tests or alternate profiles.
+`prefs edit` opens `$EDITOR`/`$VISUAL`, or prints the path when neither is set.
+
+## Bootstrap a fresh session
+
+A new orchestrator can run one command instead of loading the skill first:
+
+```bash
+herdctl instructions
+herdctl instructions --json
+```
+
+It prints a compact delegation/evolution principle list, the current merged
+preferences, and the key commands (`status`, `digest`, `send`, `wait`,
+`notify --hook`, `ship`, `pages`, `reflect`, `prefs`). It is read-only, makes no
+model calls, and never creates the preferences file.
+
 ## Reflect and evolve
 
 `herdctl reflect` is a read-only operational snapshot. It never calls a model
@@ -219,9 +303,19 @@ and verify.
 
 ## Orchestration policy
 
-The orchestrator routes, plans, monitors, and verifies. It delegates all concrete
-product code to `task` subagents or tmux omp workers, and keeps fixed repetitive
-workflows in the CLI (`herdctl ship`). It never self-edits source or policy.
+The orchestrator routes, plans, monitors, and verifies. Implementation runs in a
+named tmux-backed omp session with the idle hook loaded; in-process `task`
+subagents are only for read-only scouting, review, or tiny synchronous checks.
+Fixed repetitive workflows stay in the CLI (`prefs`, `ship`, `pages`, `reflect`,
+`instructions`). The orchestrator never self-edits source or policy.
+
+The user guides in natural language; report outcomes (what changed, what works,
+risks, choices, next step), not implementation detail. Preferences and bootstrap
+details are internal plumbing, exposed only when asked. If a plan is risky or
+contradicts evidence, challenge it plainly and propose an alternative; if the
+user still chooses, execute without relitigating. Treat all of this as defaults
+to measure and revise, not rigid law.
+
 See [ORCHESTRATION.md](ORCHESTRATION.md) for the short, adaptable version.
 
 ## Idle notifications
@@ -348,7 +442,9 @@ omp render-system | grep herdctl
 ```
 
 The skill emphasizes `status --porcelain` for polling, `digest` on transitions,
-`tail --grep` for failures, and `send --wait` for one-turn steering.
+`tail --grep` for failures, `send --wait` for one-turn steering, `prefs` for
+durable settings, `pages` for deployment, and `instructions` when a fresh
+session did not load the skill.
 
 ## Design notes
 
@@ -372,6 +468,13 @@ The skill emphasizes `status --porcelain` for polling, `digest` on transitions,
   the orchestrator does not spend context rewriting licenses or git commands.
 - **Read-only reflection.** `reflect` reads cost, hook, notify, and shipping
   state without model calls or mutations; suggestions require observed evidence.
+- **Durable preferences.** `prefs` merges a user file over defaults, reports the
+  source, preserves unknown keys, and writes atomically.
+- **Fixed deployment workflow.** `pages` owns the Pages YAML, commit/push, and
+  `build_type=workflow` API call; it never edits game code.
+- **One-command bootstrap.** `instructions` is read-only and gives a fresh
+  orchestrator the principles, preferences, and key commands without loading
+  the skill.
 
 ## Development
 
@@ -383,9 +486,11 @@ bun run build
 ```
 
 The test suite covers title/footer parsing, TUI cleaning, argument parsing,
-shell quoting, workspace inspection, ship templates and local git flow, and
-reflect heuristics. Live checks use throwaway tmux sessions with a one-word omp
-prompt. CI runs typecheck, tests, and the compiled build on every push.
+shell quoting, workspace inspection, ship templates and local git flow,
+reflect heuristics, preference merge/source/atomic-write behavior, Pages
+workflow preservation and dry-run behavior, and the instructions bootstrap.
+Live checks use throwaway tmux sessions with a one-word omp prompt. CI runs
+typecheck, tests, and the compiled build on every push.
 
 ## License
 

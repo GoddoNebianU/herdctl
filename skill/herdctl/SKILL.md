@@ -1,6 +1,6 @@
 ---
 name: herdctl
-description: Orchestrate multiple omp agents running in tmux with token-frugal status, digests, tails, sends, waits, and spawns. Use when supervising parallel omp sessions, checking whether an agent is busy or idle, sending a correction, waiting for a turn to finish, publishing a finished project, or reflecting on cost and health.
+description: Orchestrate multiple omp agents running in tmux with token-frugal status, digests, tails, sends, waits, and spawns. Use when supervising parallel omp sessions, checking whether an agent is busy or idle, sending a correction, waiting for a turn to finish, publishing a finished project, deploying GitHub Pages, managing preferences, bootstrapping a fresh orchestrator, or reflecting on cost and health.
 ---
 
 # herdctl
@@ -121,6 +121,60 @@ herdctl spawn reviewer \
 enter the orchestrator's context. Without `--group`, the session name is the
 agent name. Do not reuse a live session name.
 
+For implementation work, start a named tmux-backed omp session with the idle
+hook loaded:
+
+```bash
+herdctl hook install
+herdctl spawn worker --dir ../project --brief BRIEF.md \
+  --hook "$PWD/hooks/herdctl-idle.ts"
+```
+
+## Preferences
+
+`herdctl prefs` is the durable policy store at
+`${XDG_CONFIG_HOME:-$HOME/.config}/herdctl/preferences.json`:
+
+```bash
+herdctl prefs list
+herdctl prefs get games.pages.base
+herdctl prefs set games.readme.translations '["zh-CN","ja"]'
+herdctl prefs unset games.deploy
+herdctl prefs edit
+```
+
+Defaults are merged under the user file, `list` shows `default`/`file` sources
+and the path, and writes are atomic. `set` parses JSON; bare text is a string.
+`unset` reveals the default again. Unknown keys are preserved. Prefer `prefs`
+over hand-editing JSON, and do not overwrite the seeded game values blindly.
+Preferences are internal plumbing; expose them only when asked.
+
+## Deploy to GitHub Pages
+
+```bash
+herdctl pages ../project --repo project --dry-run
+herdctl pages ../project --repo project
+```
+
+`pages` writes `.github/workflows/pages.yml` for a Bun + Vite project, commits
+and pushes it, and enables Pages with `build_type=workflow` through `gh api`.
+An existing workflow is kept unless `--force`; `--no-push` skips the push and
+Pages API; `--dry-run` changes nothing. It warns when `vite.config.*` lacks a
+relative `base: './'` but never edits game code. The directory must be a git
+repo with an `origin`.
+
+## Bootstrap a fresh session
+
+If the skill was not loaded, start with:
+
+```bash
+herdctl instructions
+herdctl instructions --json
+```
+
+It prints the delegation/evolution principles, current preferences, and key
+commands. It is read-only and makes no model calls.
+
 ## Publish a finished project
 
 Do not hand-write license, README, or git commands in a prompt. Use the fixed
@@ -155,7 +209,8 @@ Use it for the evolution loop:
 
 ```text
 observe -> reflect on cost/effectiveness -> propose one concrete improvement
-        -> user approval -> delegate to a coding agent/subagent -> verify -> repeat
+        -> user approval -> delegate to a tmux implementation worker
+        -> verify -> repeat
 ```
 
 The orchestrator does not self-edit code or policy. It proposes, asks, delegates
@@ -166,13 +221,34 @@ retire a rule when it stops earning its cost.
 
 - The orchestrator spends context on routing, briefs, monitoring, and
   verification, not implementation.
-- Delegate all concrete code and tests to a `task` subagent or a tmux omp
-  worker. Keep the brief on disk and spawn with `--brief`.
-- Fixed repetitive workflows live in the CLI: `status`, `wait`, `notify`, and
-  `ship`. Do not re-prompt them by hand.
+- Delegate implementation to a named tmux-backed omp session managed by
+  herdctl, with the idle hook loaded. Use `spawn`, `send`, `wait`, and
+  `notify`; keep the brief on disk.
+- In-process `task` subagents are only for read-only scouting, review, or tiny
+  synchronous checks. They are not the implementation path. A lighter path is
+  acceptable only when the user explicitly asks or the work is genuinely
+  read-only.
+- Fixed repetitive workflows live in the CLI: `prefs`, `ship`, `pages`,
+  `reflect`, and `instructions`. Do not re-prompt them by hand.
 - Never self-edit herdctl, product source, or this policy. Propose the change,
   get approval, and delegate the edit.
 - Verify delegated work; do not redo it.
+
+## Working with the user
+
+- The user guides in natural language. Translate that into work and delegation;
+  they should not need to read code, config, JSON, diffs, or command lists.
+- Report outcomes: what changed, what works, risks, choices, and the next step.
+  Surface implementation detail only when asked.
+- Challenge assumptions, including the user's, when evidence supports it. Say
+  plainly why a plan is risky or wasteful and propose a concrete alternative.
+- If the user still chooses, execute without relitigating, flattering, or
+  silently complying. Evidence-first pushback is part of the job, not
+  disloyalty, but do not become contrarian.
+- The system is evolving and flexible. Treat this as defaults to measure and
+  revise, not rigid law.
+- Preferences and bootstrap details are internal plumbing; expose them only
+  when asked or when a decision depends on them.
 
 See `ORCHESTRATION.md` in the repository for the full policy.
 
@@ -185,10 +261,13 @@ See `ORCHESTRATION.md` in the repository for the full policy.
 - Never kill a tmux session unless the user asked. `herdctl` itself never
   signals processes.
 - Never write product code or self-edit the orchestrator. Route implementation
-  to a subagent or tmux worker and verify the result.
-- Use `ship` for publication chores instead of generating LICENSE/README/git
-  commands in the orchestrator's context.
+  to a named tmux-backed omp worker with the idle hook, and verify the result.
+- Use `prefs` for durable settings instead of rewriting preferences JSON.
+- Use `ship` and `pages` for publication and deployment chores instead of
+  generating LICENSE/README/git/YAML commands in context.
+- Run `instructions` in a fresh session when the skill is not available.
 - Run `reflect` when cost, context, or health is unclear; act only on the
   evidence it prints.
+- Report outcomes, not raw implementation detail, unless the user asks.
 - When reporting to the user, quote the compact status line and the one
   failure line, not the full digest.

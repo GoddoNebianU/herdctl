@@ -44,6 +44,19 @@ import {
   inspectNotifyLog,
   inspectSpool,
 } from "./reflect";
+import { buildInstructions, formatInstructions } from "./instructions";
+import { runPages, type PagesAction, type PagesResult, type WorkflowAction } from "./pages";
+import {
+  editPreferences,
+  ensurePreferences,
+  formatPreferenceValue,
+  getPreference,
+  listPreferences,
+  parsePreferenceValue,
+  preferencesPath,
+  setPreference,
+  unsetPreference,
+} from "./prefs";
 import { DEFAULT_OWNER, runShip, type FileAction, type ShipResult } from "./ship";
 
 const VERSION = "0.1.0";
@@ -63,7 +76,10 @@ Commands:
   hook                    Install/status/uninstall the tmux idle-title hook
   spawn <name>            Start omp in a new tmux session/window
   ship [dir]              Add LICENSE/README/.gitignore, commit, publish to GitHub
+  pages [dir]             Add and deploy the GitHub Pages workflow
   reflect [agent...]      Read-only cost/hook/shipping report with suggestions
+  prefs [action]          Show or edit persisted preferences
+  instructions            Bootstrap a fresh orchestrator session
   doctor                  Check tmux/omp/bun and count agents
 
 Agent selectors: session name, session:window, pane id (%12), window name,
@@ -170,6 +186,44 @@ agent directory. Suggestions appear only when the evidence is present.
   --json             Machine-readable report
 
 No model calls and no mutations.`;
+
+const PAGES_HELP = `Usage: herdctl pages [dir] --repo NAME [--owner OWNER] [--dry-run]
+       [--json] [--no-push] [--force]
+
+Adds .github/workflows/pages.yml for a Bun + Vite project, commits and pushes
+it, then enables GitHub Pages with build_type=workflow. Existing workflows are
+left untouched unless --force. Project pages need a relative Vite base,
+base: './'; herdctl warns but never edits the Vite config.
+
+  --owner OWNER  GitHub owner (default: ${DEFAULT_OWNER})
+  --dry-run      Print the plan; no filesystem, git, or network changes
+  --no-push      Commit locally; skip the push and Pages API
+  --json         Machine-readable result
+  --force        Replace an existing pages workflow
+
+Without --dry-run or --no-push, gh must be installed and authenticated.`;
+
+const PREFS_HELP = `Usage: herdctl prefs [list|get|set|unset|edit] [KEY] [VALUE]
+       [--json] [--path PATH]
+
+View and edit persisted preferences. Defaults are merged under the user file,
+which is created with the defaults on first use. Unknown keys are preserved.
+
+  list          KEY VALUE SOURCE per preference, plus the file path
+  get KEY       Print one merged value
+  set KEY VALUE Parse JSON (string, number, boolean, array); bare text is a string
+  unset KEY     Remove the user override; a default value is shown again
+  edit          Open the file in $EDITOR, or print its path
+  --json        Machine-readable result
+  --path PATH   Override the preferences file
+
+Environment: HERDCTL_PREFERENCES_PATH overrides the path.`;
+
+const INSTRUCTIONS_HELP = `Usage: herdctl instructions [--json] [--path PATH]
+
+Print a compact bootstrap for a fresh orchestrator: delegation and evolution
+principles, current preferences, and the key herdctl commands. Read-only; no
+model calls and no mutations.`;
 
 function printHelp(): void {
   console.log(HELP);
@@ -1104,6 +1158,204 @@ function cmdReflect(argv: string[]): void {
   console.log(formatReflectText(report));
 }
 
+function workflowLabel(action: WorkflowAction, dryRun: boolean): string {
+  if (action === "would-create") return "would create";
+  if (action === "would-overwrite") return "would overwrite";
+  if (action === "overwritten") return "overwritten";
+  if (action === "created") return "created";
+  return dryRun ? "would keep existing" : "kept existing";
+}
+
+function pagesActionLabel(action: PagesAction): string {
+  if (action === "would-enable") return "would enable";
+  if (action === "enabled") return "enabled";
+  if (action === "updated") return "updated";
+  if (action === "already") return "already enabled";
+  return "skipped (--no-push)";
+}
+
+function formatPagesText(result: PagesResult, dryRun: boolean, noPush: boolean): string {
+  const lines = [
+    `${dryRun ? "pages plan" : "pages"} ${result.owner}/${result.repo} -> ${shortHome(result.dir)}`,
+    `  workflow    ${workflowLabel(result.workflow, dryRun)}`,
+    `  commit      ${result.commit ?? (dryRun ? "if the workflow changes" : "no changes; skipped")}`,
+    `  push        ${
+      dryRun
+        ? "would push the workflow"
+        : result.pushed
+          ? "pushed"
+          : noPush
+            ? "skipped (--no-push)"
+            : "not pushed"
+    }`,
+    `  pages       ${pagesActionLabel(result.pages)}`,
+    `  url         ${result.url}`,
+  ];
+  for (const warning of result.warnings) lines.push(`  warning     ${warning}`);
+  return lines.join("\n");
+}
+
+function cmdPages(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    repo: { type: "value" },
+    owner: { type: "value" },
+    "dry-run": { type: "bool" },
+    "no-push": { type: "bool" },
+    json: { type: "bool" },
+    force: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(PAGES_HELP);
+    return;
+  }
+
+  const dir = parsed.positionals[0] ?? ".";
+  if (parsed.positionals.length > 1) {
+    throw new HerdError("pages takes one directory; quote paths that contain spaces");
+  }
+  const repo = stringFlag(parsed.flags, "repo");
+  if (!repo) throw new HerdError("pages needs --repo NAME");
+
+  const dryRun = Boolean(parsed.flags["dry-run"]);
+  const noPush = Boolean(parsed.flags["no-push"]);
+  const result = runPages({
+    dir,
+    repo,
+    owner: stringFlag(parsed.flags, "owner"),
+    dryRun,
+    noPush,
+    force: Boolean(parsed.flags.force),
+  });
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  console.log(formatPagesText(result, dryRun, noPush));
+}
+
+function cmdPrefs(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    path: { type: "value" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(PREFS_HELP);
+    return;
+  }
+
+  const path = stringFlag(parsed.flags, "path") ?? preferencesPath();
+  const action = parsed.positionals[0] ?? "list";
+  const rest = parsed.positionals.slice(1);
+
+  if (!["list", "get", "set", "unset", "edit"].includes(action)) {
+    throw new HerdError(
+      `unknown prefs action "${action}"; use list, get, set, unset, or edit`,
+    );
+  }
+  ensurePreferences(path);
+
+  if (action === "list") {
+    if (rest.length > 0) throw new HerdError("prefs list takes no arguments");
+    const list = listPreferences(path);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(list, null, 2));
+      return;
+    }
+    const rows = [
+      ["KEY", "VALUE", "SOURCE"],
+      ...list.entries.map((entry) => [
+        entry.key,
+        formatPreferenceValue(entry.value),
+        entry.source,
+      ]),
+    ];
+    console.log(renderTable(rows));
+    console.log(`path: ${list.path}`);
+    return;
+  }
+
+  if (action === "get") {
+    const key = rest[0];
+    if (!key || rest.length > 1) throw new HerdError("prefs get needs exactly one KEY");
+    const entry = getPreference(key, path);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(entry, null, 2));
+      return;
+    }
+    console.log(formatPreferenceValue(entry.value));
+    return;
+  }
+
+  if (action === "set") {
+    const key = rest[0];
+    const raw = rest.slice(1).join(" ");
+    if (!key) throw new HerdError("prefs set needs a KEY and VALUE");
+    if (raw.length === 0) throw new HerdError("prefs set needs a VALUE");
+    const entry = setPreference(key, parsePreferenceValue(raw), path);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(entry, null, 2));
+      return;
+    }
+    console.log(`${entry.key} = ${formatPreferenceValue(entry.value)}`);
+    return;
+  }
+
+  if (action === "unset") {
+    const key = rest[0];
+    if (!key || rest.length > 1) throw new HerdError("prefs unset needs exactly one KEY");
+    const result = unsetPreference(key, path);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    if (!result.removed) {
+      console.log(`${key} was not set`);
+    } else if (result.source === "default") {
+      console.log(`${key} unset; using default ${formatPreferenceValue(result.value)}`);
+    } else {
+      console.log(`${key} unset`);
+    }
+    return;
+  }
+
+  if (action === "edit") {
+    if (rest.length > 0) throw new HerdError("prefs edit takes no arguments");
+    const result = editPreferences(path);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(result.edited ? `edited ${result.path}` : result.path);
+    return;
+  }
+
+  throw new HerdError(
+    `unknown prefs action "${action}"; use list, get, set, unset, or edit`,
+  );
+}
+
+function cmdInstructions(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    path: { type: "value" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(INSTRUCTIONS_HELP);
+    return;
+  }
+
+  const report = buildInstructions(stringFlag(parsed.flags, "path"));
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(formatInstructions(report));
+}
+
 function commandVersion(command: string): string {
   const result = Bun.spawnSync([command, "--version"], { stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) return "unavailable";
@@ -1189,8 +1441,17 @@ async function main(argv: string[]): Promise<void> {
     case "ship":
       cmdShip(rest);
       return;
+    case "pages":
+      cmdPages(rest);
+      return;
     case "reflect":
       cmdReflect(rest);
+      return;
+    case "prefs":
+      cmdPrefs(rest);
+      return;
+    case "instructions":
+      cmdInstructions(rest);
       return;
     case "doctor":
       cmdDoctor(rest);

@@ -1,6 +1,12 @@
 import { existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HerdError } from "./errors";
+import {
+  commandDetail,
+  mustRun,
+  runCommand,
+  type CommandResult,
+} from "./exec";
 
 export const MIT_YEAR = 2026;
 export const DEFAULT_OWNER = "GoddoNebianU";
@@ -51,12 +57,6 @@ export interface RepoReadiness {
   readme: boolean;
   issues: string[];
   ready: boolean;
-}
-
-interface CommandResult {
-  code: number;
-  stdout: string;
-  stderr: string;
 }
 
 const MIT_TEXT = `MIT License
@@ -137,33 +137,6 @@ function validateOwner(owner: string): void {
   }
 }
 
-function runCommand(args: string[], cwd?: string): CommandResult {
-  try {
-    const result = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" });
-    return {
-      code: result.exitCode ?? 1,
-      stdout: result.stdout.toString(),
-      stderr: result.stderr.toString(),
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new HerdError(`failed to run ${args[0]}: ${message}`);
-  }
-}
-
-function detail(result: CommandResult): string {
-  return (result.stderr.trim() || result.stdout.trim()).split("\n").slice(0, 4).join("\n");
-}
-
-function mustRun(args: string[], action: string, cwd?: string): CommandResult {
-  const result = runCommand(args, cwd);
-  if (result.code !== 0) {
-    const text = detail(result);
-    throw new HerdError(`${action} failed${text ? `: ${text}` : ` (exit ${result.code})`}`);
-  }
-  return result;
-}
-
 function samePath(left: string, right: string): boolean {
   try {
     return realpathSync(left) === realpathSync(right);
@@ -198,7 +171,7 @@ function ensureFile(path: string, content: string, dryRun: boolean): FileAction 
   }
 }
 
-function ensureGhAuthenticated(): void {
+export function ensureGhAuthenticated(): void {
   let result: CommandResult;
   try {
     result = runCommand(["gh", "auth", "status"]);
@@ -228,7 +201,9 @@ function viewRepo(slug: string): { exists: boolean; url?: string } {
   if (/not found|could not resolve to a repository|http 404/i.test(text)) {
     return { exists: false };
   }
-  throw new HerdError(`gh repo view ${slug} failed: ${detail(result) || `exit ${result.code}`}`);
+  throw new HerdError(
+    `gh repo view ${slug} failed: ${commandDetail(result) || `exit ${result.code}`}`,
+  );
 }
 
 function originUrl(dir: string): string | undefined {
@@ -382,7 +357,9 @@ export function runShip(options: ShipOptions): ShipResult {
     git(dir, commitArgs, "git commit");
     commit = currentCommit(dir);
   } else {
-    throw new HerdError(`git diff --cached failed: ${detail(staged) || `exit ${staged.code}`}`);
+    throw new HerdError(
+      `git diff --cached failed: ${commandDetail(staged) || `exit ${staged.code}`}`,
+    );
   }
 
   if (!noPush) {
