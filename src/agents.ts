@@ -63,11 +63,22 @@ function windowCounts(panes: Pane[]): Map<string, number> {
   return counts;
 }
 
+function sessionWindowCount(session: string, panes: Pane[]): number {
+  return new Set(
+    panes.filter((candidate) => candidate.session === session).map((candidate) => candidate.windowIndex),
+  ).size;
+}
+
 export function paneLabel(pane: Pane, panes: Pane[]): string {
-  const windows = new Set(
-    panes.filter((candidate) => candidate.session === pane.session).map((candidate) => candidate.windowIndex),
+  if (sessionWindowCount(pane.session, panes) <= 1) return pane.session;
+  const twin = panes.find(
+    (candidate) => candidate.paneId === pane.paneId && candidate.session !== pane.session,
   );
-  return windows.size > 1 ? `${pane.session}:${pane.windowIndex}` : pane.session;
+  if (twin) {
+    if (sessionWindowCount(twin.session, panes) <= 1) return twin.session;
+    return `${twin.session}:${twin.windowIndex}`;
+  }
+  return `${pane.session}:${pane.windowIndex}`;
 }
 
 export function agentLabel(pane: Pane): string {
