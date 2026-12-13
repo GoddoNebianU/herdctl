@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "project": "herdctl task dispatcher",
+  "defaults": {
+    "role": "implement",
+    "gate": "auto",
+    "worktree": ".",
+    "on_fail": "block",
+    "budget": {
+      "max_turns": 40,
+      "max_minutes": 45,
+      "max_tokens": 150000,
+      "stop_after": 2
+    }
+  },
+  "nodes": [
+    {
+      "id": "scope",
+      "title": "Audit CLI, args and test conventions",
+      "role": "research",
+      "needs": [],
+      "read_scope": ["src/", "test/"],
+      "artifacts": ["notes/scope.md"],
+      "budget": { "max_minutes": 15 },
+      "gate": "auto"
+    },
+    {
+      "id": "design",
+      "title": "Write TASK-DISPATCHER.md",
+      "role": "design",
+      "needs": ["scope"],
+      "write_scope": ["TASK-DISPATCHER.md"],
+      "artifacts": ["TASK-DISPATCHER.md"],
+      "checks": [
+        { "name": "schema", "run": "rg -n \"plan.json\" TASK-DISPATCHER.md" }
+      ],
+      "gate": "human_approve"
+    },
+    {
+      "id": "scope-core",
+      "title": "Implement scope overlap and plan model",
+      "role": "implement",
+      "needs": ["design"],
+      "worktree": ".",
+      "branch": "task-dispatcher",
+      "write_scope": ["src/plan.ts", "src/scope.ts"],
+      "artifacts": ["src/plan.ts", "src/scope.ts"],
+      "checks": [{ "name": "unit", "run": "bun test test/plan.test.ts test/scope.test.ts" }],
+      "parallel_group": "p0"
+    },
+    {
+      "id": "cli-wiring",
+      "title": "Wire plan and task commands",
+      "role": "implement",
+      "needs": ["design", "scope-core"],
+      "worktree": ".",
+      "branch": "task-dispatcher",
+      "write_scope": ["src/cli.ts", "test/plan-cli.test.ts"],
+      "artifacts": ["src/cli.ts"],
+      "checks": [
+        { "name": "tests", "run": "bun test" },
+        { "name": "types", "run": "bunx tsc --noEmit" }
+      ],
+      "parallel_group": "p0"
+    },
+    {
+      "id": "verify-p0",
+      "title": "Verify P0 end to end",
+      "role": "verify",
+      "needs": ["scope-core", "cli-wiring"],
+      "write_scope": ["notes/verify-p0.md"],
+      "artifacts": ["notes/verify-p0.md"],
+      "checks": [
+        { "name": "tests", "run": "bun test" },
+        { "name": "types", "run": "bunx tsc --noEmit" },
+        { "name": "build", "run": "bun run build" }
+      ],
+      "gate": "reviewer"
+    },
+    {
+      "id": "integrate",
+      "title": "Commit P0 on the plan branch",
+      "role": "integrate",
+      "needs": ["verify-p0"],
+      "worktree": ".",
+      "branch": "task-dispatcher",
+      "write_scope": [],
+      "gate": "human_approve"
+    }
+  ]
+}
