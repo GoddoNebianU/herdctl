@@ -18,6 +18,7 @@ import {
 import {
   capturePane,
   hasSession,
+  listPanes,
   newSession,
   newWindow,
   sendText,
@@ -36,6 +37,14 @@ import {
   truncate,
 } from "./ui";
 import { formatBytes, inspectWorkspace, type WorkspaceInfo } from "./workspace";
+import {
+  buildReflectReport,
+  collectReadiness,
+  formatReflectText,
+  inspectNotifyLog,
+  inspectSpool,
+} from "./reflect";
+import { DEFAULT_OWNER, runShip, type FileAction, type ShipResult } from "./ship";
 
 const VERSION = "0.1.0";
 
@@ -53,6 +62,8 @@ Commands:
   notify [agent...]       Inject an idle notice into a target pane or hook
   hook                    Install/status/uninstall the tmux idle-title hook
   spawn <name>            Start omp in a new tmux session/window
+  ship [dir]              Add LICENSE/README/.gitignore, commit, publish to GitHub
+  reflect [agent...]      Read-only cost/hook/shipping report with suggestions
   doctor                  Check tmux/omp/bun and count agents
 
 Agent selectors: session name, session:window, pane id (%12), window name,
@@ -129,6 +140,36 @@ hooks/herdctl-idle.ts) in the new session.`;
 const DOCTOR_HELP = `Usage: herdctl doctor [--json]
 
 Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.`;
+
+const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
+       [--message TEXT] [--dry-run] [--json] [--no-push] [--force]
+
+Publishes a directory. Adds a missing LICENSE (MIT), README.md scaffold, and
+.gitignore; never overwrites existing files. Initializes git when needed,
+commits changes, then creates or pushes OWNER/NAME on GitHub.
+
+  --owner OWNER      GitHub owner (default: ${DEFAULT_OWNER})
+  --description TEXT One-line repository and README description
+  --message TEXT     Commit subject (default: chore: publish NAME)
+  --dry-run          Print the plan; no filesystem, git, or network changes
+  --no-push          Stop after the local commit; no GitHub or gh access
+  --json             Machine-readable result
+  --force            Replace a conflicting origin and force-with-lease push
+
+Without --dry-run or --no-push, gh must be installed and authenticated.`;
+
+const REFLECT_HELP = `Usage: herdctl reflect [agent...] [--json] [--spool PATH]
+       [--notify-log PATH]
+
+Read-only operational report: per-agent cost and context, duplicate linked
+panes, title-hook and spool health, notify events, and shipping readiness per
+agent directory. Suggestions appear only when the evidence is present.
+
+  --spool PATH       Idle spool (default: ~/.cache/herdctl/idle.panes)
+  --notify-log PATH  Notify JSONL log (default: /tmp/herd-game-idle.jsonl)
+  --json             Machine-readable report
+
+No model calls and no mutations.`;
 
 function printHelp(): void {
   console.log(HELP);
@@ -950,6 +991,119 @@ function cmdSpawn(argv: string[]): void {
   console.log(`spawned ${name} -> ${target} (${shortHome(dir)})`);
 }
 
+function fileActionLabel(action: FileAction): string {
+  if (action === "exists") return "kept existing";
+  if (action === "would-create") return "would create";
+  return "created";
+}
+
+function formatShipText(result: ShipResult, dryRun: boolean, noPush: boolean): string {
+  const lines = [
+    `${dryRun ? "ship plan" : "ship"} ${result.repo} -> ${shortHome(result.dir)}`,
+    `  LICENSE     ${fileActionLabel(result.license)}`,
+    `  README.md   ${fileActionLabel(result.readme)}`,
+    `  .gitignore  ${fileActionLabel(result.gitignore)}`,
+    `  git         ${
+      result.gitInit ? (dryRun ? "would initialize (main)" : "initialized (main)") : "already a repository"
+    }`,
+    `  commit      ${
+      result.commit ?? (dryRun ? "if there are changes" : "no changes; skipped")
+    }`,
+    `  push        ${
+      dryRun
+        ? "would create or push the GitHub repository"
+        : result.pushed
+          ? "pushed"
+          : noPush
+            ? "skipped (--no-push)"
+            : "not pushed"
+    }`,
+    `  url         ${result.url}`,
+  ];
+  return lines.join("\n");
+}
+
+function cmdShip(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    repo: { type: "value" },
+    owner: { type: "value" },
+    description: { type: "value" },
+    message: { type: "value" },
+    "dry-run": { type: "bool" },
+    "no-push": { type: "bool" },
+    json: { type: "bool" },
+    force: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(SHIP_HELP);
+    return;
+  }
+
+  const dir = parsed.positionals[0] ?? ".";
+  if (parsed.positionals.length > 1) {
+    throw new HerdError("ship takes one directory; quote paths that contain spaces");
+  }
+  const repo = stringFlag(parsed.flags, "repo");
+  if (!repo) throw new HerdError("ship needs --repo NAME");
+
+  const dryRun = Boolean(parsed.flags["dry-run"]);
+  const noPush = Boolean(parsed.flags["no-push"]);
+  const result = runShip({
+    dir,
+    repo,
+    owner: stringFlag(parsed.flags, "owner"),
+    description: stringFlag(parsed.flags, "description"),
+    message: stringFlag(parsed.flags, "message"),
+    dryRun,
+    noPush,
+    force: Boolean(parsed.flags.force),
+  });
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  console.log(formatShipText(result, dryRun, noPush));
+}
+
+function cmdReflect(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    spool: { type: "value" },
+    "notify-log": { type: "value" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(REFLECT_HELP);
+    return;
+  }
+
+  const agents = collectAgents({ query: parsed.positionals });
+  const panes = listPanes();
+  const spoolPath = stringFlag(parsed.flags, "spool") ?? defaultSpoolPath();
+  const notifyPath = stringFlag(parsed.flags, "notify-log") ?? "/tmp/herd-game-idle.jsonl";
+  const hook = tmux(["show-hooks", "-g", "pane-title-changed"]);
+  const spool = inspectSpool(spoolPath);
+  const report = buildReflectReport({
+    agents,
+    panes,
+    readiness: collectReadiness(agents),
+    hookInstalled: hook.stdout.includes("on-idle-title"),
+    spoolPath,
+    spoolEvents: spool.events,
+    spoolLastEventAgeSeconds: spool.lastEventAgeSeconds,
+    notifyPath,
+    notify: inspectNotifyLog(notifyPath),
+  });
+
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(formatReflectText(report));
+}
+
 function commandVersion(command: string): string {
   const result = Bun.spawnSync([command, "--version"], { stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) return "unavailable";
@@ -1031,6 +1185,12 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "spawn":
       cmdSpawn(rest);
+      return;
+    case "ship":
+      cmdShip(rest);
+      return;
+    case "reflect":
+      cmdReflect(rest);
       return;
     case "doctor":
       cmdDoctor(rest);

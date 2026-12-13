@@ -111,6 +111,13 @@ herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8
 
 # Or run any hook; the message arrives on stdin and in HERDCTL_MESSAGE
 herdctl notify hcr bunny --exec 'notify-send herdctl "$HERDCTL_MESSAGE"'
+
+# Publish a finished project (dry-run first)
+herdctl ship ../my-project --repo my-project --description "One line" --dry-run
+herdctl ship ../my-project --repo my-project --description "One line"
+
+# Read-only cost, hook, notify, and shipping snapshot
+herdctl reflect
 ```
 
 ### Spawning
@@ -146,6 +153,8 @@ a new session named after the agent is created.
 | `notify` | Batch idle transitions and inject a compact notice into an idle target pane, or run a hook. |
 | `hook` | Install/status/uninstall the tmux `pane-title-changed` idle hook. |
 | `spawn` | Start omp detached in a new tmux session or window. `--hook` loads an omp hook. |
+| `ship` | Publish a project: missing LICENSE/README/.gitignore, git init/commit, GitHub create/push. |
+| `reflect` | Read-only cost, hook/spool, notify, and shipping report with evidence-based suggestions. |
 | `doctor` | Check tmux/omp/bun and count live agents. |
 
 ### Selectors
@@ -161,6 +170,59 @@ An agent can be addressed by any of:
 
 With no selector, `herdctl` lists all omp panes and deduplicates linked windows
 (the same pane shown in a group session and a standalone session counts once).
+
+## Publish a project
+
+`ship` is the fixed publication workflow, so an orchestrator never hand-writes
+license, README, or git chores in a prompt:
+
+```bash
+herdctl ship ../my-project --repo my-project --description "One line" --dry-run
+herdctl ship ../my-project --repo my-project --description "One line"
+```
+
+It adds only missing files: an MIT `LICENSE` (2026, owner), a minimal README
+scaffold, and a `.gitignore` for `node_modules`, `dist`, `.DS_Store`,
+`.antislop-pixel`, and `.herd`. Existing files are never overwritten. It then
+initializes git with `main` when needed, stages and commits changes, and creates
+or pushes `OWNER/NAME` on GitHub.
+
+- `--no-push` stops after the local commit; `gh` is not contacted.
+- `--dry-run` prints the plan and makes no filesystem, git, or network changes.
+- `--json` returns `{dir, repo, license, readme, gitignore, gitInit, commit,
+  pushed, url}`.
+- `--force` replaces a conflicting `origin` and uses `--force-with-lease` when
+  pushing.
+- Without `--dry-run` or `--no-push`, `gh` must be installed and authenticated.
+
+## Reflect and evolve
+
+`herdctl reflect` is a read-only operational snapshot. It never calls a model
+and never mutates anything:
+
+```bash
+herdctl reflect
+herdctl reflect hcr --json
+```
+
+It reports per-agent cost, context, and elapsed time; duplicate linked panes or
+agents sharing a directory; title-hook and spool health; recent notify events
+from `/tmp/herd-game-idle.jsonl`; and shipping readiness per agent directory
+(missing LICENSE/README, not a git repo, no origin). Suggestions appear only
+when the evidence exists, for example a missing hook or an idle agent still
+holding 20% context.
+
+Use it to drive the evolution loop in
+[ORCHESTRATION.md](ORCHESTRATION.md): observe, reflect on cost and
+effectiveness, propose one improvement, get user approval, delegate the edit,
+and verify.
+
+## Orchestration policy
+
+The orchestrator routes, plans, monitors, and verifies. It delegates all concrete
+product code to `task` subagents or tmux omp workers, and keeps fixed repetitive
+workflows in the CLI (`herdctl ship`). It never self-edits source or policy.
+See [ORCHESTRATION.md](ORCHESTRATION.md) for the short, adaptable version.
 
 ## Idle notifications
 
@@ -306,6 +368,10 @@ The skill emphasizes `status --porcelain` for polling, `digest` on transitions,
   `--hook`. Both feed the same consumer.
 - **TUI drift.** The parser is deliberately small. If the footer shape changes,
   unknown fields become `undefined`; `doctor` still works.
+- **Fixed workflows in code.** `ship` owns the repetitive repository chores, so
+  the orchestrator does not spend context rewriting licenses or git commands.
+- **Read-only reflection.** `reflect` reads cost, hook, notify, and shipping
+  state without model calls or mutations; suggestions require observed evidence.
 
 ## Development
 
@@ -317,9 +383,9 @@ bun run build
 ```
 
 The test suite covers title/footer parsing, TUI cleaning, argument parsing,
-shell quoting, and workspace inspection. Live checks use throwaway tmux
-sessions with a one-word omp prompt. CI runs typecheck, tests, and the compiled
-build on every push.
+shell quoting, workspace inspection, ship templates and local git flow, and
+reflect heuristics. Live checks use throwaway tmux sessions with a one-word omp
+prompt. CI runs typecheck, tests, and the compiled build on every push.
 
 ## License
 

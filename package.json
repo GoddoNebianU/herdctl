@@ -10,6 +10,7 @@
     "src",
     "skill",
     "README.md",
+    "ORCHESTRATION.md",
     "LICENSE"
   ],
   "scripts": {

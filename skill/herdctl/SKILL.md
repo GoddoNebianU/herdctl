@@ -1,6 +1,6 @@
 ---
 name: herdctl
-description: Orchestrate multiple omp agents running in tmux with token-frugal status, digests, tails, sends, waits, and spawns. Use when supervising parallel omp sessions, checking whether an agent is busy or idle, sending a correction, or waiting for a turn to finish.
+description: Orchestrate multiple omp agents running in tmux with token-frugal status, digests, tails, sends, waits, and spawns. Use when supervising parallel omp sessions, checking whether an agent is busy or idle, sending a correction, waiting for a turn to finish, publishing a finished project, or reflecting on cost and health.
 ---
 
 # herdctl
@@ -121,6 +121,61 @@ herdctl spawn reviewer \
 enter the orchestrator's context. Without `--group`, the session name is the
 agent name. Do not reuse a live session name.
 
+## Publish a finished project
+
+Do not hand-write license, README, or git commands in a prompt. Use the fixed
+workflow:
+
+```bash
+herdctl ship ../project --repo project --description "One line" --dry-run
+herdctl ship ../project --repo project --description "One line"
+```
+
+`ship` adds a missing MIT `LICENSE`, minimal README, and `.gitignore`; never
+overwrites existing files; initializes git on `main` when needed; commits; then
+creates or pushes `OWNER/NAME` on GitHub. `--no-push` stops after the commit,
+`--dry-run` changes nothing, and `--json` is machine-readable. `--force` only
+replaces a conflicting `origin` or force-with-lease pushes. Without `--dry-run`
+or `--no-push`, `gh` must be authenticated.
+
+## Reflect and evolve
+
+`herdctl reflect` is read-only, makes no model calls, and mutates nothing:
+
+```bash
+herdctl reflect
+herdctl reflect hcr --json
+```
+
+It reports per-agent cost/context/elapsed, duplicate linked panes, hook and
+spool health, recent notify events, and shipping readiness (missing LICENSE or
+README, no git repo, no origin). Suggestions appear only with evidence.
+
+Use it for the evolution loop:
+
+```text
+observe -> reflect on cost/effectiveness -> propose one concrete improvement
+        -> user approval -> delegate to a coding agent/subagent -> verify -> repeat
+```
+
+The orchestrator does not self-edit code or policy. It proposes, asks, delegates
+with a written brief, and verifies. Keep the principles short and adaptable;
+retire a rule when it stops earning its cost.
+
+## Power distribution
+
+- The orchestrator spends context on routing, briefs, monitoring, and
+  verification, not implementation.
+- Delegate all concrete code and tests to a `task` subagent or a tmux omp
+  worker. Keep the brief on disk and spawn with `--brief`.
+- Fixed repetitive workflows live in the CLI: `status`, `wait`, `notify`, and
+  `ship`. Do not re-prompt them by hand.
+- Never self-edit herdctl, product source, or this policy. Propose the change,
+  get approval, and delegate the edit.
+- Verify delegated work; do not redo it.
+
+See `ORCHESTRATION.md` in the repository for the full policy.
+
 ## Rules
 
 - Prefer `status --porcelain` and `wait` over raw `tmux capture-pane`.
@@ -129,5 +184,11 @@ agent name. Do not reuse a live session name.
 - Treat `unknown` as "TUI not ready or changed", not as idle.
 - Never kill a tmux session unless the user asked. `herdctl` itself never
   signals processes.
+- Never write product code or self-edit the orchestrator. Route implementation
+  to a subagent or tmux worker and verify the result.
+- Use `ship` for publication chores instead of generating LICENSE/README/git
+  commands in the orchestrator's context.
+- Run `reflect` when cost, context, or health is unclear; act only on the
+  evidence it prints.
 - When reporting to the user, quote the compact status line and the one
   failure line, not the full digest.
