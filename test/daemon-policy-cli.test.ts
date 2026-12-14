@@ -39,7 +39,7 @@ afterEach(async () => {
 function spawnCli(args: string[], cwd: string): Promise<CliResult> {
   const child = Bun.spawn([process.execPath, "run", CLI, ...args], {
     cwd,
-    env: { ...process.env, NO_COLOR: "1" },
+    env: { ...process.env, NO_COLOR: "1", HERD_DB: join(cwd, "events.db") },
     stdout: "pipe",
     stderr: "pipe",
   });

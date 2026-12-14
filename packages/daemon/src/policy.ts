@@ -18,7 +18,6 @@ import {
   capabilityDecision,
   checkApprovalUse,
   isValidApprovalAction,
-  isAuditEventType,
   normalizeApprovalScope,
   sandboxSummary,
   type ApprovalAction,
@@ -886,33 +885,6 @@ export class PolicyService {
       cwd: verdict.cwd,
       approval: null,
     };
-  }
-
-  audit(query: {
-    taskId?: string;
-    project?: string;
-    types?: readonly string[];
-    afterOffset?: number;
-    throughOffset?: number;
-    limit?: number;
-  }): StoredEvent[] {
-    const types =
-      query.types === undefined || query.types.length === 0
-        ? undefined
-        : query.types.map((type) => {
-            if (!isAuditEventType(type)) {
-              throw new ApprovalError("audit_unknown_type", `unknown audit event type "${type}"`);
-            }
-            return type;
-          });
-    return this.store.auditEvents({
-      ...(query.taskId === undefined ? {} : { taskId: query.taskId }),
-      ...(query.project === undefined ? {} : { project: query.project }),
-      ...(types === undefined ? {} : { types }),
-      ...(query.afterOffset === undefined ? {} : { afterOffset: query.afterOffset }),
-      ...(query.throughOffset === undefined ? {} : { throughOffset: query.throughOffset }),
-      ...(query.limit === undefined ? {} : { limit: query.limit }),
-    });
   }
 
   private appendExpiry(

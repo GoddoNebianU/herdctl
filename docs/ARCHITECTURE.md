@@ -1,13 +1,15 @@
 # Architecture
 
 One daemon, one event log, one CLI. Every state change is an event; every read
-command is a projection of that log.
+command is a projection of that log. Read-only queries open the SQLite store
+directly in read-only mode; mutations go through the daemon socket.
 
 ```mermaid
 flowchart LR
-  CLI[herdctl CLI] -->|JSON-RPC over a Unix socket| D[daemon]
+  CLI[herdctl CLI] -->|read-only queries| S[(SQLite event log)]
+  CLI -->|JSON-RPC over a Unix socket| D[daemon]
   CLI -->|embedded host for `run`| D
-  D --> S[(SQLite event log)]
+  D --> S
   D --> SCH[scheduler]
   SCH -->|lease, fence| T[omp transport]
   T -->|worktree + prompt| A[omp agent]
@@ -29,7 +31,7 @@ flowchart LR
 | `packages/verify` | Checks, sealed evidence manifests, content-addressed artifacts, reviewer verdicts |
 | `packages/integration` | Merge queue, conflict manifest, post-merge checks, revert |
 | `packages/daemon` | JSON-RPC server, handlers, policy service, sandbox probe, embedded host |
-| `src/` | CLI, daemon client, managed run host, executor adapter, preferences, ship/pages |
+| `src/` | CLI, daemon client, read-only store queries, managed run host, executor adapter, preferences, ship/pages |
 
 ## Event log
 
@@ -92,7 +94,10 @@ Methods: `daemon.ping|status|shutdown`, `plan.register|validate`,
 `audit.query`, `sandbox.status|assess`.
 
 `herdctl run` uses the same handlers through `EmbeddedHost`, so the CLI and the
-daemon cannot drift apart.
+daemon cannot drift apart. Read-only CLI commands (`status`, `wait`, `task`
+reads, `audit`, `stats`) open the store directly in read-only mode, share the
+daemon's projection helpers, never open the socket, never acquire the
+supervisor lock, and work while a run is writing the same store.
 
 ## Scheduler
 
@@ -159,7 +164,7 @@ Every transition is an event.
 | --- | --- |
 | A task stuck in `verifying` | `task logs`, scheduler status, `doctor --invariants` |
 | Disk growth from old attempts | `herdctl gc --dry-run`, then `herdctl gc` |
-| `no daemon` on reads | `herdctl up`; check `HERD_SOCKET` |
+| `no daemon` on approvals, merge queue or task mutations | `herdctl up`; check `HERD_SOCKET` |
 | `store invariant check failed` | `doctor --invariants --json` prints the failing invariant |
 | A rejected report | `diagnostics` row; `audit --type task.reported` |
 | Refused admission | `scheduler.pendingRefusals` in `daemon.status` |

@@ -59,14 +59,14 @@ herdctl run --file examples/two-node-plan.json --max-parallel 2
 herdctl status
 herdctl wait --timeout 900
 
-# 守护进程提供读取与合并队列
+# 读取直接查 SQLite；守护进程负责审批与合并队列
 herdctl up
 herdctl status --project "herdctl two-node demo"
 herdctl task show produce
 herdctl down
 ```
 
-`herdctl run` 自包含：启动内嵌 host、注册计划、排空调度器后关闭。`herdctl up` 把同一个 host 作为守护进程运行，读取、审批与集成就不依赖 runner 进程。调度器只有一个所有者：守护进程运行时 `run` 以 3 退出。
+`herdctl run` 自包含：启动内嵌 host、注册计划、排空调度器后关闭。`status`、`wait`、`task` 读取、`audit` 与 `stats` 以只读方式直接打开 SQLite 存储，因此无论守护进程是否存在都能工作，从不打开守护进程 socket，也不会改动存储文件。`herdctl up` 把同一个 host 作为守护进程运行，审批与集成就不依赖 runner 进程。调度器只有一个所有者：守护进程运行时 `run` 以 3 退出。
 
 长计划通过随包发布的 `herd-run` 启动（`herd-run <name> <plan.json> [minutes]
 [parallel]`）：它持有 tmux 会话、带时间戳的日志，以及在同一计划项目仍有活跃任务而 run 约三分钟没有子进程时停止的 stall guard。它需要 `tmux` 与 Bun；省略 `minutes`（或传 `-`）使用配置的 settle 上限。包装脚本不会自动加 `--auto-approve`：需要显式设置 `HERD_AUTO_APPROVE=1`。不要在 foreground 用 `herdctl run` 跑长计划。
@@ -168,16 +168,16 @@ proposed → queued → leased → running → verifying → succeeded
 | `up`、`down` | 启动/停止持有事件日志与 RPC socket 的守护进程 |
 | `run` | 用配置的执行器端到端运行一个计划 |
 | `plan validate`、`plan graph` | 校验计划；打印层级或 Mermaid 图 |
-| `task next`、`list`、`status`、`show` | 就绪集合、契约与投影状态 |
+| `task next`、`list`、`status`、`show` | 就绪集合、契约与投影状态（只读存储） |
 | `task logs` | 某节点的证据目录、checks、失败信息与文件 |
-| `task retry`、`task cancel` | 重新打开终结任务；停止活跃 attempt |
-| `task cleanup` | 删除某个已结束的 attempt worktree |
-| `status` | 每个任务一行，直接来自守护进程 |
-| `wait` | 阻塞到没有未结算任务 |
-| `approve` | 人工决定；打印单一用途令牌 |
-| `integrate` | 合并队列：enqueue、prepare、status、list、approve、apply、revert、push、resolve |
-| `audit` | 安全事件：capability、approval、guard、scope、sandbox、secret |
-| `stats` | 事件计数、追加速率、库与日志大小、保留策略、偏差 |
+| `task retry`、`task cancel` | 重新打开终结任务；停止活跃 attempt（守护进程） |
+| `task cleanup` | 删除某个已结束的 attempt worktree（守护进程） |
+| `status` | 每个任务一行，直接来自事件存储（无需守护进程） |
+| `wait` | 阻塞到没有未结算任务（无需守护进程） |
+| `approve` | 人工决定；打印单一用途令牌（守护进程） |
+| `integrate` | 合并队列：enqueue、prepare、status、list、approve、apply、revert、push、resolve（守护进程） |
+| `audit` | 安全事件：capability、approval、guard、scope、sandbox、secret（无需守护进程） |
+| `stats` | 事件计数、追加速率、库与日志大小、保留策略、偏差（无需守护进程） |
 | `gc` | 删除过期的终结 worktree 与证据；清理 git worktree 元数据 |
 | `doctor` | 主机、守护进程与存储检查；`--invariants` 失败即退出 2 |
 | `ship` | 补 LICENSE/README/.gitignore，提交并发布到 GitHub |
@@ -246,7 +246,7 @@ socket 目录是 `0700`，socket 文件是 `0600`；同 UID 访问就是边界�
 | 0 | 成功 |
 | 1 | 用法、校验或运行错误 |
 | 2 | 节点失败，或 `wait` 超时 |
-| 3 | 阻塞、等待审批、准入被拒，或没有守护进程 |
+| 3 | 阻塞、等待审批、准入被拒，或守护进程支持的命令没有可用守护进程 |
 
 ## 发布项目
 

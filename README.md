@@ -71,7 +71,7 @@ herdctl run --file examples/two-node-plan.json --max-parallel 2
 herdctl status
 herdctl wait --timeout 900
 
-# The daemon serves reads and the merge queue
+# Reads query SQLite directly; the daemon owns approvals and the merge queue
 herdctl up
 herdctl status --project "herdctl two-node demo"
 herdctl task show produce
@@ -79,9 +79,12 @@ herdctl down
 ```
 
 `herdctl run` is self-contained: it starts an embedded host, registers the plan,
-drains the scheduler and closes. `herdctl up` runs the same host as a daemon so
-reads, approvals and integrations do not need the runner process. The scheduler
-has one owner: `run` refuses with exit 3 while a daemon is live.
+drains the scheduler and closes. `status`, `wait`, `task` reads, `audit` and
+`stats` open the SQLite store directly in read-only mode, so they work with or
+without a daemon, never open the daemon socket, and leave the store unchanged.
+`herdctl up` runs the same host as a daemon so approvals and the merge queue do
+not need the runner process. The scheduler has one owner: `run` refuses with
+exit 3 while a daemon is live.
 
 A long plan is launched through the shipped `herd-run` wrapper (`herd-run <name>
 <plan.json> [minutes] [parallel]`): it owns the tmux session, the timestamped
@@ -201,16 +204,16 @@ proposed → queued → leased → running → verifying → succeeded
 | `run` | Execute one plan end to end with the configured executor |
 | `instructions` | Bootstrap a fresh orchestrator; `--check` reports contract drift |
 | `plan validate`, `plan graph` | Validate a plan; print levels or a Mermaid graph |
-| `task next`, `list`, `status`, `show` | Readiness, contracts and projected state |
+| `task next`, `list`, `status`, `show` | Readiness, contracts and projected state (read-only store) |
 | `task logs` | Evidence directory, checks, failure text and files for one node |
-| `task retry`, `task cancel` | Reopen a terminal task; stop a live attempt |
-| `task cleanup` | Remove a finished attempt worktree |
-| `status` | One compact line per task, straight from the daemon |
-| `wait` | Block until no task is unsettled |
-| `approve` | Human decision; prints a single-use token |
-| `integrate` | Merge queue: enqueue, prepare, status, list, approve, apply, revert, push, resolve |
-| `audit` | Security events: capability, approval, guard, scope, sandbox, secret |
-| `stats` | Event counts, append rate, database and log sizes, retention, drift |
+| `task retry`, `task cancel` | Reopen a terminal task; stop a live attempt (daemon) |
+| `task cleanup` | Remove a finished attempt worktree (daemon) |
+| `status` | One compact line per task, straight from the event store (no daemon) |
+| `wait` | Block until no task is unsettled (no daemon) |
+| `approve` | Human decision; prints a single-use token (daemon) |
+| `integrate` | Merge queue: enqueue, prepare, status, list, approve, apply, revert, push, resolve (daemon) |
+| `audit` | Security events: capability, approval, guard, scope, sandbox, secret (no daemon) |
+| `stats` | Event counts, append rate, database and log sizes, retention, drift (no daemon) |
 | `gc` | Remove expired terminal worktrees and evidence; prune git worktree metadata |
 | `doctor` | Host, daemon and store check; `--invariants` fails closed |
 | `ship` | Add LICENSE/README/.gitignore, commit, publish to GitHub |
@@ -304,7 +307,7 @@ worktree explicitly.
 | 0 | success |
 | 1 | usage, validation or runtime error |
 | 2 | a node failed, or `wait` timed out |
-| 3 | blocked, awaiting approval, refused admission, or no daemon |
+| 3 | blocked, awaiting approval, refused admission, or a daemon-backed command found no daemon |
 
 ## Publish a project
 

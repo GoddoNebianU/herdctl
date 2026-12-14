@@ -17,8 +17,9 @@ herdctl doctor              # host, daemon, store; exit 3 when no daemon
 herdctl status --porcelain  # one line per task from the event log
 ```
 
-`status` with no daemon exits 3 and says to run `herdctl up`. Never assume a
-node or project name: use the names printed by `status` or `task list`.
+`status` reads the SQLite store directly in read-only mode and works with no
+daemon; it never opens the daemon socket. Never assume a node or project name:
+use the names printed by `status` or `task list`.
 
 ## The loop
 
@@ -31,7 +32,10 @@ plan (JSON, on disk)
   -> herdctl integrate ...               (merge queue, when the plan lands code)
 ```
 
-Read commands need the daemon: `herdctl up` first, `herdctl down` when done.
+Read commands (`status`, `wait`, `task` reads, `audit`, `stats`) query SQLite
+directly in read-only mode and need no daemon; they work with or without one and
+while a run is writing the same store. `herdctl up` is only for daemon-backed
+mutations: approvals, the merge queue, and `task retry|cancel|cleanup`.
 `herdctl run` is self-contained and does not need it, but the scheduler has one
 owner: `run` refuses with exit 3 while a daemon is live, so stop it first.
 
@@ -131,8 +135,9 @@ herdctl wait --timeout 900            # block until nothing is unsettled
 ```
 
 `wait` exits 0 when settled, 2 on timeout or a failed task, 3 when something is
-blocked or awaiting approval. On a non-zero exit, read `task show <node>` and
-the last error instead of re-polling.
+blocked or awaiting approval; it polls the store directly and needs no daemon.
+On a non-zero exit, read `task show <node>` and the last error instead of
+re-polling.
 
 ## Inspect a failure
 
@@ -258,8 +263,8 @@ See `ORCHESTRATION.md` and `docs/ARCHITECTURE.md` in the repository.
 
 ## Rules
 
-- Read state from the daemon (`status`, `task`), never from a terminal pane or
-  a log you guess at.
+- Read state from the event store (`status`, `task`), never from a terminal
+  pane or a log you guess at.
 - Do not claim completion: only checks, evidence and gates finish a node.
 - Never reuse an approval token; they are single-use and scope-bound.
 - Never move a target ref outside the merge queue.

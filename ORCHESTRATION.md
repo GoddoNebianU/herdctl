@@ -49,8 +49,10 @@ change them when another arrangement is cheaper or more effective.
 
 ## One truth
 
-- State is the event log and its projection. Read it through the daemon:
-  `status`, `task next|list|show|status|logs`, `audit`.
+- State is the event log and its projection. Read it directly from the store:
+  `status`, `wait`, `task next|list|show|status|logs`, `audit`, `stats` are
+  read-only queries that need no daemon. Mutations (approvals, merge queue,
+  `task retry|cancel|cleanup`) go through the daemon.
 - A model report is a claim. Only green checks, sealed evidence and the gate
   finish a node.
 - A lease is a fence, not an appointment. A stale report or a stale epoch is
