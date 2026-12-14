@@ -66,11 +66,13 @@ describe("HERD_ENGINE parsing", () => {
     expect(engineFromEnv({ HERD_ENGINE: "V2" }).invalid).toBe(true);
   });
 
-  test("compare reports v1 ready and v2 experimental", () => {
+  test("compare reports both engines ready and v2 as the managed default", () => {
     const comparison = compareEngines(parseEngine(undefined));
     expect(comparison.engine).toBe("v1");
+    expect(comparison.managed).toBe("v2");
     expect(comparison.engines.v1).toMatchObject({ status: "ready", implemented: true });
-    expect(comparison.engines.v2).toMatchObject({ status: "experimental", implemented: false });
+    expect(comparison.engines.v2).toMatchObject({ status: "ready", implemented: true });
+    expect(comparison.engines.v2.defaultFor).toContain("task run");
   });
 });
 
@@ -81,8 +83,9 @@ describe("doctor --compare", () => {
       expect(result.code).toBe(0);
       expect(result.stderr).toBe("");
       expect(result.stdout).toContain("engine: v1 (default)");
+      expect(result.stdout).toContain("managed execution (run, task run): v2");
       expect(result.stdout).toContain("v1: ready");
-      expect(result.stdout).toContain("v2: experimental");
+      expect(result.stdout).toContain("v2: ready");
       expect(existsSync(stateRoot)).toBe(false);
     });
   });
@@ -98,13 +101,15 @@ describe("doctor --compare", () => {
         engine: string;
         source: string;
         invalid: boolean;
+        managed: string;
         engines: Record<string, { status: string; implemented: boolean }>;
       };
       expect(payload.engine).toBe("v2");
       expect(payload.source).toBe("env");
       expect(payload.invalid).toBe(false);
       expect(payload.engines.v1?.status).toBe("ready");
-      expect(payload.engines.v2).toEqual(expect.objectContaining({ status: "experimental", implemented: false }));
+      expect(payload.engines.v2).toEqual(expect.objectContaining({ status: "ready", implemented: true }));
+      expect(payload.managed).toBe("v2");
       expect(existsSync(stateRoot)).toBe(false);
     });
   });
@@ -137,10 +142,30 @@ describe("task run engine selection", () => {
     });
   }
 
-  test("v1 remains the default and dry-runs as before", () => {
+  test("managed execution defaults to v2 and dry-runs without state", () => {
     withPlan((dir, file, stateRoot) => {
       const result = spawnCli(["task", "run", "--file", file, "--dry-run", "--json"], dir, {
         HERD_STATE_DIR: stateRoot,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      const payload = JSON.parse(result.stdout) as {
+        dryRun: boolean;
+        statePath: string;
+        actions: Array<{ node: string }>;
+      };
+      expect(payload.dryRun).toBe(true);
+      expect(payload.statePath.endsWith("events.db")).toBe(true);
+      expect(payload.actions.map((action) => action.node)).toEqual(["a"]);
+      expect(existsSync(stateRoot)).toBe(false);
+    });
+  });
+
+  test("HERD_ENGINE=v1 reproduces the legacy runner on the same fixture", () => {
+    withPlan((dir, file, stateRoot) => {
+      const result = spawnCli(["task", "run", "--file", file, "--dry-run", "--json"], dir, {
+        HERD_STATE_DIR: stateRoot,
+        HERD_ENGINE: "v1",
       });
       expect(result.code).toBe(0);
       expect(result.stderr).toBe("");
@@ -151,11 +176,24 @@ describe("task run engine selection", () => {
     });
   });
 
+  test("--engine v1 overrides the managed default", () => {
+    withPlan((dir, file, stateRoot) => {
+      const result = spawnCli(
+        ["task", "run", "--file", file, "--dry-run", "--json", "--engine", "v1"],
+        dir,
+        { HERD_STATE_DIR: stateRoot },
+      );
+      expect(result.code).toBe(0);
+      const payload = JSON.parse(result.stdout) as { actions: Array<{ session: string }> };
+      expect(payload.actions[0]?.session).toContain("hctl-engine-test-a");
+      expect(existsSync(stateRoot)).toBe(false);
+    });
+  });
+
   test("v2 refuses an invalid --max-parallel instead of clamping it", () => {
     withPlan((dir, file, stateRoot) => {
       const result = spawnCli(["run", "--file", file, "--max-parallel", "0", "--dry-run"], dir, {
         HERD_STATE_DIR: stateRoot,
-        HERD_ENGINE: "v2",
       });
       expect(result.code).toBe(1);
       expect(result.stderr).toContain("invalid scheduler config maxAgents");
@@ -163,16 +201,14 @@ describe("task run engine selection", () => {
     });
   });
 
-  test("v2 refuses a real run without an agent transport and enqueues nothing", () => {
+  test("v2 with --executor none refuses a real run and enqueues nothing", () => {
     withPlan((dir, file, stateRoot) => {
-      const result = spawnCli(["task", "run", "--file", file], dir, {
+      const result = spawnCli(["task", "run", "--file", file, "--executor", "none"], dir, {
         HERD_STATE_DIR: stateRoot,
-        HERD_ENGINE: "v2",
       });
       expect(result.code).toBe(3);
       expect(result.stdout).toContain('plan "engine test": 0 node(s) processed');
-      expect(result.stdout).toContain(join(stateRoot, "events.db"));
-      expect(result.stderr).toContain("no agent transport (WP-4)");
+      expect(result.stderr).toContain("no attempt executor");
       expect(existsSync(join(stateRoot, "events.db"))).toBe(false);
     });
   });

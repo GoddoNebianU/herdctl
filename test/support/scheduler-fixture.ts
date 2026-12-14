@@ -22,6 +22,7 @@ export interface NodeSpec {
   needs?: string[];
   worktree?: string;
   writeScope?: string[];
+  artifacts?: string[];
   checks?: string[];
   gate?: PlanGate;
   onFail?: PlanOnFail;
@@ -39,6 +40,7 @@ export function makePlan(project: string, nodes: NodeSpec[]): Plan {
       needs: node.needs ?? [],
       worktree: node.worktree ?? ".",
       write_scope: node.writeScope ?? [],
+      artifacts: node.artifacts ?? [],
       checks: (node.checks ?? []).map((run) => ({ run })),
       gate: node.gate ?? "auto",
       on_fail: node.onFail ?? "block",

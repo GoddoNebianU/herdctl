@@ -2,13 +2,14 @@
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
 import {
@@ -19,11 +20,21 @@ import {
 import {
   SchedulerConfigError,
   schedulerConfigFromEnv,
+  ScriptedExecutor,
+  type AttemptExecutor,
   type SchedulerConfig,
 } from "../packages/scheduler/src/index";
 import type { TaskEvent } from "../packages/core/src/index";
-import { compareEngines, engineComparisonText, engineFromEnv } from "./engine";
+import {
+  compareEngines,
+  engineComparisonText,
+  engineForManagedExecution,
+  engineFromEnv,
+  type Engine,
+} from "./engine";
 import { runPlanV2 } from "./engine-v2";
+import { OmpAttemptExecutor } from "./executor";
+import { dualRun, formatDualRunReport } from "./dualrun";
 import {
   DEFAULT_MAX_LOG_BYTES,
   defaultLogDirs,
@@ -32,7 +43,13 @@ import {
   formatDoctorInvariants,
 } from "./observability";
 import { collectStats, formatStatsReport } from "./stats";
-import { inspectStore, openStore } from "../packages/store/src/index";
+import {
+  exportLegacyView,
+  importLegacyState,
+  inspectStore,
+  openStore,
+  type LegacyExportResult,
+} from "../packages/store/src/index";
 import { HerdError } from "./errors";
 import {
   cliInvocation,
@@ -147,11 +164,12 @@ Commands:
   instructions            Bootstrap a fresh orchestrator session
   up [--foreground]       Start the v2 daemon (JSON-RPC over a Unix socket)
   down                    Stop the v2 daemon and wait for it to drain
-  run [--file PATH]       v2 embedded host for one plan (no socket)
+  run [--file PATH]       Managed plan runner: v2 by default, v1 fallback
   plan validate|graph     Validate a task plan or print its dependency graph
   task next|run|...       Dispatch readiness and the P1 plan runner
   doctor                  Check tmux/omp/bun; --invariants checks the event store
   stats                   Event counts, append rate, database/log sizes, drift
+  db import|export        Move v1 JSON state into or out of the v2 event store
   approve <task>          Human approval; prints a single-use token
   audit                   Security events: capability, approval, guard, sandbox
 
@@ -247,20 +265,27 @@ killing them would close unrelated agents.
 Ephemeral workers started with \`spawn --ephemeral\` exit on their own after the
 final turn; reap is for older, manual, or non-orchestrated sessions.`;
 
-const DOCTOR_HELP = `Usage: herdctl doctor [--json] [--compare | --invariants [--store PATH]]
+const DOCTOR_HELP = `Usage: herdctl doctor [--json] [--compare | --dual-run | --invariants [--store PATH]]
 
 Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.
 Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.
 
   --compare     Print v1/v2 engine readiness and the active HERD_ENGINE selection
-                without touching state. v1 is the default; v2 is experimental.
+                without touching state. v2 is the default for managed execution;
+                v1 is the one-release fallback and the legacy tmux adapters.
+  --dual-run    Import the v1 state into a temporary v2 store, export it back,
+                and report every difference with a reason. No worker is spawned
+                and no check command runs. Requires --file and optionally
+                --state.
   --invariants  Check the event store: schema, SQLite integrity, hash chain,
                 head/sequence agreement, replay projection, idempotency keys and
                 orphaned references. Fails closed with exit 2 and a diagnosis.
+  --file PATH   Plan for --dual-run (default: $HERD_PLAN or the state-root plan)
+  --state PATH  v1 state file for --dual-run
   --store PATH  Store file for --invariants (default: $HERD_STORE or
                 <state root>/herd.db)
 
-Environment: HERD_ENGINE=v1 (default) | v2 (daemon + read commands).`;
+Environment: HERD_ENGINE=v2 (managed default) | v1 (legacy fallback).`;
 
 const UP_HELP = `Usage: herdctl up [--foreground|--detach] [--socket PATH] [--db PATH]
        [--max-parallel N] [--max-queue N] [--json]
@@ -285,15 +310,43 @@ const DOWN_HELP = `Usage: herdctl down [--socket PATH] [--json]
 Gracefully stop the v2 daemon: ask it to drain, wait for the socket to close,
 then fall back to SIGTERM by recorded PID. Exit 0 when it is already stopped.`;
 
-const RUN_HELP = `Usage: herdctl run [--file PATH] [--max-parallel N] [--max-queue N]
-       [--dry-run] [--json]
+const RUN_HELP = `Usage: herdctl run [--file PATH] [--engine v1|v2]
+       [--max-parallel N] [--max-queue N] [--stop-after N] [--reset-state]
+       [--executor omp|scripted|none] [--verifier KIND:ID]
+       [--check-timeout MS] [--dry-run] [--json]
 
-Run the v2 embedded foreground host for one plan, with no socket. The scheduler
-enforces the width cap, admission and leases; this build has no agent transport
-(WP-4), so a real run refuses with exit 3 and enqueues nothing. --dry-run
-validates and reports without creating or registering anything. Widths are
-finite positive integers; invalid values are refused, never clamped.
-For the v1 runner, use \`herdctl task run\` with HERD_ENGINE unset.`;
+Managed plan execution for one plan. Default v2: embedded host, SQLite event
+log, scheduler with leases and attempt worktrees, omp RPC transport, then the
+node checks, sealed evidence and gate. --dry-run validates and reports without
+creating or registering anything. Widths are finite positive integers; invalid
+values are refused, never clamped.
+
+  --engine v1   Legacy runner (same as HERD_ENGINE=v1); --max-queue is v2-only.
+  --executor    omp (default), scripted (deterministic test seam) or none
+                (reproduce the pre-cutover refusal, exit 3).
+  --verifier    agent:ID or human:ID for gate: reviewer; absent fails closed.
+
+State: <state root>/events.db plus evidence/ and artifacts/. Kill and restart
+the same plan to resume: recovery requeues unowned attempts once and never
+duplicates a terminal task.`;
+
+const DB_HELP = `Usage: herdctl db import --state PATH [--plan PATH] [--store PATH] [--json]
+       herdctl db export --project NAME | --plan PATH
+              [--store PATH] [--out PATH] [--json]
+
+Import a v1 state/<project>.json into the v2 SQLite event log, or export the v2
+projection back to the v1 JSON shape (the rollback path). The store defaults to
+$HERD_DB or <state root>/events.db; export writes stdout unless --out is given.
+
+  db import   Preserves attempts, timestamps, evidence paths and last error.
+              Malformed nodes become blocked(legacy_corrupt), never dropped.
+              Re-importing the same state is a no-op; importing changed state
+              into a store that already holds those tasks fails closed.
+  db export   Writes the v1 shape for rollback or external scripts. The .db is
+              never deleted by a rollback; it stays for forensics.
+
+Rollback: stop the daemon, \`db export --project P --out state/P.json\`, then
+start the legacy engine with HERD_ENGINE=v1.`;
 
 const STATS_HELP = `Usage: herdctl stats [--store PATH] [--json] [--apply-caps]
        [--max-log-bytes N]
@@ -424,11 +477,14 @@ const TASK_HELP = `Usage: herdctl task <action> [options]
 Read-only:
   next|list|show <id>   Readiness and node contracts, with runtime state overlaid
 
-Runtime (writes state under the orchestration state root):
-  run [--file PATH] [--max-parallel N] [--stop-after N] [--dry-run] [--reset-state]
-        Create/reuse worktrees, spawn omp, wait, run checks and artifacts,
-        mark done only when everything is green, then advance the next node.
-        --max-parallel defaults to 1. --dry-run prints actions without writing.
+Runtime:
+  run [--file PATH] [--engine v1|v2] [--max-parallel N] [--max-queue N]
+      [--stop-after N] [--dry-run] [--reset-state] [--executor omp|scripted|none]
+        Managed execution. Default v2: embedded scheduler + SQLite log + omp RPC
+        transport + checks/evidence; widen with --max-parallel (default 1).
+        HERD_ENGINE=v1 (or --engine v1) reproduces the legacy runner.
+        --dry-run validates and prints actions without writing; --executor
+        scripted/none are test and diagnostic seams.
   verify <id> [--mark-done]
         Run checks and artifact checks in the existing worktree; write evidence.
         Does not change status unless --mark-done and everything is green.
@@ -445,9 +501,11 @@ The default plan is plans/default.json under the herdctl orchestration state
 root (see \`herdctl plan --help\`); --file PATH and HERD_PLAN override it.
 Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked/lock.
 
-Under HERD_ENGINE=v2, next/list/show/status/logs read task projections from the
-daemon started by \`herdctl up\`; --socket PATH selects that socket. v1 remains
-the default and is behaviorally unchanged.`;
+Read commands keep the v1 default unless HERD_ENGINE=v2 (or --engine v2) is
+set; under v2, next/list/show/status/logs read projections from the daemon
+started by \`herdctl up\` (--socket PATH selects it). Managed execution defaults
+to v2; HERD_ENGINE=v1 is the one-release fallback. Legacy tmux commands
+(spawn/status/wait/notify/reap) are unaffected.`;
 
 function printHelp(): void {
   console.log(HELP);
@@ -1686,6 +1744,71 @@ function cmdPlan(argv: string[]): void {
   throw new HerdError(`unknown plan action "${action}"; use validate or graph`);
 }
 
+function engineFlag(value: string | boolean | undefined, fallback: Engine): Engine {
+  if (value === undefined) return fallback;
+  if (value !== "v1" && value !== "v2") {
+    throw new HerdError(`--engine must be v1 or v2, got "${String(value)}"`);
+  }
+  return value;
+}
+
+function managedEngine(value: string | boolean | undefined): Engine {
+  if (value !== undefined) return engineFlag(value, "v1");
+  return engineForManagedExecution().engine;
+}
+
+function verifierIdentity(
+  raw: string | undefined,
+): { kind: "agent" | "human"; id: string } | undefined {
+  if (raw === undefined || raw.trim().length === 0) return undefined;
+  const separator = raw.indexOf(":");
+  if (separator <= 0 || separator === raw.length - 1) {
+    throw new HerdError('verifier must be "kind:id" with kind agent or human (for example agent:reviewer)');
+  }
+  const kind = raw.slice(0, separator);
+  if (kind !== "agent" && kind !== "human") {
+    throw new HerdError(`verifier kind must be agent or human, got "${kind}"`);
+  }
+  return { kind, id: raw.slice(separator + 1) };
+}
+
+function managedExecutor(
+  evidenceRoot: string,
+  repoRoot: string,
+  flags: Record<string, string | boolean | undefined>,
+): AttemptExecutor | undefined {
+  const kind = stringFlag(flags, "executor") ?? process.env.HERD_EXECUTOR ?? "omp";
+  if (kind === "none") return undefined;
+  if (kind === "scripted") {
+    const delay = Number(process.env.HERD_SCRIPTED_DELAY_MS ?? "20");
+    return new ScriptedExecutor({
+      delayMs: Number.isFinite(delay) && delay >= 0 ? delay : 20,
+      name: "scripted",
+    });
+  }
+  if (kind !== "omp") {
+    throw new HerdError(`--executor must be omp, scripted or none, got "${kind}"`);
+  }
+  const verifier = verifierIdentity(
+    stringFlag(flags, "verifier") ?? process.env.HERD_VERIFIER,
+  );
+  const rawCheckTimeout =
+    stringFlag(flags, "check-timeout") ?? process.env.HERD_CHECK_TIMEOUT_MS;
+  const checkTimeout = rawCheckTimeout === undefined ? 0 : Number(rawCheckTimeout);
+  if (!Number.isInteger(checkTimeout) || checkTimeout < 0) {
+    throw new HerdError("--check-timeout needs a non-negative integer in milliseconds");
+  }
+  return new OmpAttemptExecutor({
+    stateDir: evidenceRoot,
+    repoRoot,
+    ...(process.env.HERD_OMP_BIN === undefined ? {} : { ompBin: process.env.HERD_OMP_BIN }),
+    ...(process.env.HERD_MODEL === undefined ? {} : { model: process.env.HERD_MODEL }),
+    ...(verifier === undefined ? {} : { verifier }),
+    ...(checkTimeout > 0 ? { checkTimeoutMs: checkTimeout } : {}),
+    autoApprove: process.env.HERD_NO_AUTO_APPROVE !== "1",
+  });
+}
+
 function loadRuntimeState(plan: Plan): { root: string; path: string; state: RunState | null; error: string | null } {
   const root = stateRoot();
   const path = statePathFor(root, plan);
@@ -1712,6 +1835,10 @@ async function cmdTask(argv: string[]): Promise<void> {
     "reset-state": { type: "bool" },
     "max-queue": { type: "value" },
     force: { type: "bool" },
+    engine: { type: "value" },
+    executor: { type: "value" },
+    verifier: { type: "value" },
+    "check-timeout": { type: "value" },
     status: { type: "value" },
     error: { type: "value" },
     "mark-done": { type: "bool" },
@@ -1733,13 +1860,13 @@ async function cmdTask(argv: string[]): Promise<void> {
   const loaded = loadPlan(path);
   const plan = requirePlan(loaded);
   const root = stateRoot();
-  const engine = engineFromEnv().engine;
+  const readEngine = engineFlag(parsed.flags.engine, engineFromEnv().engine);
   let runtime = loadRuntimeState(plan);
-  if (engine === "v2") {
+  if (readEngine === "v2") {
     if (["verify", "report", "mark"].includes(action)) {
       throw new HerdError(
-        `task ${action} writes v1 state; it is not available under HERD_ENGINE=v2 yet (WP-6). ` +
-          "Unset HERD_ENGINE to use the v1 runner.",
+        `task ${action} writes v1 state; under v2 use the task.verify RPC or \`herdctl approve\` (WP-6/WP-7). ` +
+          "Set HERD_ENGINE=v1 to use the legacy writer.",
       );
     }
     if (["list", "status", "show", "next", "logs"].includes(action)) {
@@ -1757,13 +1884,19 @@ async function cmdTask(argv: string[]): Promise<void> {
       throw new HerdError("--max-parallel needs a positive integer");
     }
     const stopAfter = numberFlag(parsed.flags, "stop-after", 0);
+    if (parsed.flags["max-queue"] !== undefined && managedEngine(parsed.flags.engine) === "v1") {
+      throw new HerdError("--max-queue is v2-only; remove it or pass --engine v2");
+    }
+    const engine = managedEngine(parsed.flags.engine);
     if (engine === "v2") {
+      const executor = managedExecutor(dirname(daemonDbPath()), process.cwd(), parsed.flags);
       const v2Summary = await runPlanV2(plan, loaded.path, {
         dryRun: Boolean(parsed.flags["dry-run"]),
         maxParallel,
         ...(parsed.flags["max-queue"] === undefined
           ? {}
           : { maxQueue: numberFlag(parsed.flags, "max-queue", 1) }),
+        ...(executor === undefined ? {} : { executor }),
       });
       if (parsed.flags.json) console.log(JSON.stringify(v2Summary, null, 2));
       else console.log(summaryText(v2Summary));
@@ -2149,12 +2282,32 @@ function cmdDoctor(argv: string[]): void {
   const parsed = parseArgs(argv, {
     json: { type: "bool" },
     compare: { type: "bool" },
+    "dual-run": { type: "bool" },
     invariants: { type: "bool" },
+    file: { type: "value", alias: "f" },
+    state: { type: "value" },
     store: { type: "value" },
     help: { type: "bool", alias: "h" },
   });
   if (parsed.flags.help) {
     console.log(DOCTOR_HELP);
+    return;
+  }
+
+  if (parsed.flags["dual-run"]) {
+    const path = resolvePlanPath(stringFlag(parsed.flags, "file"));
+    const loaded = loadPlan(path);
+    const plan = requirePlan(loaded);
+    const root = stateRoot();
+    const statePath =
+      stringFlag(parsed.flags, "state") ?? statePathFor(root, plan);
+    const report = dualRun({ plan, planPath: loaded.path, statePath, root });
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDualRunReport(report));
+    }
+    if (!report.ok) process.exitCode = 2;
     return;
   }
 
@@ -2375,6 +2528,12 @@ async function cmdRun(argv: string[]): Promise<void> {
     file: { type: "value", alias: "f" },
     "max-parallel": { type: "value" },
     "max-queue": { type: "value" },
+    "stop-after": { type: "value" },
+    "reset-state": { type: "bool" },
+    engine: { type: "value" },
+    executor: { type: "value" },
+    verifier: { type: "value" },
+    "check-timeout": { type: "value" },
     "dry-run": { type: "bool" },
     json: { type: "bool" },
     help: { type: "bool", alias: "h" },
@@ -2384,27 +2543,145 @@ async function cmdRun(argv: string[]): Promise<void> {
     return;
   }
   if (parsed.positionals.length > 0) throw new HerdError("run takes no arguments");
-  if (engineFromEnv().engine !== "v2") {
-    throw new HerdError(
-      "herdctl run is the v2 embedded host; use `herdctl task run` for v1 or set HERD_ENGINE=v2",
-    );
-  }
   const path = resolvePlanPath(stringFlag(parsed.flags, "file"));
   const loaded = loadPlan(path);
   const plan = requirePlan(loaded);
+  const engine = managedEngine(parsed.flags.engine);
+  const maxParallel = numberFlag(parsed.flags, "max-parallel", 1);
+  if (engine === "v1") {
+    if (!Number.isInteger(maxParallel) || maxParallel < 1) {
+      throw new HerdError("--max-parallel needs a positive integer");
+    }
+    if (parsed.flags["max-queue"] !== undefined) {
+      throw new HerdError("--max-queue is v2-only; remove it or pass --engine v2");
+    }
+    const summary: RunSummary = await runPlan(plan, {
+      planFile: loaded.path,
+      root: stateRoot(),
+      cwd: process.cwd(),
+      maxParallel,
+      stopAfter: numberFlag(parsed.flags, "stop-after", 0),
+      resetState: Boolean(parsed.flags["reset-state"]),
+      dryRun: Boolean(parsed.flags["dry-run"]),
+      onEvent: (line) => {
+        if (!parsed.flags.json) console.log(line);
+      },
+    });
+    if (parsed.flags.json) console.log(JSON.stringify(summary, null, 2));
+    else console.log(summaryText(summary));
+    if (summary.error) console.error(`error: ${summary.error}`);
+    process.exitCode = summary.exitCode;
+    return;
+  }
+  const executor = managedExecutor(dirname(daemonDbPath()), process.cwd(), parsed.flags);
   const summary = await runPlanV2(plan, loaded.path, {
     dryRun: Boolean(parsed.flags["dry-run"]),
-    ...(parsed.flags["max-parallel"] === undefined
-      ? {}
-      : { maxParallel: numberFlag(parsed.flags, "max-parallel", 1) }),
+    maxParallel,
     ...(parsed.flags["max-queue"] === undefined
       ? {}
       : { maxQueue: numberFlag(parsed.flags, "max-queue", 1) }),
+    ...(executor === undefined ? {} : { executor }),
   });
   if (parsed.flags.json) console.log(JSON.stringify(summary, null, 2));
   else console.log(summaryText(summary));
   if (summary.error) console.error(`error: ${summary.error}`);
   process.exitCode = summary.exitCode;
+}
+
+function cmdDb(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    state: { type: "value" },
+    plan: { type: "value" },
+    store: { type: "value" },
+    project: { type: "value" },
+    out: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help || parsed.positionals.length === 0) {
+    console.log(DB_HELP);
+    return;
+  }
+  const action = parsed.positionals[0];
+  if (parsed.positionals.length > 1) {
+    throw new HerdError(`db ${action} takes no positional arguments`);
+  }
+  const storePath = resolve(stringFlag(parsed.flags, "store") ?? daemonDbPath());
+  if (action === "import") {
+    const statePath = stringFlag(parsed.flags, "state");
+    if (statePath === undefined) throw new HerdError("db import needs --state PATH");
+    const resolved = resolve(statePath);
+    let state: unknown;
+    try {
+      state = JSON.parse(readFileSync(resolved, "utf8"));
+    } catch (error) {
+      throw new HerdError(
+        `cannot read v1 state ${resolved}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const planFlag = stringFlag(parsed.flags, "plan");
+    const plan = planFlag === undefined ? null : requirePlan(loadPlan(planFlag));
+    mkdirSync(dirname(storePath), { recursive: true, mode: 0o700 });
+    const store = openStore(storePath);
+    try {
+      const result = importLegacyState(store, {
+        state,
+        plan,
+        statePath: resolved,
+      });
+      const report = {
+        schema: "herd.v2.db.import",
+        store: storePath,
+        state: resolved,
+        ...result,
+      };
+      if (parsed.flags.json) console.log(JSON.stringify(report, null, 2));
+      else {
+        console.log(
+          `imported ${result.imported.length} task(s) into ${storePath}: ` +
+            `${result.blocked.length} blocked, ${result.diagnostics} diagnostic(s)`,
+        );
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+  if (action === "export") {
+    const planFlag = stringFlag(parsed.flags, "plan");
+    const plan = planFlag === undefined ? null : requirePlan(loadPlan(planFlag));
+    const project = stringFlag(parsed.flags, "project") ?? plan?.project;
+    if (project === undefined) throw new HerdError("db export needs --project NAME or --plan PATH");
+    if (!existsSync(storePath)) throw new HerdError(`no event store at ${storePath}`, 2);
+    const store = openStore(storePath, { verifyChain: false, verifyProjection: false });
+    let result: LegacyExportResult;
+    try {
+      result = exportLegacyView(store, project);
+    } finally {
+      store.close();
+    }
+    const out = stringFlag(parsed.flags, "out");
+    if (out === undefined) {
+      console.log(result.json.trimEnd());
+      return;
+    }
+    const target = resolve(out);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, result.json);
+    if (parsed.flags.json) {
+      console.log(
+        JSON.stringify(
+          { schema: "herd.v2.db.export", store: storePath, project, out: target, nodes: Object.keys(result.state.nodes).length },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(`exported ${Object.keys(result.state.nodes).length} node(s) to ${target}`);
+    }
+    return;
+  }
+  throw new HerdError(`unknown db action "${action}"; use import or export`);
 }
 
 function cmdStats(argv: string[]): void {
@@ -2730,6 +3007,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "stats":
       cmdStats(rest);
+      return;
+    case "db":
+      cmdDb(rest);
       return;
     case "approve":
       await cmdApprove(rest);

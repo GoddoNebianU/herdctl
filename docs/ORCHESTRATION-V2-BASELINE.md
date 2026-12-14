@@ -55,3 +55,8 @@ the same command CI runs.
   `v1` ready and `v2` experimental without touching state).
 - Default behavior (`HERD_ENGINE` unset, or `v1`) is byte-for-byte the legacy
   runner behavior.
+
+WP-11 note: the managed execution path (`herdctl run`, `task run`) now defaults
+to v2; `HERD_ENGINE=v1` still reproduces the legacy runner and is exercised on
+the same fixture. Read commands and the tmux adapters keep the v1 default. See
+`ORCHESTRATION-V2-CUTOVER.md`.

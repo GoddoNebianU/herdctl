@@ -436,6 +436,22 @@ export class PolicyService {
         `approval "${view.approvalId}" was decided concurrently`,
       );
     }
+    if (view.action === "complete") {
+      // The approval is the completion decision; without this event the task
+      // would sit in awaiting_approval forever. The reducer requires the
+      // approval row above, so ordering and the idempotency key matter.
+      this.store.appendEvent({
+        type: "task.succeeded",
+        project: projection.project,
+        taskId: view.taskId,
+        attempt: view.attempt,
+        leaseEpoch: projection.leaseEpoch,
+        actor: { kind: "daemon", id: "approval" },
+        reason: input.reason ?? "completion approval granted",
+        idempotencyKey: `approval:${view.approvalId}:succeeded`,
+        payload: { summary: `approved by ${input.actor.kind}:${input.actor.id}` },
+      });
+    }
     return {
       ...view,
       status: "granted",

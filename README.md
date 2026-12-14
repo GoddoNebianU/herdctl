@@ -203,18 +203,35 @@ relying on someone remembering to run `reap`.
 | `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
 | `plan` | Validate a task plan or print its dependency graph. |
 | `task` | Plan readiness plus `run`, `verify`, `report`, `mark`, `logs`, `status`. |
-| `up`, `down` | Start/stop the experimental v2 daemon (Unix-socket JSON-RPC). |
-| `run` | Experimental v2 embedded host for one plan; no socket. |
-| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. `--invariants` fail-closed checks the event store: schema, SQLite integrity, hash chain, head/sequence, replay projection, idempotency keys and orphaned references. |
+| `up`, `down` | Start/stop the v2 daemon (Unix-socket JSON-RPC). |
+| `run` | Managed plan execution: v2 embedded host by default, v1 with `--engine v1`/`HERD_ENGINE=v1`. |
+| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. `--invariants` fail-closed checks the event store. `--dual-run` diffs a v1 state against v2 in a temporary store. |
+| `db` | `import` a v1 state file into the event store or `export` it back for rollback. |
 | `stats` | Event counts by type/project/task, append rate, database/WAL/log sizes, retention policy and projection drift. `--apply-caps` bounds external logs; events are never deleted. |
 | `approve` | Human approval with a single-use token bound to task, attempt, action, scope and identity. Prints the token once; only its digest is logged. |
 | `audit` | Security events from the v2 store: capability grants/denials, approvals, guard blocks, scope violations, sandbox assessments and secret access. |
 
-`HERD_ENGINE=v2` makes `task list`, `status`, `show`, `next` and `logs` read
-task projections from the daemon started by `herdctl up`. v1 remains the
-default and its output is unchanged. The daemon now serves the scheduler, the
-omp RPC transport and verification RPCs; a real `task run` still refuses until
-an executor is wired into the CLI. See `docs/ORCHESTRATION-V2-DAEMON.md` and
+### Managed execution (v2 default)
+
+`herdctl run` and `herdctl task run` now default to v2: an embedded host with a
+SQLite event log, a scheduler with fenced leases and attempt worktrees, the omp
+RPC transport, checks with sealed evidence, content-addressed artifacts and the
+gate. `HERD_ENGINE=v1` (or `--engine v1`) is the one-release legacy fallback.
+
+```bash
+herdctl run --file plan.json --max-parallel 2
+herdctl doctor --dual-run --file plan.json --state state/plan.json
+herdctl db export --project demo --out state/demo.json   # rollback
+```
+
+Read commands (`task next/list/show/status/logs`) keep the v1 default unless
+`HERD_ENGINE=v2` is set; then they read projections from `herdctl up`.
+`task verify/report/mark` remain v1 writes and refuse under v2 (use the
+`task.verify` RPC or `herdctl approve`). Legacy tmux commands
+(`spawn/status/wait/notify/reap`) are unchanged adapters. State lives under
+`<state root>/events.db`, `evidence/`, `artifacts/` and `runs/`. A kill is
+recovered on restart without duplicating a terminal task. See
+`docs/ORCHESTRATION-V2-CUTOVER.md`, `docs/ORCHESTRATION-V2-DAEMON.md` and
 `docs/ORCHESTRATION-V2-SCHEDULER.md`.
 
 ### Task plans
@@ -233,25 +250,28 @@ herdctl task status --file examples/plan.json
 herdctl task run --file examples/two-node-plan.json --dry-run
 ```
 
-`task run` creates or reuses each node's worktree, spawns omp in a stable tmux
-session (`hctl-<project>-<node>`), waits for idle, runs the node's `checks` in
-the worktree, verifies the declared `artifacts`, and only then marks the node
-`done`. A node with neither checks nor artifacts cannot be completed by the
-runner. `task verify <id>` re-runs checks and writes evidence without changing
-status; `task mark <id> <status>` is the human override and needs `--force`
-past missing or red checks; `task report <id> --status failed --error "..."` is
-for agents or humans recording a failure. State, locks, and evidence live under
-the orchestration state root (`state/`, `locks/`, `runs/`), never in the repo.
-Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked or lock
-conflict. `--max-parallel N` parallelizes different worktrees; one worktree is
-always single-writer. `--reset-state` discards state after a plan change.
+Under the default v2 engine, `task run` registers the plan, creates an attempt
+worktree per node, starts `omp --mode rpc`, sends the node brief, waits for the
+transport to settle, then runs the node's `checks`, seals evidence for the
+declared `artifacts`, enforces the write scope and applies the gate. Only a
+green auto gate or an explicit approval marks the node `done`.
+`--max-parallel N` sets the lease cap; `--max-queue N` refuses past the queue
+cap instead of growing without bound. Invalid widths are refused, never
+clamped. `--executor scripted` and `--executor none` are diagnostic/test seams.
 
-Runner-started nodes are ephemeral (`HERD_AUTO_EXIT=1` plus a session marker
-under `state-root/sessions/`). The runner kills each node's session after
-`done`, `failed`, `blocked`, or a `max_minutes` timeout and removes its marker,
-so a finished plan leaves no idle `hctl-*` session behind even without the idle
-hook. `reap` remains the fallback for sessions started by hand or by older
-versions.
+Under `HERD_ENGINE=v1` the legacy runner is unchanged: it creates or reuses each
+node's worktree, spawns omp in a stable tmux session
+(`hctl-<project>-<node>`), waits for idle, runs checks/artifacts, and marks
+`done`. `task verify <id>`, `task mark <id> <status>` (needs `--force` past red
+checks) and `task report` are v1 writes. v1 state, locks and evidence live under
+`state/`, `locks/`, `runs/`; v2 uses `events.db`, `evidence/`, `artifacts/` and
+`runs/`. Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked,
+lock or unsettled. `--reset-state` discards v1 state after a plan change.
+
+Legacy runner nodes are ephemeral (`HERD_AUTO_EXIT=1` plus a session marker
+under `state-root/sessions/`); the runner kills each node session after
+`done`, `failed`, `blocked`, or a `max_minutes` timeout. `reap` remains the
+fallback for sessions started by hand or by older versions.
 
 ### Selectors
 

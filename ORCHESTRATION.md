@@ -53,6 +53,28 @@ change them when another arrangement is cheaper or more effective.
 - **Verify, do not redo.** Run the delegated agent's checks or inspect the
   result. Do not repeat the implementation because it is faster to type it.
 
+## Execution engines
+
+Two engines exist during the one-release transition:
+
+- **v2 (default for managed execution).** `herdctl run` and
+  `herdctl task run` use the embedded scheduler, SQLite event log, omp RPC
+  transport, checks/evidence and gate. State is
+  `<state root>/events.db`, `evidence/`, `artifacts/` and `runs/`.
+- **v1 (fallback).** `HERD_ENGINE=v1` (or `--engine v1`) reproduces the legacy
+  runner and JSON state. The live orchestrator's tmux commands (`spawn`,
+  `status`, `wait`, `notify`, `reap`) always use the v1 adapters and are
+  unchanged.
+
+Managed execution is the only path whose default flipped. Read commands keep
+the v1 default unless `HERD_ENGINE=v2` is set; then they read projections from
+`herdctl up`, and `task verify/report/mark` refuse because they are v1 writers.
+A kill during a v2 run is recovered on restart without duplicating a terminal
+task. Before changing the engine for a real plan, run
+`herdctl doctor --dual-run --file PLAN --state STATE`; unexplained differences
+block the cutover. Roll back with `herdctl db export` plus `HERD_ENGINE=v1`;
+see `docs/ORCHESTRATION-V2-CUTOVER.md`.
+
 ## Routing work
 
 1. Restate the deliverable and its verification in one or two lines.

@@ -1,3 +1,5 @@
+> Archived design note (WP-11). Non-authoritative: superseded by `docs/ORCHESTRATION-V2-RFC.md` and `docs/ORCHESTRATION-V2-CUTOVER.md`. Kept for cited evidence and history.
+
 # 任务委派器（Task Dispatcher）设计
 
 > 状态：P0、P1 与一次性会话生命周期已在 `main` 实现；P2-P3 仍是设计。

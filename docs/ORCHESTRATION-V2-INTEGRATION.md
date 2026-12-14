@@ -122,9 +122,18 @@ revert/no-force audit, approval (deny, allow, wrong scope, stale target), push
 approval and remote SHA verification, and a real two-branch smoke (clean
 integrates, conflicting blocks, revert restores).
 
-## Remaining for WP-11
+## WP-11 disposition
 
-- Wire queue items to scheduler `integrate` nodes and the daemon RPC/CLI.
-- Provide the WP-7 policy adapter for `ApprovalHook`.
-- Define worktree/evidence retention and explicit cleanup.
-- Shadow/dual-run the queue on a real repository, then decommission v1 paths.
+- **Proven:** clean integration, conflict manifest and revert on a throwaway
+  repository (`test/wp11-dogfood.test.ts`). The queue remains a library API;
+  no daemon RPC/CLI surface exists yet.
+- **Deferred, with reason:** wiring queue items to scheduler `integrate` nodes
+  and a CLI command. It is additive and needs a task-to-item mapping the
+  scheduler projection does not carry today.
+- **Deferred, with reason:** the WP-7 `ApprovalHook` adapter. WP-7 tokens are
+  bound to a task projection and an attempt; integration items are not tasks
+  (their events use a synthetic id and no projection). The queue keeps its own
+  hook, which denies by default.
+- **Deferred, with reason:** retention/cleanup policy. Events are never
+  deleted; worktrees and evidence are left for inspection after a conflict or
+  revert. A retention command needs a product decision from RFC §13.

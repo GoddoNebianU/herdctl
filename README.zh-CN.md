@@ -182,10 +182,34 @@ herdctl reap --json
 | `instructions` | 只读的全新会话引导：原则、偏好、关键命令。 |
 | `plan` | 校验任务计划或打印依赖图。 |
 | `task` | 计划就绪状态，以及 `run`、`verify`、`report`、`mark`、`logs`、`status`。 |
-| `doctor` | 检查 tmux/omp/bun，统计活跃 agent 与 idle 会话，并提示 `reap`。`--invariants` 对事件库做失败即停的校验：schema、SQLite 完整性、哈希链、head/序列、重放投影、幂等键与孤儿引用。 |
+| `up`、`down` | 启动/停止 v2 守护进程（Unix socket JSON-RPC）。 |
+| `run` | 托管计划执行：默认 v2 内嵌 host，`--engine v1`/`HERD_ENGINE=v1` 回退 v1。 |
+| `doctor` | 检查 tmux/omp/bun，统计活跃 agent 与 idle 会话，并提示 `reap`。`--invariants` 失败即停校验事件库；`--dual-run` 在临时库中对比 v1 状态与 v2 投影。 |
+| `db` | `import` 把 v1 状态写入事件库，`export` 导出 v1 形状用于回滚。 |
 | `stats` | 按类型/项目/任务统计事件数、追加速率、数据库/WAL/日志大小、保留策略与投影漂移。`--apply-caps` 限制外部日志；事件永不删除。 |
 | `approve` | 人工审批，签发绑定任务/尝试/动作/范围/身份的一次性 token；只打印一次，日志只存摘要。 |
 | `audit` | 查询 v2 安全事件：能力授予/拒绝、审批、guard 阻断、范围越界、沙箱评估与密钥访问。 |
+
+### 托管执行（默认 v2）
+
+`herdctl run` 与 `herdctl task run` 默认走 v2：SQLite 事件日志、带 fencing 的
+租约与 attempt worktree、omp RPC 传输、受控 checks、封装证据、内容寻址
+artifacts 以及 gate。`HERD_ENGINE=v1`（或 `--engine v1`）是保留一个版本的
+回退路径。
+
+```bash
+herdctl run --file plan.json --max-parallel 2
+herdctl doctor --dual-run --file plan.json --state state/plan.json
+herdctl db export --project demo --out state/demo.json   # 回滚
+```
+
+读命令（`task next/list/show/status/logs`）默认仍读 v1；设置
+`HERD_ENGINE=v2` 后从 `herdctl up` 的守护进程读投影。`task verify/report/mark`
+仍写 v1，在 v2 下拒绝（改用 `task.verify` RPC 或 `herdctl approve`）。旧 tmux
+命令（`spawn/status/wait/notify/reap`）不变。状态位于
+`<state root>/events.db`、`evidence/`、`artifacts/`、`runs/`；中途 kill 后重启
+会恢复，且不会重复完成终态任务。详见
+`docs/ORCHESTRATION-V2-CUTOVER.md`。
 
 ### 任务计划
 
@@ -202,21 +226,22 @@ herdctl task status --file examples/plan.json
 herdctl task run --file examples/two-node-plan.json --dry-run
 ```
 
-`task run` 为每个节点创建或复用 worktree，在稳定的 tmux 会话
-（`hctl-<project>-<node>`）里启动 omp，等待空闲，在 worktree 中运行节点的
-`checks`，检查声明的 `artifacts`，只有全部通过才把节点标为 `done`。既没有
-checks 也没有 artifacts 的节点不能由 runner 完成。`task verify <id>` 只重跑
-checks 并写证据，不改变状态；`task mark <id> <status>` 是人工覆盖，越过缺失或
-红色 checks 时需要 `--force`；`task report <id> --status failed --error "..."`
-供 agent 或人记录失败。状态、锁和证据都放在编排状态根目录下的 `state/`、
-`locks/`、`runs/`，不会写进仓库。退出码：0 成功，1 用法/校验错误，2 有节点
-失败，3 阻塞或锁冲突。`--max-parallel N` 让不同 worktree 并行；同一个
-worktree 始终单写者。计划变更后可用 `--reset-state` 丢弃旧状态。
+默认 v2 下，`task run` 注册计划，为每个节点创建 attempt worktree，启动
+`omp --mode rpc` 并发送 brief，等传输层 settle 后运行 `checks`、封装
+`artifacts` 证据、校验写入范围并应用 gate；只有绿色 auto gate 或显式审批才会
+把节点标为 `done`。`--max-parallel N` 是租约上限，`--max-queue N` 限制排队；
+非法宽度直接拒绝，不做静默截断。`--executor scripted|none` 仅供诊断与测试。
 
-runner 启动的节点都是一次性会话（`HERD_AUTO_EXIT=1`，并在
-`state-root/sessions/` 写 marker）。节点 `done`、`failed`、`blocked` 或
-`max_minutes` 超时后，runner 会关闭该会话并删除 marker，因此即使没有加载空闲
-钩子，计划结束后也不会留下 idle 的 `hctl-*` 会话。`reap` 只兜底手工启动或旧
+`HERD_ENGINE=v1` 时保持旧 runner：创建/复用 worktree，在
+`hctl-<project>-<node>` tmux 会话启动 omp，等待空闲，运行 checks/artifacts，
+通过后标 `done`。`task verify`、`task mark`（越过红色 checks 需 `--force`）与
+`task report` 是 v1 写路径。v1 状态、锁与证据位于 `state/`、`locks/`、`runs/`；
+v2 使用 `events.db`、`evidence/`、`artifacts/`、`runs/`。退出码：0 成功，
+1 用法/校验错误，2 有节点失败，3 阻塞/锁/未收敛。`--reset-state` 丢弃 v1 状态。
+
+旧 runner 启动的节点是一次性会话（`HERD_AUTO_EXIT=1`，并在
+`state-root/sessions/` 写 marker），`done`、`failed`、`blocked` 或
+`max_minutes` 超时后由 runner 关闭并删除 marker。`reap` 只兜底手工启动或旧
 版本留下的会话。
 
 ### 选择器

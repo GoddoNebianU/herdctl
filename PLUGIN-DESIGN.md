@@ -1,3 +1,5 @@
+> Archived design note (WP-11). Non-authoritative: superseded by `docs/ORCHESTRATION-V2-RFC.md` and `docs/ORCHESTRATION-V2-CUTOVER.md`. Kept for cited evidence and history.
+
 # herdctl 的 omp 插件化设计
 
 > 只读设计，不修改 herdctl 源码、skill、AGENTS.md，也不动主 worktree。

@@ -6,7 +6,7 @@
  * executor is supplied, a real run refuses with exit 3 instead of pretending a
  * task happened. WP-4's transport is injected here at integration.
  */
-import { join } from "node:path";
+import { dirname } from "node:path";
 import { EmbeddedHost, type TaskView } from "../packages/daemon/src/index";
 import {
   resolveSchedulerConfig,
@@ -16,8 +16,8 @@ import {
   type SchedulerConfig,
 } from "../packages/scheduler/src/index";
 import type { Plan } from "./plan";
-import { stateRoot } from "./plan";
 import type { RunAction, RunSummary } from "./runner";
+import { daemonDbPath } from "./v2";
 
 export interface RunPlanV2Options {
   /** Validate and report only; create no store and execute nothing. */
@@ -75,8 +75,8 @@ export async function runPlanV2(
   planFile: string,
   options: RunPlanV2Options = {},
 ): Promise<RunSummary> {
-  const stateDir = stateRoot();
-  const dbPath = join(stateDir, "events.db");
+  const dbPath = daemonDbPath();
+  const stateDir = dirname(dbPath);
   const summary = emptySummary(plan, planFile, dbPath, options.dryRun === true);
   let config: SchedulerConfig;
   try {
@@ -97,15 +97,15 @@ export async function runPlanV2(
     summary.actions = plannedActions(plan);
     summary.error =
       options.executor === undefined
-        ? "dry run only: no attempt executor is configured (WP-4 transport)"
+        ? "dry run only: no attempt executor is configured (--executor none)"
         : null;
     if (options.executor === undefined) summary.exitCode = 3;
     return summary;
   }
   if (options.executor === undefined) {
     summary.error =
-      "the v2 scheduler is ready but this build has no agent transport (WP-4); " +
-      "nothing was enqueued. Use HERD_ENGINE=v1 or wire an executor.";
+      "the v2 scheduler is ready but no attempt executor is configured " +
+      "(--executor none); nothing was enqueued. Use HERD_ENGINE=v1 or remove the flag.";
     summary.exitCode = 3;
     return summary;
   }
@@ -159,6 +159,8 @@ export async function runPlanV2(
       } else if (task.state === "failed" || task.state === "canceled") {
         summary.failed.push(task.nodeId);
       } else if (task.state === "blocked" || task.state === "skipped") {
+        summary.blocked.push(task.nodeId);
+      } else if (task.state === "awaiting_approval") {
         summary.blocked.push(task.nodeId);
       }
     }

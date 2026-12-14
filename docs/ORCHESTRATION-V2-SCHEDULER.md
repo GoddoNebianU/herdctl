@@ -136,13 +136,12 @@ Host options (`startDaemon`, `EmbeddedHost`, `runPlanV2`): `executor`,
 
 ## Left for later packages
 
-- WP-4: inject the omp RPC executor; pass real pid/pgid; implement `kill`;
-  decide the executor cwd for plans whose `worktree` is a monorepo subdirectory.
-  The transport package is present; the `AttemptExecutor` adapter is not wired.
-- WP-6: produce `verification` manifests; consume `v2 runs/...` worktrees.
-  `task.verify` does this on demand; an executor that runs checks after the
-  agent settles is still missing.
-- WP-7: approvals for `awaiting_approval`.
+- WP-4/WP-6/WP-11: `src/executor.ts` wires the omp RPC transport and runs
+  `runVerification` after a settle, producing checks, artifacts and the gate
+  manifest. `herdctl run`/`task run` inject it; `task.verify` remains the
+  on-demand path.
+- WP-7: `approval.decide action=complete` now appends `task.succeeded`, so a
+  human gate reaches a terminal state; push/merge approvals remain audit rows.
 - WP-9: rebuild/verify `leases` and `attempts` in `replay --verify`; add lease
   and worktree invariants to `doctor`.
 - Integration: budgets (`max_agents_per_model`, cost caps) and `task.answer`

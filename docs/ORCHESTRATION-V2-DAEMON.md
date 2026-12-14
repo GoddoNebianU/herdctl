@@ -14,10 +14,11 @@ evidence, content-addressed artifacts and gate verdicts. Approvals remain WP-7.
 | Embedded | `herdctl run`, `EmbeddedHost` | none | one `EventStore` | one command |
 
 Both hosts construct the same `DaemonCore` request handlers, so a request has
-identical behavior over the socket and in-process. `herdctl run` drives the
-embedded scheduler, but this build ships no agent transport: a real run refuses
-with exit 3 and enqueues nothing. `schedule.start` over RPC refuses with
-`executor_unavailable` until WP-4 injects an executor.
+identical behavior over the socket and in-process. Since WP-11, `herdctl run`
+and `task run` inject `OmpAttemptExecutor` (transport + verification); the
+daemon started by `herdctl up` still has no executor, so `schedule.start` over
+RPC refuses with `executor_unavailable`. `--executor none` reproduces that
+refusal for the embedded host.
 
 ## Paths
 
@@ -142,12 +143,14 @@ stops at `awaiting_approval`; the human approval itself belongs to WP-7.
   `RunState` shape. Rendering stays in `src/cli.ts`, so porcelain/text output
   is byte-identical to v1 for the same plan/state (parity suite).
 - `task verify|report|mark` still write v1 JSON and refuse under v2; v2
-  verification is the `task.verify` RPC above, and CLI wiring is a later WP.
-  `task run` under v2 drives the scheduler, finds no executor wired into the
-  CLI and exits 3 without enqueuing anything. `--max-parallel` and
-  `--max-queue` are validated, never clamped.
-- `HERD_ENGINE` unset or `v1` is unchanged and remains the default. `status`
-  (tmux agents) is untouched.
+  verification is the `task.verify` RPC or the executor's post-settle run.
+  `task run` and `run` default to v2 and execute through `OmpAttemptExecutor`
+  (`--executor omp`); `--executor scripted|none` are diagnostic seams.
+  `--max-parallel` and `--max-queue` are validated, never clamped.
+- Managed execution defaults to v2; `HERD_ENGINE=v1`/`--engine v1` is the
+  one-release fallback. Read commands keep the v1 default unless v2 is
+  selected. `status` (tmux agents) is untouched. See
+  `ORCHESTRATION-V2-CUTOVER.md`.
 
 ## Verification
 

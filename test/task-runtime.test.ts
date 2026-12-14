@@ -19,7 +19,7 @@ function runCli(args: string[], cwd: string, env: Record<string, string>) {
   const merged: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (key === "HERD_STATE_DIR" || key === "HERD_PLAN" || key === "XDG_DATA_HOME") continue;
+    if (key === "HERD_STATE_DIR" || key === "HERD_PLAN" || key === "HERD_ENGINE" || key === "XDG_DATA_HOME") continue;
     merged[key] = value;
   }
   merged.NO_COLOR = "1";
@@ -51,7 +51,7 @@ function withRuntime(
     run({
       dir,
       file,
-      env: { XDG_DATA_HOME: xdg },
+      env: { XDG_DATA_HOME: xdg, HERD_ENGINE: "v1" },
       stateRoot: join(xdg, "herdctl", "orchestration"),
     });
   } finally {

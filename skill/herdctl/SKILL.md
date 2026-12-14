@@ -18,6 +18,25 @@ herdctl status --porcelain
 `status` exits 0 even when no agents exist; `doctor` reports tool and pane
 counts. Never assume an agent name: use the names printed by `status`.
 
+## Execution engines
+
+Managed plan execution (`herdctl run`, `herdctl task run`) defaults to v2:
+embedded scheduler, SQLite event log, omp RPC transport, checks and sealed
+evidence. `HERD_ENGINE=v1` (or `--engine v1`) is the one-release legacy
+fallback.
+
+- Read commands (`task next/list/show/status/logs`) keep the v1 default unless
+  `HERD_ENGINE=v2` is set; then they need `herdctl up`.
+- `task verify/report/mark` are v1 writers and refuse under v2. Use
+  `herdctl approve <task> --yes` for a human gate.
+- `spawn`, `status`, `wait`, `notify`, `reap` are unchanged legacy adapters.
+- Before switching a real plan, run
+  `herdctl doctor --dual-run --file PLAN --state STATE`. It imports into a
+  temporary store, diffs the views and exits 2 on an unexplained divergence.
+- State: `<state root>/events.db`, `evidence/`, `artifacts/`, `runs/`.
+  Rollback: `herdctl db export --project NAME --out STATE.json`, then run with
+  `HERD_ENGINE=v1`.
+
 ## Poll cheaply
 
 Use `--porcelain` for polling loops. It is one pipe-delimited line per agent:
@@ -142,10 +161,11 @@ herdctl spawn worker --dir ../project --brief BRIEF.md \
 
 It sets `HERD_AUTO_EXIT=1` and `HERD_AGENT_NAME`, writes a session marker, and
 the idle hook exits omp after the terminal turn, so the single-command tmux
-session disappears. `--ephemeral` cannot be combined with `--group`. When you
-dispatch through `herdctl task run`, that path already defaults to ephemeral
-and also kills the node session (removing its marker) after `done`, `failed`,
-`blocked`, or a `max_minutes` timeout, so it does not depend on the hook.
+session disappears. `--ephemeral` cannot be combined with `--group`. The v1
+runner (`HERD_ENGINE=v1`) is already ephemeral and kills the node session
+(removing its marker) after `done`, `failed`, `blocked`, or a `max_minutes`
+timeout. The default v2 `task run` starts no tmux session at all; its attempts
+are supervisor-owned process groups, and recovery kills unowned ones.
 
 Close legacy or manually started idle sessions with:
 
@@ -295,6 +315,8 @@ See `ORCHESTRATION.md` in the repository for the full policy.
 - Use `prefs` for durable settings instead of rewriting preferences JSON.
 - Use `ship` and `pages` for publication and deployment chores instead of
   generating LICENSE/README/git/YAML commands in context.
+- Do not delete v1 JSON state after a v2 run: it is the rollback target. Export
+  with `db export`; the event log is never deleted by a rollback.
 - Run `instructions` in a fresh session when the skill is not available.
 - Run `reflect` when cost, context, or health is unclear; act only on the
   evidence it prints.
