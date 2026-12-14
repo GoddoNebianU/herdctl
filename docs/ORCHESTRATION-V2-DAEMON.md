@@ -139,8 +139,9 @@ stops at `awaiting_approval`; the human approval itself belongs to WP-7.
   plan + task projections from the daemon and maps them back to the v1
   `RunState` shape. Rendering stays in `src/cli.ts`, so porcelain/text output
   is byte-identical to v1 for the same plan/state (parity suite).
-- `task verify|report|mark` still write v1 JSON and refuse under v2 until
-  WP-6. `task run` registers the plan and exits 3 (no scheduler).
+- `task verify|report|mark` still write v1 JSON and refuse under v2; v2
+  verification is the `task.verify` RPC above, and CLI wiring is a later WP.
+  `task run` registers the plan and exits 3 (no scheduler).
 - `HERD_ENGINE` unset or `v1` is unchanged and remains the default. `status`
   (tmux agents) is untouched.
 
