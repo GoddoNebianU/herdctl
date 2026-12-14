@@ -98,6 +98,10 @@ uses `<key>:created` and `<key>:admitted`; repeating it returns the current
 projection without appending. `cancel` accepts the transition table's allowed
 states; `retry` reopens terminal tasks at `attempt + 1` (`task.reopened`).
 
+Registered plans live in daemon memory. The v2 CLI re-registers on every read,
+so a restart does not make existing tasks unreadable; a direct client that
+submits by `planId` across a restart must register again first.
+
 ## CLI under `HERD_ENGINE=v2`
 
 - `herdctl up|down|run` are additive.
