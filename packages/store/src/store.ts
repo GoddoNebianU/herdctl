@@ -1061,11 +1061,15 @@ export class EventStore {
 
   taskEventCounts(): TaskEventCountRow[] {
     this.assertOpen();
+    // Integration items and their audit-only approval projections are not
+    // scheduler tasks; their events stay in the by-type/by-project totals.
     return this.db
       .query(
         "SELECT task_id AS taskId, project, COUNT(*) AS events, MIN(offset) AS firstOffset, " +
           "MAX(offset) AS lastOffset, MIN(ts) AS firstTs, MAX(ts) AS lastTs " +
-          "FROM events GROUP BY task_id, project ORDER BY task_id",
+          "FROM events WHERE task_id NOT LIKE 'integration:%' AND task_id NOT IN " +
+          "(SELECT task_id FROM tasks WHERE node_id LIKE 'integration:%') " +
+          "GROUP BY task_id, project ORDER BY task_id",
       )
       .all() as TaskEventCountRow[];
   }
@@ -1074,7 +1078,9 @@ export class EventStore {
     this.assertOpen();
     return this.db
       .query(
-        "SELECT project, COUNT(*) AS events, COUNT(DISTINCT task_id) AS tasks " +
+        "SELECT project, COUNT(*) AS events, COUNT(DISTINCT CASE WHEN task_id NOT LIKE " +
+          "'integration:%' AND task_id NOT IN (SELECT task_id FROM tasks WHERE node_id " +
+          "LIKE 'integration:%') THEN task_id END) AS tasks " +
           "FROM events GROUP BY project ORDER BY project",
       )
       .all() as ProjectEventCountRow[];
@@ -1346,7 +1352,9 @@ export class EventStore {
   stats(): StoreStats {
     this.assertOpen();
     const events = this.eventCount();
-    const tasks = this.db.query("SELECT COUNT(*) AS count FROM tasks").get() as { count: number };
+    const tasks = this.db
+      .query("SELECT COUNT(*) AS count FROM tasks WHERE node_id NOT LIKE 'integration:%'")
+      .get() as { count: number };
     const pageCount = this.db.query("PRAGMA page_count").get() as { page_count: number };
     const pageSize = this.db.query("PRAGMA page_size").get() as { page_size: number };
     const meta = this.meta();

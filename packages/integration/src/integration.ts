@@ -25,6 +25,7 @@ import {
 } from "../../core/src/index";
 import { safeSegment } from "../../scheduler/src/index";
 import { runChecks, type CheckEvidence, type CheckSpec } from "../../verify/src/index";
+import { integrationApprovalTaskId } from "./approval";
 import { IntegrationError } from "./errors";
 import {
   Git,
@@ -200,6 +201,24 @@ export class IntegrationManager {
           `item "${item.itemId}" is blocked by a merge conflict; resolve it with a new candidate first`,
         );
       }
+      if (
+        item.status === "prepared" &&
+        item.prepared !== null &&
+        item.checkResult?.passed === true
+      ) {
+        // A prepare-only attempt already built the commit and ran the checks;
+        // only the policy gate and the ref update are left.
+        if (options.prepareOnly === true) return cloneItem(item);
+        const prepared = item.prepared;
+        return this.finalize(
+          item,
+          item.attempt,
+          prepared.baseSha,
+          item.candidate.sha,
+          prepared.candidateCommit,
+          options,
+        );
+      }
       const firstAttempt =
         item.prepared === null && item.checkResult === null && item.blockReason === null;
       const attempt = firstAttempt ? item.attempt : item.attempt + 1;
@@ -350,86 +369,140 @@ export class IntegrationManager {
         });
         return cloneItem(item);
       }
+      if (options.prepareOnly === true) return cloneItem(item);
 
-      const approval = options.approval ?? this.options.approval ?? DENY_ALL_APPROVALS;
-      const scope: IntegrationScope = {
-        action: "merge",
-        project: item.project,
-        target: item.target,
-        itemId: item.itemId,
-        baseSha: targetSha,
-        expectedTargetSha: targetSha,
-        candidateSha,
-        candidateCommit,
-        attempt,
-        reason: item.reason,
-      };
-      let authorized = false;
-      try {
-        authorized = await approval.authorize("merge", scope);
-      } catch {
-        this.block(item, attempt, "authorize", "approval_hook_error", { candidateCommit });
-        return cloneItem(item);
-      }
-      if (!authorized) {
-        this.block(item, attempt, "authorize", "approval_denied", { candidateCommit });
-        return cloneItem(item);
-      }
-      const authorizedBy = approval.id ?? "policy";
+      return this.finalize(item, attempt, targetSha, candidateSha, candidateCommit, options);
+    });
+  }
 
-      const afterApproval = await this.resolveTarget(item.target);
-      if (afterApproval !== targetSha) {
-        this.block(item, attempt, "integrate", "stale_scope", { candidateCommit });
-        return cloneItem(item);
-      }
-      const updated = await this.git.compareAndSwap(
-        this.repoRoot,
-        `refs/heads/${item.target}`,
-        candidateCommit,
-        targetSha,
-      );
-      if (!updated.ok) {
-        const now = await this.resolveTarget(item.target);
-        this.block(
-          item,
-          attempt,
-          "integrate",
-          now === targetSha ? "update_ref_failed" : "stale_scope",
-          { candidateCommit },
+  /**
+   * Move the target for an item prepared by `integrate({prepareOnly: true})`.
+   * The prepared commit and its green checks are reused; approval is still
+   * required and the ref update stays a compare-and-swap.
+   */
+  async apply(itemId: string, options: IntegrateOptions = {}): Promise<IntegrationItem> {
+    const located = this.locate(itemId, options.project);
+    return this.queue.run(located.target, async () => {
+      const item = this.require(itemId, located.project);
+      if (item.integrated !== null || item.status === "reverted") return cloneItem(item);
+      const prepared = item.prepared;
+      if (prepared === null || item.checkResult === null) {
+        throw new IntegrationError(
+          "not_prepared",
+          `item "${item.itemId}" has no prepared candidate; run prepare first`,
         );
-        return cloneItem(item);
       }
-      this.append(
+      if (!item.checkResult.passed) {
+        throw new IntegrationError(
+          "checks_failed",
+          `item "${item.itemId}" has red post-merge checks; the target stays unchanged`,
+        );
+      }
+      return this.finalize(
         item,
-        "integration.integrated",
-        {
-          itemId: item.itemId,
-          target: item.target,
-          baseSha: targetSha,
-          previousTargetSha: targetSha,
-          candidateCommit,
-          integratedSha: candidateCommit,
-          candidate: item.candidate,
-          authorizedBy,
-        },
-        {
-          attempt,
-          reason: `integrated ${candidateCommit.slice(0, 12)} into ${item.target}`,
-          key: this.keyFor(item.project, item.itemId, attempt, "integrated", candidateCommit),
-        },
+        item.attempt,
+        prepared.baseSha,
+        item.candidate.sha,
+        prepared.candidateCommit,
+        options,
       );
-      item.status = "integrated";
-      item.attempt = attempt;
-      item.integrated = {
+    });
+  }
+
+  private async finalize(
+    item: IntegrationItem,
+    attempt: number,
+    targetSha: string,
+    candidateSha: string,
+    candidateCommit: string,
+    options: IntegrateOptions,
+  ): Promise<IntegrationItem> {
+    const before = await this.resolveTarget(item.target);
+    if (before !== targetSha) {
+      // Never spend a single-use token on a ref that already moved.
+      this.block(item, attempt, "integrate", "stale_scope", { candidateCommit });
+      return cloneItem(item);
+    }
+    const approval = options.approval ?? this.options.approval ?? DENY_ALL_APPROVALS;
+    const scope: IntegrationScope = {
+      action: "merge",
+      project: item.project,
+      target: item.target,
+      itemId: item.itemId,
+      baseSha: targetSha,
+      expectedTargetSha: targetSha,
+      candidateSha,
+      candidateCommit,
+      attempt,
+      reason: item.reason,
+    };
+    let authorized = false;
+    try {
+      authorized = await approval.authorize("merge", scope);
+    } catch (error) {
+      const code = error instanceof IntegrationError ? error.code : "approval_hook_error";
+      const message = error instanceof Error ? error.message : String(error);
+      this.block(item, attempt, "authorize", code, { candidateCommit, detail: message });
+      return cloneItem(item);
+    }
+    if (!authorized) {
+      this.block(item, attempt, "authorize", "approval_denied", { candidateCommit });
+      return cloneItem(item);
+    }
+    const authorizedBy = approval.id ?? "policy";
+
+    const afterApproval = await this.resolveTarget(item.target);
+    if (afterApproval !== targetSha) {
+      this.block(item, attempt, "integrate", "stale_scope", { candidateCommit });
+      return cloneItem(item);
+    }
+    const updated = await this.git.compareAndSwap(
+      this.repoRoot,
+      `refs/heads/${item.target}`,
+      candidateCommit,
+      targetSha,
+    );
+    if (!updated.ok) {
+      const now = await this.resolveTarget(item.target);
+      this.block(
+        item,
+        attempt,
+        "integrate",
+        now === targetSha ? "update_ref_failed" : "stale_scope",
+        { candidateCommit },
+      );
+      return cloneItem(item);
+    }
+    this.append(
+      item,
+      "integration.integrated",
+      {
+        itemId: item.itemId,
+        target: item.target,
         baseSha: targetSha,
         previousTargetSha: targetSha,
         candidateCommit,
         integratedSha: candidateCommit,
+        candidate: item.candidate,
         authorizedBy,
-      };
-      item.blockReason = null;
-      return cloneItem(item);
-    });
+      },
+      {
+        attempt,
+        reason: `integrated ${candidateCommit.slice(0, 12)} into ${item.target}`,
+        key: this.keyFor(item.project, item.itemId, attempt, "integrated", candidateCommit),
+      },
+    );
+    item.status = "integrated";
+    item.attempt = attempt;
+    item.integrated = {
+      baseSha: targetSha,
+      previousTargetSha: targetSha,
+      candidateCommit,
+      integratedSha: candidateCommit,
+      authorizedBy,
+    };
+    item.blockReason = null;
+    return cloneItem(item);
   }
 
   /**
@@ -518,14 +591,19 @@ export class IntegrationManager {
         expectedTargetSha: targetSha,
         candidateSha: item.candidate.sha,
         candidateCommit: integrated.integratedSha,
-        attempt: item.attempt + 1,
+        attempt: item.attempt,
         reason,
       };
       let authorized = false;
       try {
         authorized = await approval.authorize("merge", scope);
-      } catch {
-        throw new IntegrationError("approval_hook_error", "approval hook threw for revert");
+      } catch (error) {
+        if (error instanceof IntegrationError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        throw new IntegrationError(
+          "approval_hook_error",
+          `approval hook threw for revert: ${message}`,
+        );
       }
       if (!authorized) {
         throw new IntegrationError("approval_denied", "revert requires an allowing approval hook");
@@ -661,8 +739,13 @@ export class IntegrationManager {
       let authorized = false;
       try {
         authorized = await approval.authorize("push", scope);
-      } catch {
-        throw new IntegrationError("approval_hook_error", "approval hook threw for push");
+      } catch (error) {
+        if (error instanceof IntegrationError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        throw new IntegrationError(
+          "approval_hook_error",
+          `approval hook threw for push: ${message}`,
+        );
       }
       if (!authorized) {
         throw new IntegrationError("approval_denied", "push requires an allowing approval hook");
@@ -713,6 +796,25 @@ export class IntegrationManager {
   get(itemId: string, project?: string): IntegrationItem | null {
     const item = this.find(itemId, project);
     return item === null ? null : cloneItem(item);
+  }
+
+  /**
+   * Resolve a WP-7 policy subject (the synthetic audit task id) back to its
+   * item. Approval events bind to `integrationTaskId(project, item.id)`.
+   */
+  subjectForTaskId(
+    taskId: string,
+  ): { taskId: string; project: string; itemId: string; attempt: number } | null {
+    for (const item of this.items.values()) {
+      if (integrationApprovalTaskId(item.project, item.itemId) !== taskId) continue;
+      return {
+        taskId,
+        project: item.project,
+        itemId: item.itemId,
+        attempt: item.attempt,
+      };
+    }
+    return null;
   }
 
   list(filter: { project?: string; target?: string; status?: IntegrationItem["status"] } = {}): IntegrationItem[] {

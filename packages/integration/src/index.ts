@@ -10,4 +10,5 @@ export * from "./types";
 export * from "./errors";
 export * from "./git";
 export * from "./queue";
+export * from "./approval";
 export * from "./integration";

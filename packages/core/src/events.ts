@@ -532,6 +532,11 @@ export function integrationTaskId(project: string, itemId: string): string {
   return `integration:${project}:${itemId}`;
 }
 
+/** Synthetic task ids of integration items carry audit approvals, not tasks. */
+export function isIntegrationTaskId(taskId: string): boolean {
+  return taskId.startsWith("integration:");
+}
+
 function readActor(value: unknown): EventActor {
   const raw = readObject(value, "event.actor");
   for (const key of Object.keys(raw)) {

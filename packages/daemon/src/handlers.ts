@@ -51,6 +51,18 @@ import {
   type LegacyNodeRow,
 } from "../../store/src/index";
 import { PolicyService } from "./policy";
+import {
+  IntegrationError,
+  IntegrationManager,
+  PolicyApprovalHook,
+  integrationApprovalScope,
+  integrationApprovalTaskId,
+  isIntegrationSubjectNodeId,
+  type CandidateInput,
+  type IntegrationItem,
+  type IntegrationScope,
+  type IntegrationItemStatus,
+} from "../../integration/src/index";
 import { probeSandbox } from "./sandbox";
 import {
   Scheduler,
@@ -99,6 +111,23 @@ export interface LegacyTaskView {
   commit: string | null;
   session: string | null;
   checks: LegacyCheckView[];
+}
+
+export interface IntegrationApprovalOffer {
+  taskId: string;
+  action: "merge" | "push";
+  attempt: number;
+  scope: string[];
+}
+
+export interface IntegrationItemView extends IntegrationItem {
+  schema: "herd.v2.integration";
+  /** Tokens that would authorize the item's next actions; null when unavailable. */
+  approval: {
+    merge: IntegrationApprovalOffer | null;
+    revert: IntegrationApprovalOffer | null;
+    push: IntegrationApprovalOffer | null;
+  };
 }
 
 export interface TaskView {
@@ -380,6 +409,36 @@ function readExpectedArtifacts(
   return readStringMap(record, "expectedArtifacts");
 }
 
+function isIntegrationItemStatus(value: string): value is IntegrationItemStatus {
+  return ["queued", "prepared", "blocked", "integrated", "reverted"].includes(value);
+}
+
+function readCandidateParam(value: unknown): string | CandidateInput {
+  if (typeof value === "string" && value.trim().length > 0) return value;
+  const record = readRecord(value, "params.candidate");
+  const branch = readStringField(record, "branch", "params.candidate", true);
+  const sha = readStringField(record, "sha", "params.candidate", true);
+  const worktree = readStringField(record, "worktree", "params.candidate", true);
+  const attempt =
+    record.attempt === undefined
+      ? undefined
+      : readIntField(record, "attempt", "params.candidate");
+  const tasks = readStringArrayField(record, "tasks", "params.candidate");
+  if (branch === undefined && sha === undefined && worktree === undefined) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      "params.candidate needs a branch, a sha, a worktree or a ref string",
+    );
+  }
+  return {
+    ...(branch === undefined ? {} : { branch }),
+    ...(sha === undefined ? {} : { sha }),
+    ...(worktree === undefined ? {} : { worktree }),
+    ...(attempt === undefined ? {} : { attempt }),
+    ...(tasks === undefined ? {} : { tasks }),
+  };
+}
+
 function toCheckSpec(check: { name: string | null; run: string }): CheckSpec {
   return { name: check.name, command: check.run };
 }
@@ -431,6 +490,8 @@ export class DaemonCore {
   private readonly handlers = new Map<string, Handler>();
   private readonly plans = new Map<string, RegisteredPlan>();
   private readonly now: () => string;
+  private readonly repoRoot: string;
+  private readonly integration: IntegrationManager;
   readonly scheduler: Scheduler;
   private readonly policy: PolicyService;
   private sandbox: SandboxAssessment;
@@ -438,7 +499,24 @@ export class DaemonCore {
   constructor(private readonly options: DaemonCoreOptions) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.sandbox = options.sandbox ?? probeSandbox({ now: this.now });
-    this.policy = new PolicyService({ store: options.store, now: this.now, sandbox: this.sandbox });
+    this.repoRoot = options.repoRoot ?? process.cwd();
+    this.integration = new IntegrationManager({
+      store: options.store,
+      stateDir: options.stateDir ?? dirname(options.dbPath),
+      repoRoot: this.repoRoot,
+      actor: { kind: "daemon", id: "integration" },
+    });
+    this.policy = new PolicyService({
+      store: options.store,
+      now: this.now,
+      sandbox: this.sandbox,
+      subjects: (taskId) => {
+        const item = this.integration.subjectForTaskId(taskId);
+        return item === null
+          ? null
+          : { taskId, project: item.project, attempt: item.attempt, leaseEpoch: 0 };
+      },
+    });
     this.scheduler = new Scheduler({
       store: options.store,
       stateDir: options.stateDir ?? dirname(options.dbPath),
@@ -493,6 +571,26 @@ export class DaemonCore {
     if (error instanceof StoreError) {
       return new RpcFailure(RPC_ERROR_CODES.domain, error.message, { code: error.code });
     }
+    if (error instanceof IntegrationError) {
+      const invalid =
+        error.code === "invalid_input" ||
+        error.code === "invalid_candidate" ||
+        error.code === "candidate_not_found" ||
+        error.code === "target_not_found" ||
+        error.code === "base_not_found" ||
+        error.code === "not_prepared" ||
+        error.code === "checks_failed" ||
+        error.code === "not_conflicted" ||
+        error.code === "not_integrated" ||
+        error.code === "conflict_unresolved" ||
+        error.code === "unknown_item" ||
+        error.code === "ambiguous_item";
+      return new RpcFailure(
+        invalid ? RPC_ERROR_CODES.invalidParams : RPC_ERROR_CODES.domain,
+        error.message,
+        { code: error.code, ...(error.detail === undefined ? {} : { detail: error.detail }) },
+      );
+    }
     if (error instanceof VerificationError) {
       const invalidConfig =
         error.code === "empty_checks" ||
@@ -534,6 +632,14 @@ export class DaemonCore {
     this.handlers.set("policy.check", (params) => this.policyCheck(params));
     this.handlers.set("policy.grant", (params) => this.policyGrant(params));
     this.handlers.set("policy.authorize", (params) => this.policyAuthorize(params));
+    this.handlers.set("integration.enqueue", (params) => this.integrationEnqueue(params));
+    this.handlers.set("integration.prepare", (params) => this.integrationPrepare(params));
+    this.handlers.set("integration.apply", (params) => this.integrationApply(params));
+    this.handlers.set("integration.revert", (params) => this.integrationRevert(params));
+    this.handlers.set("integration.push", (params) => this.integrationPush(params));
+    this.handlers.set("integration.resolve", (params) => this.integrationResolve(params));
+    this.handlers.set("integration.status", (params) => this.integrationStatus(params));
+    this.handlers.set("integration.list", (params) => this.integrationList(params));
     this.handlers.set("approval.request", (params) => this.approvalRequest(params));
     this.handlers.set("approval.decide", (params) => this.approvalDecide(params));
     this.handlers.set("approval.use", (params) => this.approvalUse(params));
@@ -597,7 +703,9 @@ export class DaemonCore {
   }
 
   private status(): DaemonStatus {
-    const entries = this.options.store.listProjectionEntries();
+    const entries = this.options.store
+      .listProjectionEntries()
+      .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId));
     const byState: Record<string, number> = {};
     let pending = 0;
     let running = 0;
@@ -756,7 +864,9 @@ export class DaemonCore {
   private listTasks(params: unknown): TaskView[] {
     const record = readRecord(params, "params");
     const project = readStringField(record, "project", "params", true);
-    const entries = this.options.store.listProjectionEntries();
+    const entries = this.options.store
+      .listProjectionEntries()
+      .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId));
     const legacy = new Map<string, LegacyNodeRow>();
     const projects =
       project === undefined
@@ -1146,12 +1256,13 @@ export class DaemonCore {
 
   private stats(): unknown {
     const stats = this.options.store.stats();
-    const attempts = this.options.store
+    const tasks = this.options.store
       .listProjectionEntries()
-      .reduce((total, entry) => total + entry.projection.attempt, 0);
+      .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId));
+    const attempts = tasks.reduce((total, entry) => total + entry.projection.attempt, 0);
     return {
       events: stats.events,
-      tasks: stats.tasks,
+      tasks: tasks.length,
       attempts,
       cost: 0,
       tokens: 0,
@@ -1201,6 +1312,299 @@ export class DaemonCore {
       writeScope: node.writeScope,
       sandbox: this.sandbox.mode,
     });
+  }
+
+  private subjectOrProjection(
+    taskId: string,
+  ): { project: string; attempt: number; leaseEpoch: number } | null {
+    const item = this.integration.subjectForTaskId(taskId);
+    if (item !== null) return { project: item.project, attempt: item.attempt, leaseEpoch: 0 };
+    const projection = this.options.store.getProjection(taskId);
+    return projection === null
+      ? null
+      : {
+          project: projection.project,
+          attempt: projection.attempt,
+          leaseEpoch: projection.leaseEpoch,
+        };
+  }
+
+  /**
+   * WP-7 approval events are task events, so an integration subject needs a
+   * projection before its first approval row. It is audit-only: the scheduler
+   * never sees it and task.list/status hide it.
+   */
+  private ensureIntegrationSubject(taskId: string): void {
+    if (this.options.store.getProjection(taskId) !== null) return;
+    const item = this.integration.subjectForTaskId(taskId);
+    if (item === null) return;
+    this.options.store.appendEvent({
+      type: "task.created",
+      project: item.project,
+      taskId,
+      attempt: item.attempt,
+      leaseEpoch: 0,
+      actor: { kind: "daemon", id: "integration" },
+      reason: `integration subject ${item.itemId}`,
+      idempotencyKey: `integration:${item.project}:${item.itemId}:subject`,
+      payload: { nodeId: `integration:${item.itemId}`, specHash: sha256(taskId), priority: 0 },
+    });
+  }
+
+  private integrationView(item: IntegrationItem): IntegrationItemView {
+    const taskId = integrationApprovalTaskId(item.project, item.itemId);
+    const offer = (
+      action: "merge" | "push",
+      candidateCommit: string,
+      expectedTargetSha: string,
+    ): IntegrationApprovalOffer => {
+      const scope: IntegrationScope = {
+        action,
+        project: item.project,
+        target: item.target,
+        itemId: item.itemId,
+        baseSha: expectedTargetSha,
+        expectedTargetSha,
+        candidateSha: item.candidate.sha,
+        candidateCommit,
+        attempt: item.attempt,
+        reason: item.reason,
+      };
+      return { taskId, action, attempt: item.attempt, scope: integrationApprovalScope(scope) };
+    };
+    return {
+      ...structuredClone(item),
+      schema: "herd.v2.integration",
+      approval: {
+        merge:
+          item.integrated === null &&
+          item.prepared !== null &&
+          item.checkResult?.passed === true &&
+          item.status !== "reverted"
+            ? offer("merge", item.prepared.candidateCommit, item.prepared.baseSha)
+            : null,
+        revert:
+          item.integrated !== null && item.reverted === null
+            ? offer("merge", item.integrated.integratedSha, item.integrated.baseSha)
+            : null,
+        push:
+          item.integrated !== null
+            ? offer(
+                "push",
+                item.reverted?.newTargetSha ?? item.integrated.integratedSha,
+                item.reverted?.newTargetSha ?? item.integrated.integratedSha,
+              )
+            : null,
+      },
+    };
+  }
+
+  private approvalHook(
+    item: IntegrationItem,
+    token: string,
+    identity: string | undefined,
+  ): PolicyApprovalHook {
+    return new PolicyApprovalHook({
+      policy: this.policy,
+      taskId: integrationApprovalTaskId(item.project, item.itemId),
+      attempt: item.attempt,
+      baseDir: this.repoRoot,
+      token,
+      ...(identity === undefined ? {} : { identity }),
+    });
+  }
+
+  private async integrationEnqueue(params: unknown): Promise<IntegrationItemView> {
+    const record = readRecord(params, "params");
+    const project = readStringField(record, "project", "params");
+    const target = readStringField(record, "target", "params");
+    const raw = record.candidate;
+    if (project === undefined || target === undefined || raw === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "params.project, params.target and params.candidate are required",
+      );
+    }
+    const tasks = readStringArrayField(record, "tasks", "params");
+    const itemId = readStringField(record, "itemId", "params", true);
+    const base = readStringField(record, "base", "params", true);
+    const reason = readStringField(record, "reason", "params", true);
+    const checks = record.checks === undefined ? undefined : readExplicitChecks(record);
+    const item = await this.integration.enqueue({
+      project,
+      target,
+      candidate: readCandidateParam(raw),
+      ...(checks === undefined ? {} : { checks }),
+      ...(tasks === undefined ? {} : { tasks }),
+      ...(record.attempt === undefined
+        ? {}
+        : { attempt: readIntField(record, "attempt", "params") }),
+      ...(itemId === undefined ? {} : { itemId }),
+      ...(base === undefined ? {} : { base }),
+      ...(reason === undefined ? {} : { reason }),
+    });
+    return this.integrationView(item);
+  }
+
+  private async integrationPrepare(params: unknown): Promise<IntegrationItemView> {
+    const record = readRecord(params, "params");
+    const itemId = readStringField(record, "itemId", "params");
+    if (itemId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.itemId is required");
+    }
+    const project = readStringField(record, "project", "params", true);
+    const item = await this.integration.integrate(itemId, {
+      ...(project === undefined ? {} : { project }),
+      prepareOnly: true,
+    });
+    return this.integrationView(item);
+  }
+
+  private async integrationApply(params: unknown): Promise<IntegrationItemView> {
+    const record = readRecord(params, "params");
+    const itemId = readStringField(record, "itemId", "params");
+    const token = readStringField(record, "token", "params");
+    if (itemId === undefined || token === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "params.itemId and params.token are required",
+      );
+    }
+    const project = readStringField(record, "project", "params", true);
+    const identity = readStringField(record, "identity", "params", true);
+    const item = this.integration.get(itemId, project);
+    if (item === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown integration item "${itemId}"`, {
+        itemId,
+      });
+    }
+    const taskId = integrationApprovalTaskId(item.project, item.itemId);
+    this.ensureIntegrationSubject(taskId);
+    const applied = await this.integration.apply(itemId, {
+      ...(project === undefined ? {} : { project }),
+      approval: this.approvalHook(item, token, identity),
+    });
+    return this.integrationView(applied);
+  }
+
+  private async integrationRevert(params: unknown): Promise<IntegrationItemView> {
+    const record = readRecord(params, "params");
+    const itemId = readStringField(record, "itemId", "params");
+    const token = readStringField(record, "token", "params");
+    const reason = readStringField(record, "reason", "params");
+    if (itemId === undefined || token === undefined || reason === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "params.itemId, params.token and params.reason are required",
+      );
+    }
+    const project = readStringField(record, "project", "params", true);
+    const identity = readStringField(record, "identity", "params", true);
+    const item = this.integration.get(itemId, project);
+    if (item === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown integration item "${itemId}"`, {
+        itemId,
+      });
+    }
+    this.ensureIntegrationSubject(integrationApprovalTaskId(item.project, item.itemId));
+    const reverted = await this.integration.revert(itemId, {
+      ...(project === undefined ? {} : { project }),
+      reason,
+      approval: this.approvalHook(item, token, identity),
+    });
+    return this.integrationView(reverted);
+  }
+
+  private async integrationPush(params: unknown): Promise<IntegrationItemView> {
+    const record = readRecord(params, "params");
+    const itemId = readStringField(record, "itemId", "params");
+    const token = readStringField(record, "token", "params");
+    const remote = readStringField(record, "remote", "params");
+    if (itemId === undefined || token === undefined || remote === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "params.itemId, params.token and params.remote are required",
+      );
+    }
+    const project = readStringField(record, "project", "params", true);
+    const identity = readStringField(record, "identity", "params", true);
+    const reason = readStringField(record, "reason", "params", true);
+    const item = this.integration.get(itemId, project);
+    if (item === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown integration item "${itemId}"`, {
+        itemId,
+      });
+    }
+    this.ensureIntegrationSubject(integrationApprovalTaskId(item.project, item.itemId));
+    const pushed = await this.integration.push(itemId, {
+      ...(project === undefined ? {} : { project }),
+      remote,
+      ...(reason === undefined ? {} : { reason }),
+      approval: this.approvalHook(item, token, identity),
+    });
+    return this.integrationView(pushed);
+  }
+
+  private async integrationResolve(params: unknown): Promise<IntegrationItemView> {
+    const record = readRecord(params, "params");
+    const itemId = readStringField(record, "itemId", "params");
+    const reason = readStringField(record, "reason", "params");
+    const raw = record.candidate;
+    if (itemId === undefined || reason === undefined || raw === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "params.itemId, params.candidate and params.reason are required",
+      );
+    }
+    const project = readStringField(record, "project", "params", true);
+    const checks = record.checks === undefined ? undefined : readExplicitChecks(record);
+    const item = await this.integration.resolve(itemId, {
+      candidate: readCandidateParam(raw),
+      reason,
+      ...(project === undefined ? {} : { project }),
+      ...(checks === undefined ? {} : { checks }),
+      ...(record.attempt === undefined
+        ? {}
+        : { attempt: readIntField(record, "attempt", "params") }),
+    });
+    return this.integrationView(item);
+  }
+
+  private integrationStatus(params: unknown): IntegrationItemView {
+    const record = readRecord(params, "params");
+    const itemId = readStringField(record, "itemId", "params");
+    if (itemId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.itemId is required");
+    }
+    const project = readStringField(record, "project", "params", true);
+    const item = this.integration.get(itemId, project);
+    if (item === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown integration item "${itemId}"`, {
+        itemId,
+      });
+    }
+    return this.integrationView(item);
+  }
+
+  private integrationList(params: unknown): { schema: string; items: IntegrationItemView[] } {
+    const record = readRecord(params, "params");
+    const project = readStringField(record, "project", "params", true);
+    const target = readStringField(record, "target", "params", true);
+    const status = readStringField(record, "status", "params", true);
+    if (status !== undefined && !isIntegrationItemStatus(status)) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "params.status must be queued, prepared, blocked, integrated or reverted",
+      );
+    }
+    const items = this.integration
+      .list({
+        ...(project === undefined ? {} : { project }),
+        ...(target === undefined ? {} : { target }),
+        ...(status === undefined ? {} : { status }),
+      })
+      .map((item) => this.integrationView(item));
+    return { schema: "herd.v2.integration.list", items };
   }
 
   private policyManifest(params: unknown): unknown {
@@ -1368,8 +1772,12 @@ export class DaemonCore {
         "params.taskId, params.action and params.identity are required",
       );
     }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
+    this.ensureIntegrationSubject(taskId);
+    const subject = this.subjectOrProjection(taskId);
+    if (subject === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown task "${taskId}"`, { taskId });
+    }
+    const attempt = readIntField(record, "attempt", "params", subject.attempt);
     const ttlSeconds = readIntField(record, "ttlSeconds", "params", 0);
     if (ttlSeconds < 0) {
       throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.ttlSeconds must be >= 0");
@@ -1429,8 +1837,11 @@ export class DaemonCore {
         "params.token, params.taskId, params.action and params.identity are required",
       );
     }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
+    const subject = this.subjectOrProjection(taskId);
+    if (subject === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown task "${taskId}"`, { taskId });
+    }
+    const attempt = readIntField(record, "attempt", "params", subject.attempt);
     const scope = readStringArrayField(record, "scope", "params");
     const actor = readActor(record, "params", { kind: "agent", id: "client" });
     return this.policy.useApproval({

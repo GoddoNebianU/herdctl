@@ -108,9 +108,21 @@ interface ApprovalHook {
 
 `scope` carries project, target, item, base, expected target SHA, candidate
 SHA, commit, attempt and reason. No hook = deny; a throwing hook blocks with
-`approval_hook_error`. WP-7 can implement this hook over its approval rows
-without the queue duplicating policy. A hook that authorizes a stale SHA still
-loses: the queue re-reads the target and refuses with `stale_scope`.
+its typed code (or `approval_hook_error`). A hook that authorizes a stale SHA
+still loses: the queue re-reads the target and refuses with `stale_scope`.
+
+`PolicyApprovalHook` (`packages/integration/src/approval.ts`) backs the hook
+with WP-7 `PolicyService.authorize`:
+
+- capability `merge` (forced to `approval` mode for the queue) or `git.push`;
+- one approval scope per action: `action`, `project`, `target`, `item`,
+  `candidate` commit;
+- a single-use token bound to that scope and an identity; replay, expiry,
+  wrong scope and wrong identity keep their WP-7 codes as `blockReason`.
+
+Approval rows are ordinary task events, so an item owns one audit-only task
+projection (`<project>/integration:<item>`, node id `integration:<item>`).
+`task.list`, daemon status and stats hide it; the scheduler never sees it.
 
 ## Tests
 
@@ -125,15 +137,19 @@ integrates, conflicting blocks, revert restores).
 ## WP-11 disposition
 
 - **Proven:** clean integration, conflict manifest and revert on a throwaway
-  repository (`test/wp11-dogfood.test.ts`). The queue remains a library API;
-  no daemon RPC/CLI surface exists yet.
-- **Deferred, with reason:** wiring queue items to scheduler `integrate` nodes
-  and a CLI command. It is additive and needs a task-to-item mapping the
-  scheduler projection does not carry today.
-- **Deferred, with reason:** the WP-7 `ApprovalHook` adapter. WP-7 tokens are
-  bound to a task projection and an attempt; integration items are not tasks
-  (their events use a synthetic id and no projection). The queue keeps its own
-  hook, which denies by default.
+  repository (`test/wp11-dogfood.test.ts`), plus a real daemon/CLI drill
+  (`test/integrate-cli.test.ts`).
+- **Implemented:** daemon handlers `integration.enqueue`, `prepare`, `apply`,
+  `revert`, `push`, `resolve`, `status`, `list` and `herdctl integrate ...`;
+  the CLI keeps one command table and talks only to the daemon. `prepare` stops
+  after the merge and checks; `apply` reuses that commit and only runs the
+  approval gate and compare-and-swap.
+- **Implemented:** the WP-7 `ApprovalHook` adapter over an audit-only item
+  projection, so tokens are project/target/candidate/action bound and
+  single-use without the scheduler owning the item.
+- **Deferred, with reason:** wiring queue items to scheduler `integrate` nodes.
+  It is additive and needs a product decision on whether an integration node
+  can queue a second item; the CLI already covers the operator path.
 - **Deferred, with reason:** retention/cleanup policy. Events are never
   deleted; worktrees and evidence are left for inspection after a conflict or
   revert. A retention command needs a product decision from RFC §13.

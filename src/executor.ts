@@ -47,7 +47,10 @@ export interface OmpExecutorOptions {
   /** omp binary for the default RPC transport. */
   ompBin?: string;
   model?: string;
-  /** Match the v1 runner (auto-approve on) unless explicitly disabled. */
+  /**
+   * Pass `--auto-approve` to omp. Defaults to false: an unhandled permission
+   * request fails the attempt instead of hanging or self-granting.
+   */
   autoApprove?: boolean;
   /** Hard per-attempt wall cap when the node declares none. */
   defaultWallMs?: number;
@@ -171,7 +174,7 @@ export class OmpAttemptExecutor implements AttemptExecutor {
       cwd: context.worktree.path,
       budget: budgetFor(context.node, this.options.defaultWallMs),
       policy: {
-        autoApprove: this.options.autoApprove !== false,
+        autoApprove: this.options.autoApprove === true,
         ...(this.options.model === undefined ? {} : { model: this.options.model }),
       },
       ...(capabilities === null ? {} : { capabilities }),

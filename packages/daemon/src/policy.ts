@@ -98,10 +98,26 @@ export interface GuardCheckResult {
   approval: ApprovalUseResult | null;
 }
 
+export interface PolicySubject {
+  taskId: string;
+  project: string;
+  attempt: number;
+  leaseEpoch: number;
+}
+
+/**
+ * Where a policy subject lives. Task projections are the default; integration
+ * items register their own audit-only subject so WP-7 tokens can authorize a
+ * merge or push without pretending the item is a scheduler task.
+ */
+export type PolicySubjectResolver = (taskId: string) => PolicySubject | null;
+
 export interface PolicyServiceOptions {
   store: EventStore;
   now?: () => string;
   sandbox: SandboxAssessment;
+  /** Overrides projection lookup; returning null falls back to the store. */
+  subjects?: PolicySubjectResolver;
 }
 
 export interface ApprovalRequestInput {
@@ -183,7 +199,8 @@ export class PolicyService {
       input.decision === "granted" ? "capability.granted" : "capability.denied";
     this.store.appendEvent({
       type: event,
-      project: this.projectOf(input.manifest.taskId),
+      project:
+        this.subjectOf(input.manifest.taskId)?.project ?? this.projectOf(input.manifest.taskId),
       taskId: input.manifest.taskId,
       attempt: input.manifest.attempt,
       actor: input.actor,
@@ -210,7 +227,7 @@ export class PolicyService {
   }): void {
     this.store.appendEvent({
       type: "scope.violation",
-      project: this.projectOf(input.taskId),
+      project: this.subjectOf(input.taskId)?.project ?? this.projectOf(input.taskId),
       taskId: input.taskId,
       attempt: input.attempt,
       actor: input.actor,
@@ -235,7 +252,7 @@ export class PolicyService {
   }): void {
     this.store.appendEvent({
       type: "secret.accessed",
-      project: this.projectOf(input.taskId),
+      project: this.subjectOf(input.taskId)?.project ?? this.projectOf(input.taskId),
       taskId: input.taskId,
       attempt: input.attempt,
       actor: input.actor,
@@ -288,14 +305,14 @@ export class PolicyService {
     if (!isValidApprovalAction(input.action)) {
       throw new ApprovalError("approval_invalid_action", `unknown approval action "${input.action}"`);
     }
-    const projection = this.store.getProjection(input.taskId);
-    if (projection === null) {
+    const subject = this.subjectOf(input.taskId);
+    if (subject === null) {
       throw new ApprovalError("approval_unknown_task", `unknown task "${input.taskId}"`);
     }
-    if (projection.attempt !== input.attempt) {
+    if (subject.attempt !== input.attempt) {
       throw new ApprovalError(
         "approval_attempt_mismatch",
-        `task is on attempt ${projection.attempt}, not ${input.attempt}`,
+        `task is on attempt ${subject.attempt}, not ${input.attempt}`,
       );
     }
     if (input.identity.trim().length === 0) {
@@ -316,10 +333,10 @@ export class PolicyService {
     );
     this.store.appendEvent({
       type: "approval.requested",
-      project: projection.project,
+      project: subject.project,
       taskId: input.taskId,
       attempt: input.attempt,
-      leaseEpoch: projection.leaseEpoch,
+      leaseEpoch: subject.leaseEpoch,
       actor: input.actor,
       reason: input.reason ?? "approval requested",
       idempotencyKey: `approval:${approvalId}:requested`,
@@ -352,14 +369,14 @@ export class PolicyService {
         `approval "${view.approvalId}" is ${view.status}`,
       );
     }
-    const projection = this.store.getProjection(view.taskId);
-    if (projection === null) {
+    const subject = this.subjectOf(view.taskId);
+    if (subject === null) {
       throw new ApprovalError("approval_unknown_task", `unknown task "${view.taskId}"`);
     }
-    if (projection.attempt !== view.attempt) {
+    if (subject.attempt !== view.attempt) {
       throw new ApprovalError(
         "approval_attempt_mismatch",
-        `task is on attempt ${projection.attempt}, not ${view.attempt}`,
+        `task is on attempt ${subject.attempt}, not ${view.attempt}`,
       );
     }
     const human = input.actor.kind === "human";
@@ -379,10 +396,10 @@ export class PolicyService {
     if (input.decision === "rejected") {
       const appended = this.store.appendEvent({
         type: "approval.rejected",
-        project: projection.project,
+        project: subject.project,
         taskId: view.taskId,
         attempt: view.attempt,
-        leaseEpoch: projection.leaseEpoch,
+        leaseEpoch: subject.leaseEpoch,
         actor: input.actor,
         reason: input.reason ?? "approval rejected",
         idempotencyKey: `approval:${view.approvalId}:rejected`,
@@ -412,10 +429,10 @@ export class PolicyService {
     const tokenHash = sha256(token);
     const appended = this.store.appendEvent({
       type: "approval.granted",
-      project: projection.project,
+      project: subject.project,
       taskId: view.taskId,
       attempt: view.attempt,
-      leaseEpoch: projection.leaseEpoch,
+      leaseEpoch: subject.leaseEpoch,
       actor: input.actor,
       reason: input.reason ?? "approval granted",
       idempotencyKey: `approval:${view.approvalId}:granted`,
@@ -442,10 +459,10 @@ export class PolicyService {
       // approval row above, so ordering and the idempotency key matter.
       this.store.appendEvent({
         type: "task.succeeded",
-        project: projection.project,
+        project: subject.project,
         taskId: view.taskId,
         attempt: view.attempt,
-        leaseEpoch: projection.leaseEpoch,
+        leaseEpoch: subject.leaseEpoch,
         actor: { kind: "daemon", id: "approval" },
         reason: input.reason ?? "completion approval granted",
         idempotencyKey: `approval:${view.approvalId}:succeeded`,
@@ -484,14 +501,14 @@ export class PolicyService {
       throw new ApprovalError("approval_not_granted", "approval grant is missing binding fields");
     }
 
-    const projection = this.store.getProjection(input.taskId);
-    if (projection === null) {
+    const subject = this.subjectOf(input.taskId);
+    if (subject === null) {
       throw new ApprovalError("approval_unknown_task", `unknown task "${input.taskId}"`);
     }
-    if (projection.attempt !== input.attempt) {
+    if (subject.attempt !== input.attempt) {
       throw new ApprovalError(
         "approval_attempt_mismatch",
-        `task is on attempt ${projection.attempt}, not ${input.attempt}`,
+        `task is on attempt ${subject.attempt}, not ${input.attempt}`,
       );
     }
 
@@ -541,10 +558,10 @@ export class PolicyService {
 
     const appended = this.store.appendEvent({
       type: "approval.used",
-      project: projection.project,
+      project: subject.project,
       taskId: input.taskId,
       attempt: input.attempt,
-      leaseEpoch: projection.leaseEpoch,
+      leaseEpoch: subject.leaseEpoch,
       actor: input.actor,
       reason: `approval ${payload.approvalId} used for ${payload.action}`,
       idempotencyKey: `approval:${payload.approvalId}:used`,
@@ -908,8 +925,8 @@ export class PolicyService {
     },
     actor: EventActor,
   ): void {
-    const projection = this.store.getProjection(view.taskId);
-    if (projection === null) return;
+    const subject = this.subjectOf(view.taskId);
+    if (subject === null) return;
     const existing = this.approvalEvents(view.taskId).some(
       (stored) =>
         stored.event.type === "approval.expired" &&
@@ -918,10 +935,10 @@ export class PolicyService {
     if (existing) return;
     this.store.appendEvent({
       type: "approval.expired",
-      project: projection.project,
+      project: subject.project,
       taskId: view.taskId,
       attempt: view.attempt,
-      leaseEpoch: projection.leaseEpoch,
+      leaseEpoch: subject.leaseEpoch,
       actor,
       reason: `approval ${view.approvalId} expired at ${view.expiresAt}`,
       idempotencyKey: `approval:${view.approvalId}:expired`,
@@ -942,6 +959,19 @@ export class PolicyService {
 
   private findApproval(approvalId: string, taskId?: string): ApprovalView | null {
     return this.listApprovals(taskId).find((view) => view.approvalId === approvalId) ?? null;
+  }
+
+  private subjectOf(taskId: string): PolicySubject | null {
+    const resolved = this.options.subjects?.(taskId) ?? null;
+    if (resolved !== null) return resolved;
+    const projection = this.store.getProjection(taskId);
+    if (projection === null) return null;
+    return {
+      taskId,
+      project: projection.project,
+      attempt: projection.attempt,
+      leaseEpoch: projection.leaseEpoch,
+    };
   }
 
   private projectOf(taskId: string): string {

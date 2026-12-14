@@ -135,6 +135,8 @@ export interface IntegrateOptions {
   project?: string;
   /** Overrides the manager's hook for this call. Default: deny. */
   approval?: ApprovalHook;
+  /** Prepare the merge and run checks, but do not ask for approval or move the ref. */
+  prepareOnly?: boolean;
 }
 
 export interface RevertOptions extends IntegrateOptions {

@@ -16,6 +16,7 @@ import {
   callOnce,
   type ApprovalDecideResult,
   type ApprovalView,
+  type IntegrationItemView,
 } from "../packages/daemon/src/index";
 import {
   SchedulerConfigError,
@@ -171,6 +172,8 @@ Commands:
   stats                   Event counts, append rate, database/log sizes, drift
   db import|export        Move v1 JSON state into or out of the v2 event store
   approve <task>          Human approval; prints a single-use token
+  integrate <action>      Merge queue over the daemon: enqueue, prepare, status,
+                          list, approve, apply, revert, push, resolve
   audit                   Security events: capability, approval, guard, sandbox
 
 Agent selectors: session name, session:window, pane id (%12), window name,
@@ -313,7 +316,7 @@ then fall back to SIGTERM by recorded PID. Exit 0 when it is already stopped.`;
 const RUN_HELP = `Usage: herdctl run [--file PATH] [--engine v1|v2]
        [--max-parallel N] [--max-queue N] [--stop-after N] [--reset-state]
        [--executor omp|scripted|none] [--verifier KIND:ID]
-       [--check-timeout MS] [--dry-run] [--json]
+       [--check-timeout MS] [--auto-approve] [--dry-run] [--json]
 
 Managed plan execution for one plan. Default v2: embedded host, SQLite event
 log, scheduler with leases and attempt worktrees, omp RPC transport, then the
@@ -325,6 +328,9 @@ values are refused, never clamped.
   --executor    omp (default), scripted (deterministic test seam) or none
                 (reproduce the pre-cutover refusal, exit 3).
   --verifier    agent:ID or human:ID for gate: reviewer; absent fails closed.
+  --auto-approve  Pass omp --auto-approve (or set HERD_AUTO_APPROVE=1). Default
+                fails closed: an unhandled permission request fails the attempt.
+                The v1 runner (HERD_ENGINE=v1) is unchanged and still opts in.
 
 State: <state root>/events.db plus evidence/ and artifacts/. Kill and restart
 the same plan to resume: recovery requeues unowned attempts once and never
@@ -380,7 +386,41 @@ bound to the task, attempt, action, scope and identity, and expires.
   --scope a,b      Approval scope, e.g. origin/main or a command hash
   --ttl SECONDS    Lifetime (default 900, maximum 86400)
 
-Non-completion actions are audit records; they do not move the task state.`;
+Non-completion actions are audit records; they do not move the task state.
+Integration items use \`herdctl integrate approve\`, which derives the scope.`;
+
+const INTEGRATE_HELP = `Usage: herdctl integrate <action> [options]
+
+Every action is one daemon JSON-RPC call; there is no local queue state.
+
+  enqueue --project P --target BRANCH --candidate REF [--check CMD ...]
+          [--task ID ...] [--attempt N] [--base REF] [--item ID] [--reason TEXT]
+  prepare <item> [--project P]      Merge and run checks; no ref update
+  status <item> [--project P]       Item, conflict manifest and approval scopes
+  list [--project P] [--target B] [--status S]
+  approve <item> [--for merge|revert|push] --yes|--no [--identity ID] [--ttl S]
+          [--by ID] [--project P]   Human decision; prints a single-use token
+  apply <item> --token TOKEN [--identity ID] [--project P]
+  revert <item> --token TOKEN --reason TEXT [--identity ID] [--project P]
+  push <item> --remote NAME --token TOKEN [--reason TEXT] [--project P]
+  resolve <item> --candidate REF --reason TEXT [--check CMD ...] [--project P]
+
+The target ref moves only after green post-merge checks and a WP-7 approval
+token bound to project, target, item, candidate commit and action. Tokens are
+single-use and expire; replay, wrong scope and wrong identity are refused.
+No command takes a force flag.`;
+
+const INTEGRATE_ACTIONS = [
+  "enqueue",
+  "prepare",
+  "status",
+  "list",
+  "approve",
+  "apply",
+  "revert",
+  "push",
+  "resolve",
+] as const;
 
 const AUDIT_HELP = `Usage: herdctl audit [--task ID] [--project NAME] [--type TYPE]
        [--after N] [--through N] [--limit N] [--socket PATH] [--json]
@@ -480,9 +520,12 @@ Read-only:
 Runtime:
   run [--file PATH] [--engine v1|v2] [--max-parallel N] [--max-queue N]
       [--stop-after N] [--dry-run] [--reset-state] [--executor omp|scripted|none]
+      [--auto-approve]
         Managed execution. Default v2: embedded scheduler + SQLite log + omp RPC
         transport + checks/evidence; widen with --max-parallel (default 1).
-        HERD_ENGINE=v1 (or --engine v1) reproduces the legacy runner.
+        v2 fails closed on a permission request; --auto-approve (or
+        HERD_AUTO_APPROVE=1) opts in. HERD_ENGINE=v1 (or --engine v1)
+        reproduces the legacy runner, which keeps auto-approve on.
         --dry-run validates and prints actions without writing; --executor
         scripted/none are test and diagnostic seams.
   verify <id> [--mark-done]
@@ -1805,7 +1848,7 @@ function managedExecutor(
     ...(process.env.HERD_MODEL === undefined ? {} : { model: process.env.HERD_MODEL }),
     ...(verifier === undefined ? {} : { verifier }),
     ...(checkTimeout > 0 ? { checkTimeoutMs: checkTimeout } : {}),
-    autoApprove: process.env.HERD_NO_AUTO_APPROVE !== "1",
+    autoApprove: flags["auto-approve"] === true || process.env.HERD_AUTO_APPROVE === "1",
   });
 }
 
@@ -1839,6 +1882,7 @@ async function cmdTask(argv: string[]): Promise<void> {
     executor: { type: "value" },
     verifier: { type: "value" },
     "check-timeout": { type: "value" },
+    "auto-approve": { type: "bool" },
     status: { type: "value" },
     error: { type: "value" },
     "mark-done": { type: "bool" },
@@ -2534,6 +2578,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     executor: { type: "value" },
     verifier: { type: "value" },
     "check-timeout": { type: "value" },
+    "auto-approve": { type: "bool" },
     "dry-run": { type: "bool" },
     json: { type: "bool" },
     help: { type: "bool", alias: "h" },
@@ -2853,6 +2898,308 @@ async function cmdApprove(argv: string[]): Promise<void> {
   }
 }
 
+function integrationLine(item: IntegrationItemView): string {
+  const lines = [
+    `item ${item.itemId} ${item.status} target=${item.target} candidate=${item.candidate.sha.slice(0, 12)}`,
+    `  project ${item.project} attempt ${item.attempt} base ${item.baseSha.slice(0, 12)}`,
+  ];
+  if (item.prepared !== null) {
+    lines.push(
+      `  prepared ${item.prepared.candidateCommit.slice(0, 12)} on ${item.prepared.integrationBranch}`,
+    );
+    lines.push(`  worktree ${item.prepared.worktree}`);
+  }
+  if (item.checkResult !== null) {
+    lines.push(
+      `  checks ${item.checkResult.passed ? "green" : "red"} ${item.checkResult.evidenceDir}`,
+    );
+  }
+  if (item.integrated !== null) {
+    lines.push(`  integrated ${item.integrated.integratedSha.slice(0, 12)} by ${item.integrated.authorizedBy}`);
+  }
+  if (item.reverted !== null) {
+    lines.push(
+      `  reverted ${item.reverted.revertedSha.slice(0, 12)} -> ${item.reverted.newTargetSha.slice(0, 12)}: ${item.reverted.reason}`,
+    );
+  }
+  if (item.pushed !== null) {
+    lines.push(`  pushed ${item.pushed.sha.slice(0, 12)} to ${item.pushed.remote}`);
+  }
+  if (item.conflict !== null) {
+    lines.push(`  conflict ${item.conflict.reason}: ${item.conflict.files.map((file) => file.path).join(", ")}`);
+    for (const file of item.conflict.files) {
+      lines.push(
+        `    ${file.path} stages=${file.stages.join(",")} hunks=${file.hunks.length}`,
+      );
+    }
+  }
+  if (item.blockReason !== null) lines.push(`  blocked ${item.blockReason}`);
+  for (const [action, offer] of Object.entries(item.approval)) {
+    if (offer !== null) lines.push(`  approval ${action}: ${offer.scope.join(" ")}`);
+  }
+  return lines.join("\n");
+}
+
+async function cmdIntegrate(argv: string[]): Promise<void> {
+  const checkArgs: string[] = [];
+  const rest: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === "--check") {
+      const value = argv[index + 1];
+      if (value === undefined) throw new HerdError("--check needs a command");
+      checkArgs.push(value);
+      index += 1;
+      continue;
+    }
+    rest.push(token!);
+  }
+  const parsed = parseArgs(rest, {
+    project: { type: "value" },
+    target: { type: "value" },
+    candidate: { type: "value" },
+    status: { type: "value" },
+    task: { type: "value" },
+    attempt: { type: "value" },
+    base: { type: "value" },
+    item: { type: "value", alias: "i" },
+    reason: { type: "value" },
+    remote: { type: "value" },
+    token: { type: "value" },
+    identity: { type: "value" },
+    for: { type: "value" },
+    by: { type: "value" },
+    ttl: { type: "value" },
+    yes: { type: "bool" },
+    no: { type: "bool" },
+    socket: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  const action = parsed.positionals[0];
+  if (parsed.flags.help || action === undefined) {
+    console.log(INTEGRATE_HELP);
+    return;
+  }
+  if (!(INTEGRATE_ACTIONS as readonly string[]).includes(action)) {
+    throw new HerdError(
+      `unknown integrate action "${action}"; use ${INTEGRATE_ACTIONS.join(", ")}`,
+    );
+  }
+  const socketPath = stringFlag(parsed.flags, "socket") ?? daemonSocketPath();
+  const project = stringFlag(parsed.flags, "project");
+  const itemId = parsed.positionals[1] ?? stringFlag(parsed.flags, "item");
+  const needsItem = action !== "enqueue" && action !== "list";
+  if (needsItem && itemId === undefined) {
+    throw new HerdError(`integrate ${action} needs an item id`);
+  }
+  if (action !== "enqueue" && action !== "list" && parsed.positionals.length > 2) {
+    throw new HerdError(`integrate ${action} takes one item id`);
+  }
+  const checks = checkArgs.length === 0 ? undefined : checkArgs.map((run) => ({ run }));
+  const attemptFlag = stringFlag(parsed.flags, "attempt");
+  const attempt =
+    attemptFlag === undefined
+      ? undefined
+      : (() => {
+          const value = Number(attemptFlag);
+          if (!Number.isInteger(value) || value < 0) {
+            throw new HerdError("--attempt needs a non-negative integer");
+          }
+          return value;
+        })();
+  const commonProject = project === undefined ? {} : { project };
+
+  try {
+    if (action === "enqueue") {
+      const target = stringFlag(parsed.flags, "target");
+      const candidate = stringFlag(parsed.flags, "candidate");
+      if (project === undefined || target === undefined || candidate === undefined) {
+        throw new HerdError("integrate enqueue needs --project, --target and --candidate");
+      }
+      const tasksFlag = stringFlag(parsed.flags, "task");
+      const tasks =
+        tasksFlag === undefined
+          ? undefined
+          : tasksFlag.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+      const result = await callOnce<IntegrationItemView>(socketPath, "integration.enqueue", {
+        project,
+        target,
+        candidate,
+        ...(checks === undefined ? {} : { checks }),
+        ...(tasks === undefined ? {} : { tasks }),
+        ...(attempt === undefined ? {} : { attempt }),
+        ...(stringFlag(parsed.flags, "base") === undefined
+          ? {}
+          : { base: stringFlag(parsed.flags, "base") }),
+        ...(itemId === undefined ? {} : { itemId }),
+        ...(stringFlag(parsed.flags, "reason") === undefined
+          ? {}
+          : { reason: stringFlag(parsed.flags, "reason") }),
+      });
+      console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
+      return;
+    }
+
+    if (action === "list") {
+      const target = stringFlag(parsed.flags, "target");
+      const status = stringFlag(parsed.flags, "status");
+      const result = await callOnce<{ items: IntegrationItemView[] }>(
+        socketPath,
+        "integration.list",
+        {
+          ...commonProject,
+          ...(target === undefined ? {} : { target }),
+          ...(status === undefined ? {} : { status }),
+        },
+      );
+      if (parsed.flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      for (const item of result.items) console.log(integrationLine(item));
+      if (result.items.length === 0) console.log("no integration items");
+      return;
+    }
+
+    if (action === "status") {
+      const result = await callOnce<IntegrationItemView>(socketPath, "integration.status", {
+        itemId,
+        ...commonProject,
+      });
+      console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
+      return;
+    }
+
+    if (action === "prepare") {
+      const result = await callOnce<IntegrationItemView>(socketPath, "integration.prepare", {
+        itemId,
+        ...commonProject,
+      });
+      console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
+      return;
+    }
+
+    if (action === "approve") {
+      const yes = parsed.flags.yes === true;
+      const no = parsed.flags.no === true;
+      if (yes === no) throw new HerdError("integrate approve needs exactly one of --yes or --no");
+      const item = await callOnce<IntegrationItemView>(socketPath, "integration.status", {
+        itemId,
+        ...commonProject,
+      });
+      const wanted = stringFlag(parsed.flags, "for");
+      const offers = item.approval;
+      const offer =
+        wanted === undefined
+          ? (offers.merge ?? offers.push ?? offers.revert)
+          : wanted === "merge"
+            ? offers.merge
+            : wanted === "push"
+              ? offers.push
+              : wanted === "revert"
+                ? offers.revert
+                : null;
+      if (offer === null) {
+        throw new HerdError(
+          wanted === undefined
+            ? "no approval is pending for this item; prepare or integrate it first"
+            : `no ${wanted} approval is available for this item`,
+        );
+      }
+      const by = stringFlag(parsed.flags, "by") ?? process.env.USER ?? "human";
+      const actor = { kind: "human" as const, id: by };
+      const ttlRaw = stringFlag(parsed.flags, "ttl");
+      const ttlSeconds = ttlRaw === undefined ? 900 : Number(ttlRaw);
+      if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0) {
+        throw new HerdError("--ttl needs a positive integer");
+      }
+      const reason = stringFlag(parsed.flags, "reason");
+      const request = await callOnce<ApprovalView>(
+        socketPath,
+        "approval.request",
+        {
+          taskId: offer.taskId,
+          attempt: offer.attempt,
+          action: offer.action,
+          identity: stringFlag(parsed.flags, "identity") ?? "agent",
+          scope: offer.scope,
+          ttlSeconds,
+          actor,
+          ...(reason === undefined ? {} : { reason }),
+        },
+      );
+      const decided = await callOnce<ApprovalDecideResult>(socketPath, "approval.decide", {
+        approvalId: request.approvalId,
+        decision: yes ? "approved" : "rejected",
+        actor,
+        ...(reason === undefined ? {} : { reason }),
+      });
+      if (parsed.flags.json) {
+        console.log(JSON.stringify(decided, null, 2));
+        return;
+      }
+      console.log(`approval ${decided.approvalId}: ${decided.status}`);
+      console.log(`item ${itemId} action ${decided.action} attempt ${decided.attempt}`);
+      console.log(`scope: ${decided.scope.join(" ")}`);
+      if (decided.token !== null) {
+        console.log(`token: ${decided.token}`);
+        console.log("The token is single-use and is not stored; save it now.");
+      }
+      return;
+    }
+
+    if (action === "apply" || action === "revert" || action === "push") {
+      const approvalToken = stringFlag(parsed.flags, "token");
+      if (approvalToken === undefined) throw new HerdError(`integrate ${action} needs --token`);
+      const identity = stringFlag(parsed.flags, "identity");
+      const reason = stringFlag(parsed.flags, "reason");
+      let params: Record<string, unknown>;
+      if (action === "apply") {
+        params = { itemId, token: approvalToken, ...commonProject };
+      } else if (action === "revert") {
+        if (reason === undefined) throw new HerdError("integrate revert needs --reason");
+        params = { itemId, token: approvalToken, reason, ...commonProject };
+      } else {
+        const remote = stringFlag(parsed.flags, "remote");
+        if (remote === undefined) throw new HerdError("integrate push needs --remote");
+        params = {
+          itemId,
+          token: approvalToken,
+          remote,
+          ...(reason === undefined ? {} : { reason }),
+          ...commonProject,
+        };
+      }
+      if (identity !== undefined) params.identity = identity;
+      const result = await callOnce<IntegrationItemView>(
+        socketPath,
+        `integration.${action}`,
+        params,
+      );
+      console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
+      return;
+    }
+
+    const candidate = stringFlag(parsed.flags, "candidate");
+    const reason = stringFlag(parsed.flags, "reason");
+    if (candidate === undefined || reason === undefined) {
+      throw new HerdError("integrate resolve needs --candidate and --reason");
+    }
+    const result = await callOnce<IntegrationItemView>(socketPath, "integration.resolve", {
+      itemId,
+      candidate,
+      reason,
+      ...(checks === undefined ? {} : { checks }),
+      ...(attempt === undefined ? {} : { attempt }),
+      ...commonProject,
+    });
+    console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
+  } catch (error) {
+    throw rpcHerdError(socketPath, error);
+  }
+}
+
 async function cmdAudit(argv: string[]): Promise<void> {
   const parsed = parseArgs(argv, {
     task: { type: "value" },
@@ -3013,6 +3360,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "approve":
       await cmdApprove(rest);
+      return;
+    case "integrate":
+      await cmdIntegrate(rest);
       return;
     case "audit":
       await cmdAudit(rest);

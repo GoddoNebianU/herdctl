@@ -18,6 +18,7 @@ After WP-11 there are two deliberate defaults:
 | `task next/list/show/status/logs` | v1 state | v1 state | daemon projections |
 | `task verify/report/mark` | v1 state | v1 state | refuse (use RPC/approve) |
 | `up`, `down` | v2 daemon | v2 daemon | v2 daemon |
+| `integrate ...` | v2 daemon | v2 daemon | v2 daemon |
 | `spawn`, `status`, `wait`, `notify`, `reap` | v1 tmux adapters | v1 tmux adapters | v1 tmux adapters |
 
 `--engine v1|v2` overrides `HERD_ENGINE` per command. An unknown
@@ -37,7 +38,11 @@ herdctl task run --file plan.json --max-parallel 2
    worktree.
 3. `OmpAttemptExecutor` starts `omp --mode rpc`, writes the node brief under
    `evidence/`, sends the prompt, and waits for the transport's terminal
-   outcome.
+   outcome. The managed default is **fail closed**: `--auto-approve` is not
+   passed, and an unhandled permission request fails the attempt with
+   `permission_denied`. Opt in per run with `--auto-approve` or
+   `HERD_AUTO_APPROVE=1`. The v1 runner (`HERD_ENGINE=v1`) keeps the legacy
+   auto-approve behavior for this release.
 4. `runVerification` runs the node checks in the attempt worktree under a hard
    timeout, snapshots the revision, hashes artifacts into the content store,
    seals `manifest.json`, enforces the write scope and applies the gate.
@@ -53,6 +58,31 @@ daemon before a managed run against the same store.
 Escape hatches for diagnostics and tests: `--executor scripted` (deterministic,
 no model) and `--executor none` (validate only, refuses a real run with exit 3).
 `--dry-run` never creates state.
+
+### Integration queue (WP-8 + WP-7)
+
+```bash
+herdctl up
+herdctl integrate enqueue --project app --target main --candidate feat/x --check "bun test"
+herdctl integrate prepare <item>        # merge + checks, no ref update
+herdctl integrate status <item>         # conflict manifest and approval scopes
+herdctl integrate approve <item> --for merge --yes   # prints a single-use token
+herdctl integrate apply <item> --token <token>
+herdctl integrate approve <item> --for revert --yes
+herdctl integrate revert <item> --token <token> --reason "drill"
+herdctl integrate list --project app
+```
+
+The queue is a daemon surface: `integration.enqueue`, `prepare`, `apply`,
+`revert`, `push`, `resolve`, `status`, `list`. Every target update runs after
+green post-merge checks
+and a WP-7 approval token (`PolicyService.authorize`, capabilities `merge` or
+`git.push`) bound to project, target, item, candidate commit and action. Tokens
+are single-use and expire; replay, wrong scope and wrong identity are refused.
+The item's approval rows bind to an audit-only task projection
+(`<project>/integration:<item>`); `task.list`, daemon status and stats hide it
+and the scheduler never runs it. The ref update is a compare-and-swap; no
+command accepts a force flag.
 
 ### State locations
 
@@ -154,7 +184,8 @@ would remove the rollback path.
 
 ## Verification evidence
 
-- `bun test`: full suite green — 475 pass, 1 skip, 0 fail across 62 files (464 pre-WP-11 passes plus 11 new WP-11/cutover tests).
+- `bun test`: full suite green — 484 pass, 1 skip, 0 fail across 65 files
+  (464 pre-WP-11 passes plus 20 WP-11/cutover/follow-up tests).
 - `bunx tsc --noEmit`, `bun run build`: green.
 - `doctor --invariants`, `stats`: green on the v2 store.
 - `doctor --dual-run` on the fixture: `ok`, 0 unexplained divergences.
@@ -167,6 +198,15 @@ would remove the rollback path.
   after `approval.decide`.
 - CLI: `herdctl run` defaults to v2 and executes; `HERD_ENGINE=v1` dry-runs the
   legacy runner on the same fixture.
+- Integration: `test/integrate-cli.test.ts` runs a real daemon and the CLI
+  against two temp branches (clean + conflict): prepare, conflict manifest,
+  approval token, integrate, revert, then `doctor --invariants` and `stats`
+  are green and count the integration events.
+- Approval: `test/integration-daemon.test.ts` proves the token is required,
+  consumed once, and rejects replay, expiry, wrong scope and wrong identity;
+  a rejected token leaves the target unchanged. `test/auto-approve.test.ts`
+  proves managed runs omit `--auto-approve` by default, opt in explicitly, and
+  fail closed on a permission request.
 - Real transport: `HERD_OMP_RPC_SMOKE=1 bun test test/omp-rpc-smoke.test.ts`
   spawns omp 19.6.1, sends a one-turn bounded prompt, observes settle/usage/exit
   and proves no orphaned process group. It is skipped in the default suite.
@@ -178,13 +218,9 @@ would remove the rollback path.
   second-agent review.
 - **Human approval is async.** An embedded `herdctl run` exits with the task in
   `awaiting_approval`; approve through `herdctl up` + `herdctl approve`.
-- **Integration items are not task projections.** The WP-7 single-use token
-  cannot authorize a merge-queue item yet; the queue keeps its own
-  `ApprovalHook`, and the policy adapter remains deferred.
 - **v1 fallback is not maintained long-term.** It is exercised by tests but
-  will be removed after one release; new plans should use v2 semantics.
-- **Auto-approve matches v1.** Managed attempts pass `--auto-approve` by
-  default because permission prompts would otherwise hang; set
-  `HERD_NO_AUTO_APPROVE=1` when a run must fail closed on a prompt.
+  will be removed after one release; new plans should use v2 semantics. Until
+  then it retains its legacy auto-approve default; only managed v2 execution
+  is fail closed.
 - **Linux-first.** Process-group supervision and lease recovery assume `/proc`;
   other platforms degrade without a false isolation claim.
