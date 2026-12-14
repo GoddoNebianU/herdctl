@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import {
   applyTaskEvent,
   canonicalJson,
-  decodeTaskEvent,
+  decodeEvent,
+  isIntegrationEvent,
   type TaskProjection,
 } from "../../core/src/index";
 import type { StoreDiagnosis } from "./errors";
@@ -139,7 +140,9 @@ export function expectedProjectionRows(db: Database): Map<string, ProjectionRow>
   }[];
   const entries = new Map<string, ProjectionEntry>();
   for (const row of events) {
-    const event = decodeTaskEvent(row.record);
+    const event = decodeEvent(row.record);
+    // Merge-queue events share the log but are not tasks.
+    if (isIntegrationEvent(event)) continue;
     const previous = entries.get(event.taskId)?.projection ?? null;
     const projection = applyTaskEvent(previous, event);
     entries.set(event.taskId, { projection, updatedAt: event.ts });

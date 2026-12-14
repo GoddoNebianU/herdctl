@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import type { EventActor, TaskEvent } from "../packages/core/src/index";
+import type { AnyEvent, EventActor, TaskEvent } from "../packages/core/src/index";
 import { openStore, type EventStore } from "../packages/store/src/index";
 import {
   OmpRpcTransport,
@@ -95,7 +95,7 @@ async function runAgent(
   return agent.settle();
 }
 
-function types(events: readonly TaskEvent[]): string[] {
+function types(events: readonly AnyEvent[]): string[] {
   return events.map((event) => event.type);
 }
 

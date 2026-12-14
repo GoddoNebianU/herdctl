@@ -3,10 +3,11 @@
 Status: implemented on branch `orchestration-v2`. Opt-in: v1 remains the
 default. This package owns `packages/scheduler` and the task/schedule daemon
 handlers. The omp transport (WP-4) and check runner (WP-6) live in
-`packages/transport` and `packages/verify`; approvals (WP-7) and the merge queue
-(WP-8) remain unbuilt. A settle that carries a verification manifest succeeds
-only when the auto gate is green; the `task.verify` RPC records the same
-manifest for a task that settled without one.
+`packages/transport` and `packages/verify`; the merge queue (WP-8) lives in
+`packages/integration` and consumes an approval hook owned by WP-7. A settle
+that carries a verification manifest succeeds only when the auto gate is green;
+the `task.verify` RPC records the same manifest for a task that settled without
+one.
 
 ## Model
 

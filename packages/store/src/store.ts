@@ -1,13 +1,24 @@
 import { Database } from "bun:sqlite";
 import {
   EVENT_SCHEMA_VERSION,
+  INTEGRATION_EVENT_TYPES,
   applyTaskEvent,
   canonicalJson,
-  decodeTaskEvent,
-  encodeTaskEvent,
+  decodeEvent,
+  encodeEvent,
+  integrationTaskId,
+  isIntegrationEvent,
+  isIntegrationEventType,
+  isTaskEvent,
+  isTaskEventType,
   isTerminalState,
-  parseTaskEvent,
+  parseEvent,
+  type AnyEvent,
+  type AnyEventType,
   type EventActor,
+  type IntegrationEvent,
+  type IntegrationEventPayloads,
+  type IntegrationEventType,
   type TaskEvent,
   type TaskEventPayloads,
   type TaskEventType,
@@ -75,13 +86,55 @@ export interface AppendResult {
   duplicate: boolean;
 }
 
+/** Append input for a merge-queue event. `itemId` derives the reserved taskId. */
+export interface AppendIntegrationEventInput<T extends IntegrationEventType = IntegrationEventType> {
+  type: T;
+  project: string;
+  itemId: string;
+  attempt?: number;
+  leaseEpoch?: number;
+  actor: EventActor;
+  reason?: string;
+  idempotencyKey: string;
+  causedBy?: number | null;
+  ts?: string;
+  payload: IntegrationEventPayloads[T];
+}
+
+export interface AppendIntegrationResult {
+  event: IntegrationEvent;
+  duplicate: boolean;
+  /** Global log offset of the event row. */
+  offset: number;
+}
+
+interface RowAppendInput {
+  type: AnyEventType;
+  project: string;
+  taskId: string;
+  attempt?: number;
+  leaseEpoch?: number;
+  actor: EventActor;
+  reason?: string;
+  idempotencyKey: string;
+  causedBy?: number | null;
+  ts?: string;
+  payload: unknown;
+}
+
+interface RowAppendResult {
+  event: AnyEvent;
+  duplicate: boolean;
+  offset: number;
+}
+
 export interface StoreFaults {
   /**
    * Test-only seam: runs synchronously inside the append transaction, after
    * the event row is written and before commit. Throwing (or SIGKILLing the
    * process) must leave no event behind.
    */
-  beforeCommit?: (event: TaskEvent) => void;
+  beforeCommit?: (event: AnyEvent) => void;
 }
 
 export interface OpenStoreOptions {
@@ -192,7 +245,20 @@ export interface EventFilter {
 /** An event together with its global, append-only log offset. */
 export interface StoredEvent {
   offset: number;
-  event: TaskEvent;
+  event: AnyEvent;
+}
+
+export interface StoredIntegrationEvent {
+  offset: number;
+  event: IntegrationEvent;
+}
+
+export interface IntegrationEventFilter {
+  project?: string;
+  itemId?: string;
+  /** Exclusive lower bound. */
+  afterOffset?: number;
+  limit?: number;
 }
 
 export interface StoredEventFilter {
@@ -204,7 +270,7 @@ export interface StoredEventFilter {
   project?: string;
   taskId?: string;
   /** Empty or omitted means no type restriction. */
-  types?: readonly TaskEventType[];
+  types?: readonly AnyEventType[];
 }
 
 export interface RawEventRow {
@@ -400,7 +466,43 @@ export class EventStore {
 
   appendEvent<T extends TaskEventType>(input: AppendEventInput<T>): AppendResult {
     this.assertOpen();
-    return this.db.transaction((): AppendResult => this.appendEventTx(input)).immediate();
+    if (!isTaskEventType(input.type)) {
+      throw new StoreLayoutError(`"${String(input.type)}" is not a task event type`);
+    }
+    const result = this.db
+      .transaction((): RowAppendResult => this.appendRowTx(input))
+      .immediate();
+    if (!isTaskEvent(result.event)) {
+      throw new StoreLayoutError(`idempotency key "${input.idempotencyKey}" belongs to a non-task event`);
+    }
+    return { event: result.event, duplicate: result.duplicate };
+  }
+
+  /**
+   * Append a merge-queue event to the same hash-chained log. Integration
+   * events never touch the task projection (RFC §4.11).
+   */
+  appendIntegrationEvent<T extends IntegrationEventType>(
+    input: AppendIntegrationEventInput<T>,
+  ): AppendIntegrationResult {
+    this.assertOpen();
+    if (!isIntegrationEventType(input.type)) {
+      throw new StoreLayoutError(`"${String(input.type)}" is not an integration event type`);
+    }
+    const result = this.db
+      .transaction((): RowAppendResult =>
+        this.appendRowTx({
+          ...input,
+          taskId: integrationTaskId(input.project, input.itemId),
+        }),
+      )
+      .immediate();
+    if (!isIntegrationEvent(result.event)) {
+      throw new StoreLayoutError(
+        `idempotency key "${input.idempotencyKey}" belongs to a non-integration event`,
+      );
+    }
+    return { event: result.event, duplicate: result.duplicate, offset: result.offset };
   }
 
   /**
@@ -408,84 +510,93 @@ export class EventStore {
    * decision (lease, attempt, retry) commits atomically with its event.
    */
   private appendEventTx<T extends TaskEventType>(input: AppendEventInput<T>): AppendResult {
-    {
-      const existing = this.db
-        .query("SELECT offset, record FROM events WHERE idempotency_key = ?")
-        .get(input.idempotencyKey) as { offset: number; record: string | null } | null;
-      if (existing !== null) {
-        if (existing.record === null) {
-          throw new StoreLayoutError(
-            `event at offset ${existing.offset} has no canonical record; reopen with a current build to migrate`,
-          );
-        }
-        return { event: decodeTaskEvent(existing.record), duplicate: true };
+    const result = this.appendRowTx(input);
+    if (!isTaskEvent(result.event)) {
+      throw new StoreLayoutError(`idempotency key "${input.idempotencyKey}" belongs to a non-task event`);
+    }
+    return { event: result.event, duplicate: result.duplicate };
+  }
+
+  private appendRowTx(input: RowAppendInput): RowAppendResult {
+    const existing = this.db
+      .query("SELECT offset, record FROM events WHERE idempotency_key = ?")
+      .get(input.idempotencyKey) as { offset: number; record: string | null } | null;
+    if (existing !== null) {
+      if (existing.record === null) {
+        throw new StoreLayoutError(
+          `event at offset ${existing.offset} has no canonical record; reopen with a current build to migrate`,
+        );
       }
+      return { event: decodeEvent(existing.record), duplicate: true, offset: existing.offset };
+    }
 
-      const seqRow = this.db
-        .query("SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE task_id = ?")
-        .get(input.taskId) as { seq: number } | null;
-      const seq = (seqRow?.seq ?? 0) + 1;
-      const event = parseTaskEvent({
-        v: EVENT_SCHEMA_VERSION,
-        seq,
-        ts: input.ts ?? this.now(),
-        type: input.type,
-        project: input.project,
-        taskId: input.taskId,
-        attempt: input.attempt ?? 0,
-        leaseEpoch: input.leaseEpoch ?? 0,
-        actor: input.actor,
-        reason: input.reason ?? "",
-        idempotencyKey: input.idempotencyKey,
-        causedBy: input.causedBy ?? null,
-        payload: input.payload,
-      });
+    const seqRow = this.db
+      .query("SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE task_id = ?")
+      .get(input.taskId) as { seq: number } | null;
+    const seq = (seqRow?.seq ?? 0) + 1;
+    const event = parseEvent({
+      v: EVENT_SCHEMA_VERSION,
+      seq,
+      ts: input.ts ?? this.now(),
+      type: input.type,
+      project: input.project,
+      taskId: input.taskId,
+      attempt: input.attempt ?? 0,
+      leaseEpoch: input.leaseEpoch ?? 0,
+      actor: input.actor,
+      reason: input.reason ?? "",
+      idempotencyKey: input.idempotencyKey,
+      causedBy: input.causedBy ?? null,
+      payload: input.payload,
+    });
 
-      const record = encodeTaskEvent(event);
-      const meta = this.meta();
-      const prevHash = meta.headHash.length > 0 ? meta.headHash : null;
-      const hash = eventHash(prevHash, record);
+    const record = encodeEvent(event);
+    const meta = this.meta();
+    const prevHash = meta.headHash.length > 0 ? meta.headHash : null;
+    const hash = eventHash(prevHash, record);
 
+    let next: TaskProjection | null = null;
+    if (isTaskEvent(event)) {
       const storedRow = this.db
         .query(`SELECT ${PROJECTION_COLUMNS} FROM tasks WHERE task_id = ?`)
         .get(event.taskId) as ProjectionRow | null;
       const current = storedRow === null ? null : projectionFromRow(storedRow);
-      const next = applyTaskEvent(current, event);
-
-      const inserted = this.db
-        .query(
-          "INSERT INTO events (task_id, seq, ts, type, project, attempt, lease_epoch, actor_kind, " +
-            "actor_id, reason, idempotency_key, payload, prev_hash, hash, record, caused_by) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(
-          event.taskId,
-          event.seq,
-          event.ts,
-          event.type,
-          event.project,
-          event.attempt,
-          event.leaseEpoch,
-          event.actor.kind,
-          event.actor.id,
-          event.reason,
-          event.idempotencyKey,
-          canonicalJson(event.payload),
-          prevHash,
-          hash,
-          record,
-          event.causedBy,
-        );
-      const offset = Number(inserted.lastInsertRowid);
-      this.saveProjection(projectionToRow(next, event.ts));
-      this.setMeta({
-        headOffset: offset,
-        headHash: hash,
-        eventCount: meta.eventCount + 1,
-      });
-      this.options.faults?.beforeCommit?.(event);
-      return { event, duplicate: false };
+      next = applyTaskEvent(current, event);
     }
+
+    const inserted = this.db
+      .query(
+        "INSERT INTO events (task_id, seq, ts, type, project, attempt, lease_epoch, actor_kind, " +
+          "actor_id, reason, idempotency_key, payload, prev_hash, hash, record, caused_by) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        event.taskId,
+        event.seq,
+        event.ts,
+        event.type,
+        event.project,
+        event.attempt,
+        event.leaseEpoch,
+        event.actor.kind,
+        event.actor.id,
+        event.reason,
+        event.idempotencyKey,
+        canonicalJson(event.payload),
+        prevHash,
+        hash,
+        record,
+        event.causedBy,
+      );
+    const offset = Number(inserted.lastInsertRowid);
+    if (next !== null) this.saveProjection(projectionToRow(next, event.ts));
+    this.setMeta({
+      headOffset: offset,
+      headHash: hash,
+      eventCount: meta.eventCount + 1,
+    });
+    this.options.faults?.beforeCommit?.(event);
+    return { event, duplicate: false, offset };
   }
 
   getProjection(taskId: string): TaskProjection | null {
@@ -508,7 +619,7 @@ export class EventStore {
     }));
   }
 
-  readEvents(filter: EventFilter = {}): TaskEvent[] {
+  readEvents(filter: EventFilter = {}): AnyEvent[] {
     this.assertOpen();
     const where: string[] = [];
     const params: (string | number)[] = [];
@@ -535,7 +646,7 @@ export class EventStore {
     return rows.map((row) => this.decodeRow(row));
   }
 
-  lastEventOf(taskId: string): TaskEvent | null {
+  lastEventOf(taskId: string): AnyEvent | null {
     this.assertOpen();
     const row = this.db
       .query("SELECT offset, record FROM events WHERE task_id = ? ORDER BY seq DESC LIMIT 1")
@@ -889,6 +1000,28 @@ export class EventStore {
     }));
   }
 
+  /** Merge-queue events in append order, optionally scoped to a project/item. */
+  readIntegrationEvents(filter: IntegrationEventFilter = {}): StoredIntegrationEvent[] {
+    this.assertOpen();
+    const rows = this.eventRows({
+      types: INTEGRATION_EVENT_TYPES,
+      ...(filter.project === undefined ? {} : { project: filter.project }),
+      ...(filter.afterOffset === undefined ? {} : { afterOffset: filter.afterOffset }),
+      ...(filter.limit === undefined ? {} : { limit: filter.limit }),
+      ...(filter.project === undefined || filter.itemId === undefined
+        ? {}
+        : { taskId: integrationTaskId(filter.project, filter.itemId) }),
+    });
+    const events: StoredIntegrationEvent[] = [];
+    for (const row of rows) {
+      const event = this.decodeRow(row);
+      if (!isIntegrationEvent(event)) continue;
+      if (filter.itemId !== undefined && event.payload.itemId !== filter.itemId) continue;
+      events.push({ offset: row.offset, event });
+    }
+    return events;
+  }
+
   /** Raw rows, including a null record for a pre-v2 store. Read-only. */
   rawEventRows(): RawEventRow[] {
     this.assertOpen();
@@ -1128,9 +1261,9 @@ export class EventStore {
           detail: "canonical record is missing",
         });
       } else {
-        let event: TaskEvent | null = null;
+        let event: AnyEvent | null = null;
         try {
-          event = decodeTaskEvent(row.record);
+          event = decodeEvent(row.record);
         } catch (error) {
           diagnosis.push({
             code: "unreadable_record",
@@ -1321,13 +1454,13 @@ export class EventStore {
     return (this.options.now ?? (() => new Date().toISOString()))();
   }
 
-  private decodeRow(row: { offset: number; record: string | null }): TaskEvent {
+  private decodeRow(row: { offset: number; record: string | null }): AnyEvent {
     if (row.record === null) {
       throw new StoreLayoutError(
         `event at offset ${row.offset} has no canonical record; reopen with a current build to migrate`,
       );
     }
-    return decodeTaskEvent(row.record);
+    return decodeEvent(row.record);
   }
 
   private eventRows(filter: StoredEventFilter): RawEventRow[] {
@@ -1520,7 +1653,7 @@ function attemptFromRow(row: AttemptRow): AttemptRecord {
   };
 }
 
-function columnMismatch(row: EventRow, event: TaskEvent): string | null {
+function columnMismatch(row: EventRow, event: AnyEvent): string | null {
   if (row.seq !== event.seq) return "seq";
   if (row.ts !== event.ts) return "ts";
   if (row.type !== event.type) return "type";
