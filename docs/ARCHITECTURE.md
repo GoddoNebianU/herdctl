@@ -51,8 +51,7 @@ Schema tables:
 | `attempts` | worktree, branch, base/head SHA, terminal outcome per attempt |
 
 Migrations are forward-only and each runs in a transaction; a failed migration
-leaves the database unchanged. The baseline schema is frozen for tests, and the
-current version drops the unused import tables.
+leaves the database unchanged. The baseline schema is frozen for tests.
 
 Event types cover the task lifecycle (`task.created` … `task.succeeded`),
 approvals (`approval.requested|granted|rejected|used|expired`), policy

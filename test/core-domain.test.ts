@@ -28,8 +28,8 @@ import {
   parseAgentReport,
   parseTaskEvent,
   type AgentReport,
+  type EventBase,
   type TaskEvent,
-  type TaskEventBase,
   type TaskEventPayloads,
   type TaskEventType,
   type TaskProjection,
@@ -54,7 +54,7 @@ class Log {
   add<T extends TaskEventType>(
     type: T,
     payload: TaskEventPayloads[T],
-    overrides: Partial<Omit<TaskEventBase, "type">> = {},
+    overrides: Partial<Omit<EventBase, "type">> = {},
   ): TaskEvent {
     const seq = this.next;
     this.next += 1;

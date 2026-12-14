@@ -9,8 +9,8 @@ import {
   APPROVAL_ACTIONS,
   type ApprovalPayload,
   type EventActor,
+  type EventBase,
   type TaskEvent,
-  type TaskEventBase,
   type VerificationManifestInput,
 } from "./events";
 import { assertReportMatchesLease, type AgentReport } from "./report";
@@ -69,7 +69,7 @@ function copy(projection: TaskProjection): TaskProjection {
   return { ...projection };
 }
 
-function applied(projection: TaskProjection, event: TaskEventBase): TaskProjection {
+function applied(projection: TaskProjection, event: EventBase): TaskProjection {
   const next = copy(projection);
   next.seq = event.seq;
   next.version += 1;

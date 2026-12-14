@@ -486,9 +486,6 @@ export type IntegrationEvent = {
 /** Every record the store accepts. Task events project; integration events do not. */
 export type AnyEvent = TaskEvent | IntegrationEvent;
 
-/** Backwards-compatible alias: the envelope of a task event. */
-export type TaskEventBase = EventBase;
-
 const EVENT_KEYS: Readonly<Record<string, true>> = {
   v: true,
   seq: true,
@@ -1260,6 +1257,6 @@ export function decodeEvent(text: string): AnyEvent {
   return parseEvent(value);
 }
 
-export function reportLeaseOf(event: TaskEventBase): LeaseRef {
+export function reportLeaseOf(event: EventBase): LeaseRef {
   return { taskId: event.taskId, attempt: event.attempt, leaseEpoch: event.leaseEpoch };
 }
