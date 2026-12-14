@@ -205,7 +205,8 @@ relying on someone remembering to run `reap`.
 | `task` | Plan readiness plus `run`, `verify`, `report`, `mark`, `logs`, `status`. |
 | `up`, `down` | Start/stop the experimental v2 daemon (Unix-socket JSON-RPC). |
 | `run` | Experimental v2 embedded host for one plan; no socket. |
-| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. |
+| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. `--invariants` fail-closed checks the event store: schema, SQLite integrity, hash chain, head/sequence, replay projection, idempotency keys and orphaned references. |
+| `stats` | Event counts by type/project/task, append rate, database/WAL/log sizes, retention policy and projection drift. `--apply-caps` bounds external logs; events are never deleted. |
 
 `HERD_ENGINE=v2` makes `task list`, `status`, `show`, `next` and `logs` read
 task projections from the daemon started by `herdctl up`. v1 remains the

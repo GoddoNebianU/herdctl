@@ -14,6 +14,15 @@ import { numberFlag, parseArgs, stringFlag } from "./args";
 import { callOnce } from "../packages/daemon/src/index";
 import { compareEngines, engineComparisonText, engineFromEnv } from "./engine";
 import { runPlanV2 } from "./engine-v2";
+import {
+  DEFAULT_MAX_LOG_BYTES,
+  defaultLogDirs,
+  defaultStorePath,
+  enforceLogCaps,
+  formatDoctorInvariants,
+} from "./observability";
+import { collectStats, formatStatsReport } from "./stats";
+import { inspectStore, openStore } from "../packages/store/src/index";
 import { HerdError } from "./errors";
 import {
   cliInvocation,
@@ -130,7 +139,8 @@ Commands:
   run [--file PATH]       v2 embedded host for one plan (no socket)
   plan validate|graph     Validate a task plan or print its dependency graph
   task next|run|...       Dispatch readiness and the P1 plan runner
-  doctor                  Check tmux/omp/bun and count agents
+  doctor                  Check tmux/omp/bun; --invariants checks the event store
+  stats                   Event counts, append rate, database/log sizes, drift
 
 Agent selectors: session name, session:window, pane id (%12), window name,
 directory basename, or a substring of the task title. No selector = all
@@ -224,13 +234,18 @@ killing them would close unrelated agents.
 Ephemeral workers started with \`spawn --ephemeral\` exit on their own after the
 final turn; reap is for older, manual, or non-orchestrated sessions.`;
 
-const DOCTOR_HELP = `Usage: herdctl doctor [--json] [--compare]
+const DOCTOR_HELP = `Usage: herdctl doctor [--json] [--compare | --invariants [--store PATH]]
 
 Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.
 Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.
 
-  --compare  Print v1/v2 engine readiness and the active HERD_ENGINE selection
-             without touching state. v1 is the default; v2 is experimental.
+  --compare     Print v1/v2 engine readiness and the active HERD_ENGINE selection
+                without touching state. v1 is the default; v2 is experimental.
+  --invariants  Check the event store: schema, SQLite integrity, hash chain,
+                head/sequence agreement, replay projection, idempotency keys and
+                orphaned references. Fails closed with exit 2 and a diagnosis.
+  --store PATH  Store file for --invariants (default: $HERD_STORE or
+                <state root>/herd.db)
 
 Environment: HERD_ENGINE=v1 (default) | v2 (daemon + read commands).`;
 
@@ -260,6 +275,22 @@ Run the v2 embedded foreground host for one plan, with no socket. WP-3 registers
 the plan in the v2 store and reports that scheduling is not implemented yet
 (exit 3). --dry-run validates and reports without creating or registering
 anything. For the v1 runner, use \`herdctl task run\` with HERD_ENGINE unset.`;
+
+const STATS_HELP = `Usage: herdctl stats [--store PATH] [--json] [--apply-caps]
+       [--max-log-bytes N]
+
+Reports event counts by type, project and task; append rate; database, WAL and
+log sizes; retention policy; and whether the stored projection matches replay.
+
+  --store PATH        Store file (default: $HERD_STORE or <state root>/herd.db)
+  --json              Machine-readable report
+  --apply-caps        Enforce the per-file log cap below the state root. Only
+                      external logs/evidence are rewritten; events are never
+                      deleted.
+  --max-log-bytes N   Per-file cap (default: 10485760).
+
+Retention: events forever; logs 90 days; worktrees 30 days; artifacts while
+referenced. Caps are size-only and always keep the tail of a log.`;
 
 const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
        [--message TEXT] [--dry-run] [--json] [--no-push] [--force]
@@ -2065,10 +2096,30 @@ function cmdDoctor(argv: string[]): void {
   const parsed = parseArgs(argv, {
     json: { type: "bool" },
     compare: { type: "bool" },
+    invariants: { type: "bool" },
+    store: { type: "value" },
     help: { type: "bool", alias: "h" },
   });
   if (parsed.flags.help) {
     console.log(DOCTOR_HELP);
+    return;
+  }
+
+  if (parsed.flags.invariants) {
+    const path = resolve(stringFlag(parsed.flags, "store") ?? defaultStorePath());
+    const report = inspectStore(path);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorInvariants(report));
+    }
+    if (!report.ok) {
+      const failed = report.invariants.filter((entry) => !entry.ok).map((entry) => entry.name);
+      throw new HerdError(
+        `store invariant check failed (${failed.join(", ")}) at ${path}`,
+        2,
+      );
+    }
     return;
   }
 
@@ -2273,6 +2324,48 @@ async function cmdRun(argv: string[]): Promise<void> {
   process.exitCode = summary.exitCode;
 }
 
+function cmdStats(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    store: { type: "value" },
+    "apply-caps": { type: "bool" },
+    "max-log-bytes": { type: "value" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(STATS_HELP);
+    return;
+  }
+
+  const path = resolve(stringFlag(parsed.flags, "store") ?? defaultStorePath());
+  if (!existsSync(path)) {
+    throw new HerdError(`no event store at ${path}; pass --store PATH`, 2);
+  }
+  const maxLogBytes = numberFlag(parsed.flags, "max-log-bytes", DEFAULT_MAX_LOG_BYTES);
+  const logDirs = defaultLogDirs();
+
+  const store = openStore(path, { verifyChain: false, verifyProjection: false });
+  try {
+    const capReport = parsed.flags["apply-caps"]
+      ? enforceLogCaps({ dirs: logDirs, maxBytes: maxLogBytes })
+      : null;
+    const report = collectStats({
+      store,
+      path,
+      logDirs,
+      maxLogBytes,
+      capReport,
+    });
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(formatStatsReport(report));
+  } finally {
+    store.close();
+  }
+}
+
 async function main(argv: string[]): Promise<void> {
   const command = argv[0];
   const rest = argv.slice(1);
@@ -2350,6 +2443,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "doctor":
       cmdDoctor(rest);
+      return;
+    case "stats":
+      cmdStats(rest);
       return;
     default:
       throw new HerdError(`unknown command "${command}"; run herdctl help`);

@@ -188,6 +188,92 @@ export interface EventFilter {
   limit?: number;
 }
 
+/** An event together with its global, append-only log offset. */
+export interface StoredEvent {
+  offset: number;
+  event: TaskEvent;
+}
+
+export interface StoredEventFilter {
+  /** Exclusive lower bound: only offsets strictly greater than this are read. */
+  afterOffset?: number;
+  /** Inclusive upper bound: offsets at or below this are read. */
+  throughOffset?: number;
+  limit?: number;
+  project?: string;
+  taskId?: string;
+  /** Empty or omitted means no type restriction. */
+  types?: readonly TaskEventType[];
+}
+
+export interface RawEventRow {
+  offset: number;
+  /** Canonical JSON record, or null for a row written before schema v2. */
+  record: string | null;
+  /** The envelope column, usable even when `record` is unreadable. */
+  taskId: string;
+}
+
+export interface EventTypeCountRow {
+  type: string;
+  count: number;
+}
+
+export interface TaskEventCountRow {
+  taskId: string;
+  project: string;
+  events: number;
+  firstOffset: number;
+  lastOffset: number;
+  firstTs: string;
+  lastTs: string;
+}
+
+export interface ProjectEventCountRow {
+  project: string;
+  events: number;
+  tasks: number;
+}
+
+export interface EventSpan {
+  events: number;
+  firstOffset: number | null;
+  lastOffset: number | null;
+  firstTs: string | null;
+  lastTs: string | null;
+}
+
+export interface SchemaInfo {
+  schemaVersion: number;
+  supportedVersion: number;
+  userVersion: number;
+  migrations: { version: number; appliedAt: string; description: string }[];
+}
+
+export interface IdempotencyDuplicate {
+  key: string;
+  count: number;
+  firstOffset: number;
+  lastOffset: number;
+}
+
+export interface ReferenceIssue {
+  code: "diagnostic_orphan_task" | "legacy_node_orphan_task";
+  id: number;
+  taskId: string;
+  detail: string;
+}
+
+export interface LegacyEvidenceRef {
+  taskId: string;
+  evidenceDir: string;
+}
+
+export interface Head {
+  offset: number;
+  hash: string;
+}
+
 const PROJECTION_COLUMNS =
   "task_id, project, node_id, state, attempt, lease_epoch, seq, version, spec_hash, priority, " +
   "worker_id, evidence, approval, failure, last_report, updated_at";
@@ -331,7 +417,7 @@ export class EventStore {
     const limit = filter.limit === undefined ? "" : " LIMIT ?";
     if (filter.limit !== undefined) params.push(filter.limit);
     const sql =
-      "SELECT offset, record FROM events" +
+      "SELECT offset, record, task_id AS taskId FROM events" +
       (where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "") +
       " ORDER BY offset" +
       limit;
@@ -351,6 +437,193 @@ export class EventStore {
     this.assertOpen();
     const row = this.db.query("SELECT COUNT(*) AS count FROM events").get() as { count: number };
     return row.count;
+  }
+
+  /** Events with their offsets; offsets are read in ascending append order. */
+  readStoredEvents(filter: StoredEventFilter = {}): StoredEvent[] {
+    this.assertOpen();
+    return this.eventRows(filter).map((row) => ({
+      offset: row.offset,
+      event: this.decodeRow(row),
+    }));
+  }
+
+  /** Raw rows, including a null record for a pre-v2 store. Read-only. */
+  rawEventRows(): RawEventRow[] {
+    this.assertOpen();
+    return this.db
+      .query("SELECT offset, record, task_id AS taskId FROM events ORDER BY offset")
+      .all() as RawEventRow[];
+  }
+
+  headOffset(): number {
+    this.assertOpen();
+    return this.meta().headOffset;
+  }
+
+  head(): Head {
+    this.assertOpen();
+    const meta = this.meta();
+    return { offset: meta.headOffset, hash: meta.headHash };
+  }
+
+  eventTypeCounts(): EventTypeCountRow[] {
+    this.assertOpen();
+    return this.db
+      .query("SELECT type, COUNT(*) AS count FROM events GROUP BY type ORDER BY type")
+      .all() as EventTypeCountRow[];
+  }
+
+  taskEventCounts(): TaskEventCountRow[] {
+    this.assertOpen();
+    return this.db
+      .query(
+        "SELECT task_id AS taskId, project, COUNT(*) AS events, MIN(offset) AS firstOffset, " +
+          "MAX(offset) AS lastOffset, MIN(ts) AS firstTs, MAX(ts) AS lastTs " +
+          "FROM events GROUP BY task_id, project ORDER BY task_id",
+      )
+      .all() as TaskEventCountRow[];
+  }
+
+  projectEventCounts(): ProjectEventCountRow[] {
+    this.assertOpen();
+    return this.db
+      .query(
+        "SELECT project, COUNT(*) AS events, COUNT(DISTINCT task_id) AS tasks " +
+          "FROM events GROUP BY project ORDER BY project",
+      )
+      .all() as ProjectEventCountRow[];
+  }
+
+  eventSpan(): EventSpan {
+    this.assertOpen();
+    const count = this.eventCount();
+    const first = this.db
+      .query("SELECT offset, ts FROM events ORDER BY offset LIMIT 1")
+      .get() as { offset: number; ts: string } | null;
+    const last = this.db
+      .query("SELECT offset, ts FROM events ORDER BY offset DESC LIMIT 1")
+      .get() as { offset: number; ts: string } | null;
+    return {
+      events: count,
+      firstOffset: first?.offset ?? null,
+      lastOffset: last?.offset ?? null,
+      firstTs: first?.ts ?? null,
+      lastTs: last?.ts ?? null,
+    };
+  }
+
+  schemaInfo(): SchemaInfo {
+    this.assertOpen();
+    const userVersionRow = this.db.query("PRAGMA user_version").get() as {
+      user_version: number;
+    } | null;
+    const migrations = this.db
+      .query(
+        "SELECT version, applied_at AS appliedAt, description FROM schema_migrations ORDER BY version",
+      )
+      .all() as { version: number; appliedAt: string; description: string }[];
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      supportedVersion: SCHEMA_VERSION,
+      userVersion: userVersionRow?.user_version ?? 0,
+      migrations,
+    };
+  }
+
+  /** SQLite's own page-level integrity check; empty when healthy. */
+  integrityCheck(): string[] {
+    this.assertOpen();
+    const rows = this.db.query("PRAGMA integrity_check").all() as Record<string, unknown>[];
+    const values = rows.flatMap((row) => Object.values(row).map((value) => String(value)));
+    if (values.length === 1 && values[0] === "ok") return [];
+    return values.length === 0 ? ["integrity_check returned no rows"] : values;
+  }
+
+  /** Whether the log still enforces one event per idempotency key. */
+  hasIdempotencyUniqueIndex(): boolean {
+    this.assertOpen();
+    const indexes = this.db.query("PRAGMA index_list(events)").all() as {
+      name: string;
+      unique: number;
+    }[];
+    for (const index of indexes) {
+      if (index.unique !== 1) continue;
+      const quoted = index.name.replace(/'/g, "''");
+      const columns = this.db.query(`PRAGMA index_info('${quoted}')`).all() as {
+        name: string | null;
+      }[];
+      if (columns.some((column) => column.name === "idempotency_key")) return true;
+    }
+    return false;
+  }
+
+  duplicateIdempotencyKeys(): IdempotencyDuplicate[] {
+    this.assertOpen();
+    return this.db
+      .query(
+        "SELECT idempotency_key AS key, COUNT(*) AS count, MIN(offset) AS firstOffset, " +
+          "MAX(offset) AS lastOffset FROM events GROUP BY idempotency_key " +
+          "HAVING COUNT(*) > 1 ORDER BY key",
+      )
+      .all() as IdempotencyDuplicate[];
+  }
+
+  emptyIdempotencyKeys(): number {
+    this.assertOpen();
+    const row = this.db
+      .query("SELECT COUNT(*) AS count FROM events WHERE idempotency_key = ''")
+      .get() as { count: number };
+    return row.count;
+  }
+
+  /** Diagnostics and legacy rows that point at a task the log never saw. */
+  referenceIssues(): ReferenceIssue[] {
+    this.assertOpen();
+    const issues: ReferenceIssue[] = [];
+    const orphanDiagnostics = this.db
+      .query(
+        "SELECT d.id, d.task_id AS taskId FROM diagnostics d WHERE d.task_id IS NOT NULL " +
+          "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = d.task_id) " +
+          "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = d.task_id) " +
+          "ORDER BY d.id",
+      )
+      .all() as { id: number; taskId: string }[];
+    for (const row of orphanDiagnostics) {
+      issues.push({
+        code: "diagnostic_orphan_task",
+        id: row.id,
+        taskId: row.taskId,
+        detail: `diagnostic ${row.id} references task "${row.taskId}" with no event or projection`,
+      });
+    }
+    const orphanLegacy = this.db
+      .query(
+        "SELECT l.task_id AS taskId FROM legacy_nodes l " +
+          "WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = l.task_id) " +
+          "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = l.task_id) " +
+          "ORDER BY l.task_id",
+      )
+      .all() as { taskId: string }[];
+    for (const row of orphanLegacy) {
+      issues.push({
+        code: "legacy_node_orphan_task",
+        id: 0,
+        taskId: row.taskId,
+        detail: `legacy node "${row.taskId}" has no event or projection`,
+      });
+    }
+    return issues;
+  }
+
+  legacyEvidenceDirs(): LegacyEvidenceRef[] {
+    this.assertOpen();
+    return this.db
+      .query(
+        "SELECT task_id AS taskId, evidence_dir AS evidenceDir FROM legacy_nodes " +
+          "WHERE evidence_dir IS NOT NULL AND evidence_dir <> '' ORDER BY task_id",
+      )
+      .all() as LegacyEvidenceRef[];
   }
 
   /** Serialised projection. Two snapshots are equal iff their bytes are equal. */
@@ -614,6 +887,39 @@ export class EventStore {
       );
     }
     return decodeTaskEvent(row.record);
+  }
+
+  private eventRows(filter: StoredEventFilter): RawEventRow[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.afterOffset !== undefined) {
+      where.push("offset > ?");
+      params.push(filter.afterOffset);
+    }
+    if (filter.throughOffset !== undefined) {
+      where.push("offset <= ?");
+      params.push(filter.throughOffset);
+    }
+    if (filter.taskId !== undefined) {
+      where.push("task_id = ?");
+      params.push(filter.taskId);
+    }
+    if (filter.project !== undefined) {
+      where.push("project = ?");
+      params.push(filter.project);
+    }
+    if (filter.types !== undefined && filter.types.length > 0) {
+      where.push(`type IN (${filter.types.map(() => "?").join(", ")})`);
+      params.push(...filter.types);
+    }
+    const limit = filter.limit === undefined ? "" : " LIMIT ?";
+    if (filter.limit !== undefined) params.push(filter.limit);
+    const sql =
+      "SELECT offset, record, task_id AS taskId FROM events" +
+      (where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "") +
+      " ORDER BY offset" +
+      limit;
+    return this.db.query(sql).all(...params) as RawEventRow[];
   }
 
   private readRow(taskId: string): ProjectionRow | null {
