@@ -227,7 +227,8 @@ function readApproval(value: unknown, label: string): ApprovalPayload {
 
 function readCheck(value: unknown, label: string): VerificationCheck {
   const raw = readObject(value, label);
-  const name = raw.name === undefined ? null : readString(raw.name, `${label}.name`);
+  const name =
+    raw.name === undefined || raw.name === null ? null : readString(raw.name, `${label}.name`);
   const evidenceHash =
     raw.evidenceHash === undefined || raw.evidenceHash === null
       ? null

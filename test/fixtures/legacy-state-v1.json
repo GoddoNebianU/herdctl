@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "project": "legacy demo",
+  "planFile": "legacy-plan.json",
+  "planHash": "9f2c6d1b7e4a8c0d3f5b2a1e6c9d8b7a5e4f3d2c1b0a9f8e7d6c5b4a3f2e1d0c",
+  "createdAt": "2026-12-01T10:00:00.000Z",
+  "updatedAt": "2026-12-02T12:00:00.000Z",
+  "nodes": {
+    "": {
+      "status": "pending",
+      "attempts": 0,
+      "startedAt": null,
+      "endedAt": null,
+      "checks": [],
+      "evidenceDir": null,
+      "lastError": null,
+      "worktree": null,
+      "branch": null,
+      "commit": null,
+      "session": null
+    },
+    "alpha": {
+      "status": "done",
+      "attempts": 2,
+      "startedAt": "2026-12-01T10:05:00.000Z",
+      "endedAt": "2026-12-01T10:20:00.000Z",
+      "checks": [
+        {
+          "name": "unit",
+          "run": "bun test test/plan.test.ts",
+          "exitCode": 0,
+          "startedAt": "2026-12-01T10:15:00.000Z",
+          "durationMs": 1200,
+          "log": "runs/legacy-demo/alpha/2/unit.log"
+        },
+        {
+          "name": null,
+          "run": "bun run build",
+          "exitCode": 1,
+          "startedAt": "2026-12-01T10:16:00.000Z",
+          "durationMs": 3000,
+          "log": null
+        }
+      ],
+      "evidenceDir": "runs/legacy-demo/alpha/2",
+      "lastError": null,
+      "worktree": "/tmp/herdctl-wt/alpha",
+      "branch": "herd/alpha",
+      "commit": "abc1234",
+      "session": "herd-alpha"
+    },
+    "beta": {
+      "status": "failed",
+      "attempts": 1,
+      "startedAt": "2026-12-01T10:30:00.000Z",
+      "endedAt": "2026-12-01T10:45:00.000Z",
+      "checks": [{ "run": "true" }],
+      "evidenceDir": "runs/legacy-demo/beta/1",
+      "lastError": "check \"unit\" exited 1",
+      "worktree": "/tmp/herdctl-wt/beta",
+      "branch": "herd/beta",
+      "commit": null,
+      "session": "herd-beta"
+    },
+    "gamma": {
+      "status": "pending",
+      "attempts": 0,
+      "startedAt": null,
+      "endedAt": null,
+      "checks": [],
+      "evidenceDir": null,
+      "lastError": null,
+      "worktree": null,
+      "branch": null,
+      "commit": null,
+      "session": null
+    },
+    "delta": {
+      "status": "blocked",
+      "attempts": 1,
+      "startedAt": "2026-12-01T11:10:00.000Z",
+      "endedAt": "2026-12-01T11:30:00.000Z",
+      "checks": [
+        {
+          "name": "unit",
+          "run": "bun test",
+          "exitCode": 0,
+          "startedAt": "2026-12-01T11:20:00.000Z",
+          "durationMs": 900,
+          "log": null
+        }
+      ],
+      "evidenceDir": "runs/legacy-demo/delta/1",
+      "lastError": "gate human_approve requires an independent verifier or human; use task mark",
+      "worktree": "/tmp/herdctl-wt/delta",
+      "branch": "herd/delta",
+      "commit": "def5678",
+      "session": "herd-delta"
+    },
+    "epsilon": {
+      "status": "running",
+      "attempts": 1,
+      "startedAt": "2026-12-02T09:00:00.000Z",
+      "endedAt": null,
+      "checks": [],
+      "evidenceDir": "runs/legacy-demo/epsilon/1",
+      "lastError": null,
+      "worktree": "/tmp/herdctl-wt/epsilon",
+      "branch": "herd/epsilon",
+      "commit": null,
+      "session": "herd-epsilon"
+    },
+    "zeta": {
+      "status": "skipped",
+      "attempts": 0,
+      "startedAt": null,
+      "endedAt": "2026-12-02T10:00:00.000Z",
+      "checks": [],
+      "evidenceDir": null,
+      "lastError": null,
+      "worktree": null,
+      "branch": null,
+      "commit": null,
+      "session": null
+    },
+    "broken": { "status": 7 },
+    "ghost": null
+  }
+}

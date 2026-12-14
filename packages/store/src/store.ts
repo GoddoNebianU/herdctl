@@ -1,0 +1,782 @@
+import { Database } from "bun:sqlite";
+import {
+  EVENT_SCHEMA_VERSION,
+  applyTaskEvent,
+  canonicalJson,
+  decodeTaskEvent,
+  encodeTaskEvent,
+  parseTaskEvent,
+  type EventActor,
+  type TaskEvent,
+  type TaskEventPayloads,
+  type TaskEventType,
+  type TaskProjection,
+} from "../../core/src/index";
+import {
+  StoreClosedError,
+  StoreIntegrityError,
+  StoreLayoutError,
+  StoreVersionError,
+  type StoreDiagnosis,
+} from "./errors";
+import { eventHash } from "./hash";
+import {
+  readProjectionRows,
+  expectedProjectionRows,
+  compareProjections,
+  projectionFromRow,
+  projectionToRow,
+  serializeRows,
+  type ProjectionEntry,
+  type ProjectionRow,
+} from "./projection";
+import {
+  SCHEMA_VERSION,
+  applyMigrations,
+  hasTable,
+  listUserTables,
+  readSchemaVersion,
+  type V1EventRow,
+} from "./schema";
+
+/** A v2 event row: the frozen v1 columns plus the canonical record. */
+interface EventRow extends V1EventRow {
+  record: string | null;
+  caused_by: number | null;
+}
+
+export interface ChainVerification {
+  ok: boolean;
+  eventCount: number;
+  head: { offset: number; hash: string };
+  diagnosis: StoreDiagnosis[];
+}
+
+export interface AppendEventInput<T extends TaskEventType = TaskEventType> {
+  type: T;
+  project: string;
+  /** `<project>/<node>`. */
+  taskId: string;
+  attempt?: number;
+  leaseEpoch?: number;
+  actor: EventActor;
+  reason?: string;
+  /** Derived by the command that caused the event; unique across the log. */
+  idempotencyKey: string;
+  causedBy?: number | null;
+  ts?: string;
+  payload: TaskEventPayloads[T];
+}
+
+export interface AppendResult {
+  event: TaskEvent;
+  /** True when the idempotency key was already present: no event was written. */
+  duplicate: boolean;
+}
+
+export interface StoreFaults {
+  /**
+   * Test-only seam: runs synchronously inside the append transaction, after
+   * the event row is written and before commit. Throwing (or SIGKILLing the
+   * process) must leave no event behind.
+   */
+  beforeCommit?: (event: TaskEvent) => void;
+}
+
+export interface OpenStoreOptions {
+  verifyChain?: boolean;
+  verifyProjection?: boolean;
+  now?: () => string;
+  faults?: StoreFaults;
+}
+
+export interface StoreStats {
+  schemaVersion: number;
+  events: number;
+  tasks: number;
+  bytes: number;
+  headOffset: number;
+  headHash: string;
+}
+
+export interface DiagnosticInput {
+  project: string;
+  nodeId?: string | null;
+  taskId?: string | null;
+  code: string;
+  message: string;
+  detail?: string | null;
+  ts?: string;
+}
+
+export interface ImportRecordInput {
+  project: string;
+  sourcePath?: string | null;
+  sourceHash: string;
+  planFile?: string | null;
+  planHash?: string | null;
+  createdAt?: string | null;
+  importedAt: string;
+  nodeCount: number;
+  diagnosticCount: number;
+}
+
+export interface LegacyNodeRecord {
+  taskId: string;
+  project: string;
+  status: string;
+  attempts: number;
+  startedAt: string | null;
+  endedAt: string | null;
+  evidenceDir: string | null;
+  lastError: string | null;
+  worktree: string | null;
+  branch: string | null;
+  commit: string | null;
+  session: string | null;
+  checks: unknown;
+  nodeJson: string;
+  importedAt: string;
+}
+
+export interface ImportRecordRow {
+  id: number;
+  project: string;
+  source_path: string | null;
+  source_hash: string;
+  plan_file: string | null;
+  plan_hash: string | null;
+  created_at: string | null;
+  imported_at: string;
+  node_count: number;
+  diagnostic_count: number;
+}
+
+export interface DiagnosticRow {
+  id: number;
+  project: string | null;
+  node_id: string | null;
+  task_id: string | null;
+  code: string;
+  message: string;
+  detail: string | null;
+  created_at: string;
+}
+
+export interface LegacyNodeRow {
+  task_id: string;
+  project: string;
+  status: string;
+  attempts: number;
+  started_at: string | null;
+  ended_at: string | null;
+  evidence_dir: string | null;
+  last_error: string | null;
+  worktree: string | null;
+  branch: string | null;
+  commit_sha: string | null;
+  session: string | null;
+  checks: string;
+  node_json: string;
+  imported_at: string;
+}
+
+export interface EventFilter {
+  taskId?: string;
+  project?: string;
+  afterOffset?: number;
+  limit?: number;
+}
+
+const PROJECTION_COLUMNS =
+  "task_id, project, node_id, state, attempt, lease_epoch, seq, version, spec_hash, priority, " +
+  "worker_id, evidence, approval, failure, last_report, updated_at";
+
+export class EventStore {
+  private closed = false;
+
+  constructor(
+    private readonly db: Database,
+    readonly path: string,
+    private readonly options: OpenStoreOptions,
+  ) {}
+
+  get schemaVersion(): number {
+    return SCHEMA_VERSION;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new StoreClosedError();
+  }
+
+  appendEvent<T extends TaskEventType>(input: AppendEventInput<T>): AppendResult {
+    this.assertOpen();
+    const run = this.db.transaction((): AppendResult => {
+      const existing = this.db
+        .query("SELECT offset, record FROM events WHERE idempotency_key = ?")
+        .get(input.idempotencyKey) as { offset: number; record: string | null } | null;
+      if (existing !== null) {
+        if (existing.record === null) {
+          throw new StoreLayoutError(
+            `event at offset ${existing.offset} has no canonical record; reopen with a current build to migrate`,
+          );
+        }
+        return { event: decodeTaskEvent(existing.record), duplicate: true };
+      }
+
+      const seqRow = this.db
+        .query("SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE task_id = ?")
+        .get(input.taskId) as { seq: number } | null;
+      const seq = (seqRow?.seq ?? 0) + 1;
+      const event = parseTaskEvent({
+        v: EVENT_SCHEMA_VERSION,
+        seq,
+        ts: input.ts ?? this.now(),
+        type: input.type,
+        project: input.project,
+        taskId: input.taskId,
+        attempt: input.attempt ?? 0,
+        leaseEpoch: input.leaseEpoch ?? 0,
+        actor: input.actor,
+        reason: input.reason ?? "",
+        idempotencyKey: input.idempotencyKey,
+        causedBy: input.causedBy ?? null,
+        payload: input.payload,
+      });
+
+      const record = encodeTaskEvent(event);
+      const meta = this.meta();
+      const prevHash = meta.headHash.length > 0 ? meta.headHash : null;
+      const hash = eventHash(prevHash, record);
+
+      const storedRow = this.db
+        .query(`SELECT ${PROJECTION_COLUMNS} FROM tasks WHERE task_id = ?`)
+        .get(event.taskId) as ProjectionRow | null;
+      const current = storedRow === null ? null : projectionFromRow(storedRow);
+      const next = applyTaskEvent(current, event);
+
+      const inserted = this.db
+        .query(
+          "INSERT INTO events (task_id, seq, ts, type, project, attempt, lease_epoch, actor_kind, " +
+            "actor_id, reason, idempotency_key, payload, prev_hash, hash, record, caused_by) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          event.taskId,
+          event.seq,
+          event.ts,
+          event.type,
+          event.project,
+          event.attempt,
+          event.leaseEpoch,
+          event.actor.kind,
+          event.actor.id,
+          event.reason,
+          event.idempotencyKey,
+          canonicalJson(event.payload),
+          prevHash,
+          hash,
+          record,
+          event.causedBy,
+        );
+      const offset = Number(inserted.lastInsertRowid);
+      this.saveProjection(projectionToRow(next, event.ts));
+      this.setMeta({
+        headOffset: offset,
+        headHash: hash,
+        eventCount: meta.eventCount + 1,
+      });
+      this.options.faults?.beforeCommit?.(event);
+      return { event, duplicate: false };
+    });
+    return run.immediate();
+  }
+
+  getProjection(taskId: string): TaskProjection | null {
+    this.assertOpen();
+    const row = this.readRow(taskId);
+    return row === null ? null : projectionFromRow(row);
+  }
+
+  getProjectionEntry(taskId: string): ProjectionEntry | null {
+    this.assertOpen();
+    const row = this.readRow(taskId);
+    return row === null ? null : { projection: projectionFromRow(row), updatedAt: row.updated_at };
+  }
+
+  listProjectionEntries(): ProjectionEntry[] {
+    this.assertOpen();
+    return readProjectionRows(this.db).map((row) => ({
+      projection: projectionFromRow(row),
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  readEvents(filter: EventFilter = {}): TaskEvent[] {
+    this.assertOpen();
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.taskId !== undefined) {
+      where.push("task_id = ?");
+      params.push(filter.taskId);
+    }
+    if (filter.project !== undefined) {
+      where.push("project = ?");
+      params.push(filter.project);
+    }
+    if (filter.afterOffset !== undefined) {
+      where.push("offset > ?");
+      params.push(filter.afterOffset);
+    }
+    const limit = filter.limit === undefined ? "" : " LIMIT ?";
+    if (filter.limit !== undefined) params.push(filter.limit);
+    const sql =
+      "SELECT offset, record FROM events" +
+      (where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "") +
+      " ORDER BY offset" +
+      limit;
+    const rows = this.db.query(sql).all(...params) as { offset: number; record: string | null }[];
+    return rows.map((row) => this.decodeRow(row));
+  }
+
+  lastEventOf(taskId: string): TaskEvent | null {
+    this.assertOpen();
+    const row = this.db
+      .query("SELECT offset, record FROM events WHERE task_id = ? ORDER BY seq DESC LIMIT 1")
+      .get(taskId) as { offset: number; record: string | null } | null;
+    return row === null ? null : this.decodeRow(row);
+  }
+
+  eventCount(): number {
+    this.assertOpen();
+    const row = this.db.query("SELECT COUNT(*) AS count FROM events").get() as { count: number };
+    return row.count;
+  }
+
+  /** Serialised projection. Two snapshots are equal iff their bytes are equal. */
+  projectionDump(): string {
+    this.assertOpen();
+    return serializeRows(readProjectionRows(this.db));
+  }
+
+  /**
+   * Rebuild the projection from zero inside one transaction. The old
+   * projection survives any failure: replay either commits completely or not
+   * at all.
+   */
+  rebuildProjection(): number {
+    this.assertOpen();
+    const run = this.db.transaction((): number => {
+      const expected = expectedProjectionRows(this.db);
+      this.db.run("DELETE FROM tasks");
+      for (const row of expected.values()) this.saveProjection(row);
+      return expected.size;
+    });
+    return run.immediate();
+  }
+
+  verifyChain(): ChainVerification {
+    this.assertOpen();
+    const rows = this.db.query("SELECT * FROM events ORDER BY offset").all() as EventRow[];
+    const diagnosis: StoreDiagnosis[] = [];
+    const lastSeq = new Map<string, number>();
+    let prevHash: string | null = null;
+
+    for (const row of rows) {
+      const expectedSeq = (lastSeq.get(row.task_id) ?? 0) + 1;
+      if (row.seq !== expectedSeq) {
+        diagnosis.push({
+          code: row.seq > expectedSeq ? "seq_gap" : "seq_out_of_order",
+          offset: row.offset,
+          taskId: row.task_id,
+          seq: row.seq,
+          detail: `expected seq ${expectedSeq}`,
+        });
+      }
+      lastSeq.set(row.task_id, row.seq);
+
+      if ((row.prev_hash ?? null) !== prevHash) {
+        diagnosis.push({
+          code: "prev_hash_mismatch",
+          offset: row.offset,
+          taskId: row.task_id,
+          seq: row.seq,
+          detail: "does not link to the previous stored hash",
+        });
+      }
+
+      if (row.record === null) {
+        diagnosis.push({
+          code: "unreadable_record",
+          offset: row.offset,
+          taskId: row.task_id,
+          seq: row.seq,
+          detail: "canonical record is missing",
+        });
+      } else {
+        let event: TaskEvent | null = null;
+        try {
+          event = decodeTaskEvent(row.record);
+        } catch (error) {
+          diagnosis.push({
+            code: "unreadable_record",
+            offset: row.offset,
+            taskId: row.task_id,
+            seq: row.seq,
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (event !== null) {
+          const mismatch = columnMismatch(row, event);
+          if (mismatch !== null) {
+            diagnosis.push({
+              code: "column_mismatch",
+              offset: row.offset,
+              taskId: row.task_id,
+              seq: row.seq,
+              detail: `column "${mismatch}" disagrees with the canonical record`,
+            });
+          }
+        }
+        if (row.hash !== eventHash(prevHash, row.record)) {
+          diagnosis.push({
+            code: "hash_mismatch",
+            offset: row.offset,
+            taskId: row.task_id,
+            seq: row.seq,
+            detail: "stored hash does not commit to the previous hash and record",
+          });
+        }
+      }
+      prevHash = row.hash;
+    }
+
+    const meta = this.meta();
+    const last = rows.length === 0 ? null : rows[rows.length - 1];
+    const actualOffset = last?.offset ?? 0;
+    const actualHash = last?.hash ?? "";
+    if (rows.length !== meta.eventCount) {
+      diagnosis.push({
+        code: "event_count_mismatch",
+        detail: `${rows.length} rows stored, meta records ${meta.eventCount}`,
+      });
+    }
+    if (actualOffset !== meta.headOffset || actualHash !== meta.headHash) {
+      diagnosis.push({
+        code: "head_mismatch",
+        detail:
+          `log ends at offset ${actualOffset} (${actualHash || "no hash"}), ` +
+          `meta head is offset ${meta.headOffset} (${meta.headHash || "no hash"}); ` +
+          "events may have been truncated from the tail",
+      });
+    }
+
+    return {
+      ok: diagnosis.length === 0,
+      eventCount: rows.length,
+      head: { offset: actualOffset, hash: actualHash },
+      diagnosis,
+    };
+  }
+
+  /** Replay in memory and compare with the stored projection. Read-only. */
+  verifyProjection(): StoreDiagnosis[] {
+    this.assertOpen();
+    return compareProjections(readProjectionRows(this.db), expectedProjectionRows(this.db));
+  }
+
+  stats(): StoreStats {
+    this.assertOpen();
+    const events = this.eventCount();
+    const tasks = this.db.query("SELECT COUNT(*) AS count FROM tasks").get() as { count: number };
+    const pageCount = this.db.query("PRAGMA page_count").get() as { page_count: number };
+    const pageSize = this.db.query("PRAGMA page_size").get() as { page_size: number };
+    const meta = this.meta();
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      events,
+      tasks: tasks.count,
+      bytes: pageCount.page_count * pageSize.page_size,
+      headOffset: meta.headOffset,
+      headHash: meta.headHash,
+    };
+  }
+
+  /** Idempotent per (project, task, code, message); returns 0 when already present. */
+  recordDiagnostic(input: DiagnosticInput): number {
+    this.assertOpen();
+    const row = this.db
+      .query(
+        "INSERT INTO diagnostics (project, node_id, task_id, code, message, detail, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
+      )
+      .get(
+        input.project,
+        input.nodeId ?? null,
+        input.taskId ?? null,
+        input.code,
+        input.message,
+        input.detail ?? null,
+        input.ts ?? this.now(),
+      ) as { id: number } | null;
+    return row?.id ?? 0;
+  }
+
+  listDiagnostics(project: string): DiagnosticRow[] {
+    this.assertOpen();
+    return this.db
+      .query("SELECT * FROM diagnostics WHERE project = ? ORDER BY id")
+      .all(project) as DiagnosticRow[];
+  }
+
+  recordImport(input: ImportRecordInput): number {
+    this.assertOpen();
+    const result = this.db
+      .query(
+        "INSERT INTO imports (project, source_path, source_hash, plan_file, plan_hash, created_at, " +
+          "imported_at, node_count, diagnostic_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        input.project,
+        input.sourcePath ?? null,
+        input.sourceHash,
+        input.planFile ?? null,
+        input.planHash ?? null,
+        input.createdAt ?? null,
+        input.importedAt,
+        input.nodeCount,
+        input.diagnosticCount,
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  latestImport(project: string): ImportRecordRow | null {
+    this.assertOpen();
+    return this.db
+      .query("SELECT * FROM imports WHERE project = ? ORDER BY id DESC LIMIT 1")
+      .get(project) as ImportRecordRow | null;
+  }
+
+  saveLegacyNode(record: LegacyNodeRecord): void {
+    this.assertOpen();
+    this.db
+      .query(
+        "INSERT INTO legacy_nodes (task_id, project, status, attempts, started_at, ended_at, " +
+          "evidence_dir, last_error, worktree, branch, commit_sha, session, checks, node_json, " +
+          "imported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(task_id) DO UPDATE SET project = excluded.project, " +
+          "status = excluded.status, attempts = excluded.attempts, started_at = excluded.started_at, " +
+          "ended_at = excluded.ended_at, evidence_dir = excluded.evidence_dir, " +
+          "last_error = excluded.last_error, worktree = excluded.worktree, branch = excluded.branch, " +
+          "commit_sha = excluded.commit_sha, session = excluded.session, checks = excluded.checks, " +
+          "node_json = excluded.node_json, imported_at = excluded.imported_at",
+      )
+      .run(
+        record.taskId,
+        record.project,
+        record.status,
+        record.attempts,
+        record.startedAt,
+        record.endedAt,
+        record.evidenceDir,
+        record.lastError,
+        record.worktree,
+        record.branch,
+        record.commit,
+        record.session,
+        JSON.stringify(record.checks),
+        record.nodeJson,
+        record.importedAt,
+      );
+  }
+
+  listLegacyNodes(project: string): LegacyNodeRow[] {
+    this.assertOpen();
+    return this.db
+      .query("SELECT * FROM legacy_nodes WHERE project = ? ORDER BY task_id")
+      .all(project) as LegacyNodeRow[];
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  private now(): string {
+    return (this.options.now ?? (() => new Date().toISOString()))();
+  }
+
+  private decodeRow(row: { offset: number; record: string | null }): TaskEvent {
+    if (row.record === null) {
+      throw new StoreLayoutError(
+        `event at offset ${row.offset} has no canonical record; reopen with a current build to migrate`,
+      );
+    }
+    return decodeTaskEvent(row.record);
+  }
+
+  private readRow(taskId: string): ProjectionRow | null {
+    return this.db
+      .query(`SELECT ${PROJECTION_COLUMNS} FROM tasks WHERE task_id = ?`)
+      .get(taskId) as ProjectionRow | null;
+  }
+
+  private saveProjection(row: ProjectionRow): void {
+    this.db
+      .query(
+        "INSERT INTO tasks (" +
+          PROJECTION_COLUMNS +
+          ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(task_id) DO UPDATE SET project = excluded.project, " +
+          "node_id = excluded.node_id, state = excluded.state, attempt = excluded.attempt, " +
+          "lease_epoch = excluded.lease_epoch, seq = excluded.seq, version = excluded.version, " +
+          "spec_hash = excluded.spec_hash, priority = excluded.priority, " +
+          "worker_id = excluded.worker_id, evidence = excluded.evidence, " +
+          "approval = excluded.approval, failure = excluded.failure, " +
+          "last_report = excluded.last_report, updated_at = excluded.updated_at",
+      )
+      .run(
+        row.task_id,
+        row.project,
+        row.node_id,
+        row.state,
+        row.attempt,
+        row.lease_epoch,
+        row.seq,
+        row.version,
+        row.spec_hash,
+        row.priority,
+        row.worker_id,
+        row.evidence,
+        row.approval,
+        row.failure,
+        row.last_report,
+        row.updated_at,
+      );
+  }
+
+  private meta(): { headOffset: number; headHash: string; eventCount: number } {
+    const rows = this.db.query("SELECT key, value FROM store_meta").all() as {
+      key: string;
+      value: string;
+    }[];
+    const map = new Map(rows.map((row) => [row.key, row.value]));
+    return {
+      headOffset: Number(map.get("chain_head_offset") ?? "0"),
+      headHash: map.get("chain_head_hash") ?? "",
+      eventCount: Number(map.get("event_count") ?? "0"),
+    };
+  }
+
+  private setMeta(value: { headOffset: number; headHash: string; eventCount: number }): void {
+    const update = this.db.query(
+      "INSERT INTO store_meta (key, value) VALUES (?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    );
+    update.run("chain_head_offset", String(value.headOffset));
+    update.run("chain_head_hash", value.headHash);
+    update.run("event_count", String(value.eventCount));
+  }
+}
+
+function columnMismatch(row: EventRow, event: TaskEvent): string | null {
+  if (row.seq !== event.seq) return "seq";
+  if (row.ts !== event.ts) return "ts";
+  if (row.type !== event.type) return "type";
+  if (row.project !== event.project) return "project";
+  if (row.task_id !== event.taskId) return "task_id";
+  if (row.attempt !== event.attempt) return "attempt";
+  if (row.lease_epoch !== event.leaseEpoch) return "lease_epoch";
+  if (row.actor_kind !== event.actor.kind) return "actor_kind";
+  if (row.actor_id !== event.actor.id) return "actor_id";
+  if (row.reason !== event.reason) return "reason";
+  if (row.idempotency_key !== event.idempotencyKey) return "idempotency_key";
+  if ((row.caused_by ?? null) !== event.causedBy) return "caused_by";
+  if (row.payload !== canonicalJson(event.payload)) return "payload";
+  return null;
+}
+
+function checkIntegrity(db: Database): void {
+  const row = db.query("PRAGMA integrity_check").get() as Record<string, unknown> | null;
+  const values = row === null ? [] : Object.values(row).map((value) => String(value));
+  if (values.length === 1 && values[0] === "ok") return;
+  throw new StoreIntegrityError(
+    [{ code: "sqlite_integrity", detail: values.join("; ") || "integrity_check returned nothing" }],
+    "chain",
+    "SQLite integrity_check failed",
+  );
+}
+
+/**
+ * Open (or create) a store. The file is only initialised or migrated after the
+ * stored schema version is proven compatible; an unknown future version is
+ * refused before any pragma can rewrite the file.
+ */
+export function openStore(path: string, options: OpenStoreOptions = {}): EventStore {
+  const db = new Database(path, { create: true, readwrite: true });
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    const tables = listUserTables(db);
+    const isFresh = tables.length === 0;
+    if (!isFresh && !hasTable(db, "schema_migrations")) {
+      throw new StoreLayoutError(
+        `found tables ${tables.join(", ")} but no schema_migrations; refusing to touch it`,
+      );
+    }
+    const storedVersion = readSchemaVersion(db);
+    const userVersionRow = db.query("PRAGMA user_version").get() as { user_version: number } | null;
+    const userVersion = userVersionRow?.user_version ?? 0;
+    if (storedVersion > SCHEMA_VERSION || userVersion > SCHEMA_VERSION) {
+      throw new StoreVersionError(Math.max(storedVersion, userVersion), SCHEMA_VERSION);
+    }
+    if (!isFresh && storedVersion === 0) {
+      throw new StoreLayoutError("schema_migrations exists but records no version");
+    }
+
+    db.run("PRAGMA journal_mode = WAL");
+    db.run("PRAGMA synchronous = FULL");
+    db.run("PRAGMA foreign_keys = ON");
+    checkIntegrity(db);
+
+    const migrated = storedVersion < SCHEMA_VERSION;
+    if (migrated) {
+      const now = (options.now ?? (() => new Date().toISOString()))();
+      applyMigrations(db, storedVersion, now);
+      db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    }
+
+    const store = new EventStore(db, path, options);
+    if (options.verifyChain !== false) {
+      const chain = store.verifyChain();
+      if (!chain.ok) {
+        throw new StoreIntegrityError(
+          chain.diagnosis,
+          "chain",
+          "event hash chain verification failed; the store is read-only until a human repairs it",
+        );
+      }
+    }
+    // The projection is derived; a schema migration proves the log first and
+    // then rebuilds from zero rather than trusting rows written by old code.
+    if (migrated) store.rebuildProjection();
+    if (options.verifyProjection !== false) {
+      const drift = store.verifyProjection();
+      if (drift.length > 0) {
+        throw new StoreIntegrityError(
+          drift,
+          "projection",
+          "the stored projection does not match a replay of the event log; run rebuildProjection explicitly",
+        );
+      }
+    }
+    return store;
+  } catch (error) {
+    try {
+      db.close();
+    } catch {
+      // the connection may already be unusable
+    }
+    throw error;
+  }
+}
