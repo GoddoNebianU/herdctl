@@ -75,7 +75,8 @@ merge or conflict resolution.
 2. `git merge --no-ff` the candidate.
 3. Run the item's checks (fallback: manager `checks`) in the worktree, with
    logs and sealed hashes under `evidence/`; the event records the exact
-   candidate commit and each check's evidence hash.
+   candidate commit and each check's evidence hash. No checks at all blocks
+   with `no_checks_declared`; an unchecked merge is never silently allowed.
 4. A red or timed-out check blocks with `post_merge_checks_failed`, preserves
    the worktree and evidence, and never moves the target.
 5. Ask `authorize("merge", scope)`; deny (the default) blocks with
@@ -114,11 +115,12 @@ loses: the queue re-reads the target and refuses with `stale_scope`.
 ## Tests
 
 `test/integration-merge.test.ts` covers clean merge and events, conflict
-manifest and new-candidate resolution, red checks with preserved evidence,
-serialized concurrent candidates, revert/no-force audit, approval (deny,
-allow, wrong scope, stale target), push approval and remote SHA verification,
-and a real two-branch smoke (clean integrates, conflicting blocks, revert
-restores).
+manifest and new-candidate resolution, missing checks failing closed (and a
+target check-list retry), red checks with preserved evidence, worktree
+candidates, replay after reopen, serialized concurrent candidates,
+revert/no-force audit, approval (deny, allow, wrong scope, stale target), push
+approval and remote SHA verification, and a real two-branch smoke (clean
+integrates, conflicting blocks, revert restores).
 
 ## Remaining for WP-11
 

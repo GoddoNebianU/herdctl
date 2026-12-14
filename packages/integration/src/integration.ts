@@ -203,6 +203,14 @@ export class IntegrationManager {
       const firstAttempt =
         item.prepared === null && item.checkResult === null && item.blockReason === null;
       const attempt = firstAttempt ? item.attempt : item.attempt + 1;
+      const checks =
+        item.checks.length > 0
+          ? item.checks
+          : (this.options.checks ?? []).map(normalizeCheck);
+      if (checks.length === 0) {
+        this.block(item, attempt, "checks", "no_checks_declared");
+        return cloneItem(item);
+      }
 
       const targetSha = await this.resolveTarget(item.target);
       const candidateSha = await this.git.resolve(this.repoRoot, item.candidate.sha);
@@ -299,10 +307,6 @@ export class IntegrationManager {
       item.conflict = null;
       item.blockReason = null;
 
-      const checks =
-        item.checks.length > 0
-          ? item.checks
-          : (this.options.checks ?? []).map(normalizeCheck);
       const evidenceDir = join(dir, "evidence");
       const evidence = await runChecks({
         cwd: worktree,

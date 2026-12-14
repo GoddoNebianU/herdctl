@@ -308,6 +308,44 @@ describe("merge queue", () => {
     expect(prepared).toHaveLength(1);
   });
 
+  test("no declared checks fail closed, and a target check list can retry it", async () => {
+    const f = fixture();
+    commitFiles(f.repo, "cand-unchecked", f.seed, { "unchecked.txt": "x\n" }, "unchecked work");
+    git(f.repo, ["checkout", "main"]);
+    const bare = new IntegrationManager({
+      store: f.store,
+      stateDir: f.stateDir,
+      repoRoot: f.repo,
+      actor,
+      approval: allowAll,
+    });
+    await bare.enqueue({
+      project: "demo",
+      target: "herd/target",
+      itemId: "unchecked",
+      candidate: "cand-unchecked",
+    });
+    const blocked = await bare.integrate("unchecked");
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.blockReason).toBe("no_checks_declared");
+    expect(blocked.prepared).toBeNull();
+    expect(git(f.repo, ["rev-parse", "herd/target"])).toBe(f.targetSha);
+
+    const withChecks = new IntegrationManager({
+      store: f.store,
+      stateDir: f.stateDir,
+      repoRoot: f.repo,
+      actor,
+      approval: allowAll,
+      checks: [{ name: "target", command: "test -f unchecked.txt" }],
+    });
+    const integrated = await withChecks.integrate("unchecked");
+    expect(integrated.status).toBe("integrated");
+    expect(integrated.attempt).toBe(2);
+    expect(integrated.checkResult?.passed).toBe(true);
+    expect(fileAt(f.repo, "herd/target", "unchecked.txt")).toBe("x\n");
+  });
+
   test("a red post-merge check blocks integration and keeps evidence", async () => {
     const f = fixture();
     commitFiles(
