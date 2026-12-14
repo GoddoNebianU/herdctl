@@ -1,5 +1,5 @@
 /**
- * Merge queue, conflict manifest and post-merge checks (WP-8).
+ * Merge queue, conflict manifest and post-merge checks.
  *
  * Integration events are appended to the existing store/hash chain; task
  * events and the scheduler are untouched. Merges are prepared in a dedicated

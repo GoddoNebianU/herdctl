@@ -1,7 +1,7 @@
 /**
  * In-memory registry of live managed agents, owned by the daemon host. It is
  * the shutdown path: SIGTERM, `daemon.shutdown` and test teardown stop every
- * process group instead of leaving omp children behind (RFC §4.3, §7).
+ * process group instead of leaving omp children behind.
  */
 import type { AttemptRef } from "./types";
 

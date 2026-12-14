@@ -44,7 +44,7 @@ export interface RunChecksOptions {
 }
 
 /**
- * Allowlist-only check environment (RFC §4.8, §8). The daemon socket, state
+ * Allowlist-only check environment. The daemon socket, state
  * root, provider credentials and every other inherited variable are dropped.
  */
 export function checkEnvironment(

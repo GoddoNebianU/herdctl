@@ -1,5 +1,5 @@
 /**
- * Serialized merge queue (WP-8, RFC §4.11).
+ * Serialized merge queue.
  *
  * A clean integration is: resolve the target tip, create an integration
  * worktree on a throwaway branch, `git merge --no-ff` the candidate, run the
@@ -799,7 +799,7 @@ export class IntegrationManager {
   }
 
   /**
-   * Resolve a WP-7 policy subject (the synthetic audit task id) back to its
+   * Resolve an approval subject (the synthetic audit task id) back to its
    * item. Approval events bind to `integrationTaskId(project, item.id)`.
    */
   subjectForTaskId(

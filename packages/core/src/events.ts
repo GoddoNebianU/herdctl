@@ -71,7 +71,7 @@ export const TASK_EVENT_TYPES = [
 ] as const;
 
 /**
- * Bounded supervisor-level transport observations (RFC §4.3). Raw protocol
+ * Bounded supervisor-level transport observations. Raw protocol
  * frames and token deltas are not events: they belong to attempt logs. These
  * records are the audit trail a scheduler can reason about.
  */
@@ -93,7 +93,7 @@ export const TRANSPORT_EVENT_KINDS = [
 export type TransportEventKind = (typeof TRANSPORT_EVENT_KINDS)[number];
 
 /**
- * Integration/merge-queue audit events (RFC §4.11). They share the event log
+ * Integration/merge-queue audit events. They share the event log
  * and hash chain with task events but never participate in the task
  * projection: a merge candidate is not a task. Their envelope `taskId` is
  * `integrationTaskId(project, itemId)` so per-item sequences stay isolated.
@@ -1157,7 +1157,7 @@ function envelopeBase(envelope: EventEnvelope): EventBase {
 
 /**
  * Validate an untrusted event. Unknown schema versions, event types and
- * malformed payloads throw typed errors (RFC §4.5, §5.4 invariant 7).
+ * malformed payloads throw typed errors.
  */
 export function parseTaskEvent(value: unknown): TaskEvent {
   const envelope = readEnvelope(value);

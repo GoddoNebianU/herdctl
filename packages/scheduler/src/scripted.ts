@@ -1,6 +1,6 @@
 /**
  * Deterministic executor for scheduler, recovery and smoke tests. It is not a
- * transport: no agent runs. It waits, then returns the kind of result WP-4/WP-6
+ * transport: no agent runs. It waits, then returns the kind of result the
  * will produce, so the scheduler's state machine is exercised end to end.
  */
 import type { AttemptContext, AttemptExecutor, AttemptLaunch, AttemptResult } from "./types";

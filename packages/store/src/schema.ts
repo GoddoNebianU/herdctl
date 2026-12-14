@@ -9,10 +9,10 @@ import { eventHash } from "./hash";
 import { StoreMigrationError } from "./errors";
 
 /** Current store schema version. Bump only with a forward migration. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
-/** Frozen v1 schema. Do not edit: migration tests build databases from it. */
-export const V1_SCHEMA_SQL = `
+/** Frozen baseline schema. Do not edit: migration tests build databases from it. */
+export const BASELINE_SCHEMA_SQL = `
 CREATE TABLE schema_migrations (
   version     INTEGER PRIMARY KEY,
   applied_at  TEXT NOT NULL,
@@ -65,7 +65,7 @@ INSERT INTO store_meta (key, value) VALUES ('chain_head_hash', '');
 INSERT INTO store_meta (key, value) VALUES ('event_count', '0');
 `;
 
-export interface V1EventRow {
+export interface BaselineEventRow {
   offset: number;
   task_id: string;
   seq: number;
@@ -84,11 +84,12 @@ export interface V1EventRow {
 }
 
 /**
- * v1 hashed the envelope without `causedBy`. Migration 2 materialises the full
- * canonical record (which includes `causedBy: null`) and rewrites the chain,
- * but first proves the old chain so a pre-migration tamper is never blessed.
+ * The baseline hashed the envelope without `causedBy`. Migration 2 materialises
+ * the full canonical record (which includes `causedBy: null`) and rewrites the
+ * chain, but first proves the old chain so a pre-migration tamper is never
+ * blessed.
  */
-export function v1EventRecord(row: V1EventRow): string {
+export function baselineEventRecord(row: BaselineEventRow): string {
   let payload: unknown;
   try {
     payload = JSON.parse(row.payload);
@@ -116,40 +117,15 @@ export function v1EventRecord(row: V1EventRow): string {
   });
 }
 
-export function v1EventHash(prevHash: string | null, row: V1EventRow): string {
-  return eventHash(prevHash, v1EventRecord(row));
+export function baselineEventHash(prevHash: string | null, row: BaselineEventRow): string {
+  return eventHash(prevHash, baselineEventRecord(row));
 }
 
-const V2_IMPORT_TABLES_SQL = `
-CREATE TABLE imports (
-  id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  project         TEXT NOT NULL,
-  source_path     TEXT,
-  source_hash     TEXT NOT NULL,
-  plan_file       TEXT,
-  plan_hash       TEXT,
-  created_at      TEXT,
-  imported_at     TEXT NOT NULL,
-  node_count      INTEGER NOT NULL,
-  diagnostic_count INTEGER NOT NULL
-);
-CREATE TABLE legacy_nodes (
-  task_id     TEXT PRIMARY KEY,
-  project     TEXT NOT NULL,
-  status      TEXT NOT NULL,
-  attempts    INTEGER NOT NULL,
-  started_at  TEXT,
-  ended_at    TEXT,
-  evidence_dir TEXT,
-  last_error  TEXT,
-  worktree    TEXT,
-  branch      TEXT,
-  commit_sha  TEXT,
-  session     TEXT,
-  checks      TEXT NOT NULL,
-  node_json   TEXT NOT NULL,
-  imported_at TEXT NOT NULL
-);
+/**
+ * Rejected-report diagnostics: an audit trail with no state of its own. They
+ * are idempotent per (project, task, code, message).
+ */
+const DIAGNOSTICS_SQL = `
 CREATE TABLE diagnostics (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   project    TEXT,
@@ -167,7 +143,7 @@ CREATE UNIQUE INDEX diagnostics_unique ON diagnostics (
 `;
 
 /**
- * WP-5 scheduling tables: registered plans (the DAG must survive a daemon
+ * Scheduling tables: registered plans (the DAG must survive a daemon
  * restart), fenced leases (one live lease per task) and attempt history
  * (worktrees, branches, SHAs, terminal outcome). They are projections of
  * scheduling decisions, never a second source of task truth: every scheduling
@@ -226,16 +202,16 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 1,
     description: "baseline event log, task projection and store metadata",
     up(db) {
-      db.run(V1_SCHEMA_SQL);
+      db.run(BASELINE_SCHEMA_SQL);
     },
   },
   {
     version: 2,
-    description: "canonical event records, import metadata and diagnostics",
+    description: "canonical event records with a proven hash chain",
     up(db) {
       db.run("ALTER TABLE events ADD COLUMN record TEXT");
       db.run("ALTER TABLE events ADD COLUMN caused_by INTEGER");
-      db.run(V2_IMPORT_TABLES_SQL);
+      db.run(DIAGNOSTICS_SQL);
       backfillRecords(db);
     },
   },
@@ -246,28 +222,36 @@ export const MIGRATIONS: readonly Migration[] = [
       db.run(V3_SCHEDULER_SQL);
     },
   },
+  {
+    version: 4,
+    description: "drop the unused import tables",
+    up(db) {
+      db.run("DROP TABLE IF EXISTS legacy_nodes");
+      db.run("DROP TABLE IF EXISTS imports");
+    },
+  },
 ];
 
 function backfillRecords(db: Database): void {
-  const rows = db.query("SELECT * FROM events ORDER BY offset").all() as V1EventRow[];
+  const rows = db.query("SELECT * FROM events ORDER BY offset").all() as BaselineEventRow[];
   const update = db.query(
     "UPDATE events SET record = ?, payload = ?, caused_by = NULL, prev_hash = ?, hash = ? " +
       "WHERE offset = ?",
   );
-  let prevV1Hash: string | null = null;
-  let prevV2Hash: string | null = null;
+  let prevBaselineHash: string | null = null;
+  let prevCanonicalHash: string | null = null;
   let lastOffset = 0;
   for (const row of rows) {
-    if ((row.prev_hash ?? null) !== prevV1Hash) {
+    if ((row.prev_hash ?? null) !== prevBaselineHash) {
       throw new StoreMigrationError(
         2,
         `event at offset ${row.offset} does not link to the previous event (prev_hash mismatch)`,
       );
     }
-    if (row.hash !== v1EventHash(prevV1Hash, row)) {
+    if (row.hash !== baselineEventHash(prevBaselineHash, row)) {
       throw new StoreMigrationError(
         2,
-        `event at offset ${row.offset} fails v1 hash verification`,
+        `event at offset ${row.offset} fails baseline hash verification`,
       );
     }
     let event: TaskEvent;
@@ -290,20 +274,20 @@ function backfillRecords(db: Database): void {
     } catch (error) {
       throw new StoreMigrationError(
         2,
-        `event at offset ${row.offset} is not a valid v1 event: ${
+        `event at offset ${row.offset} is not a valid baseline event: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
     }
     const record = encodeTaskEvent(event);
-    const hash = eventHash(prevV2Hash, record);
-    update.run(record, canonicalJson(event.payload), prevV2Hash, hash, row.offset);
-    prevV1Hash = row.hash;
-    prevV2Hash = hash;
+    const hash = eventHash(prevCanonicalHash, record);
+    update.run(record, canonicalJson(event.payload), prevCanonicalHash, hash, row.offset);
+    prevBaselineHash = row.hash;
+    prevCanonicalHash = hash;
     lastOffset = row.offset;
   }
   db.query("UPDATE store_meta SET value = ? WHERE key = 'chain_head_offset'").run(lastOffset);
-  db.query("UPDATE store_meta SET value = ? WHERE key = 'chain_head_hash'").run(prevV2Hash ?? "");
+  db.query("UPDATE store_meta SET value = ? WHERE key = 'chain_head_hash'").run(prevCanonicalHash ?? "");
   db.query("UPDATE store_meta SET value = ? WHERE key = 'event_count'").run(rows.length);
 }
 

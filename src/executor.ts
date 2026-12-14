@@ -1,7 +1,7 @@
 /**
- * Managed-attempt executor for the v2 scheduler (WP-11 cutover).
+ * Managed-attempt executor for the scheduler.
  *
- * WP-4's `OmpRpcTransport` supervises the child; WP-6's `runVerification` runs
+ * The omp RPC transport supervises the child; `runVerification` runs
  * the node checks, seals evidence and applies the gate. This adapter is the
  * only thing that connects them: it never records task events itself (the
  * scheduler owns the event log and the lease fence) and it never invents a

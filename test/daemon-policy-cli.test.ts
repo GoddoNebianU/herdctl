@@ -175,4 +175,16 @@ describe("approve and audit CLI", () => {
     expect(human.stdout).toContain("approval.used");
     expect(human.stdout).toContain("guard.blocked");
   });
+
+  test("approve resolves a bare node id to its task", async () => {
+    const { dir, socketPath } = await harness();
+    const approval = await spawnCli(
+      ["approve", "build", "--yes", "--action", "push", "--socket", socketPath, "--json"],
+      dir,
+    );
+    expect({ code: approval.code, stderr: approval.stderr }).toEqual({ code: 0, stderr: "" });
+    const decision = JSON.parse(approval.stdout) as { taskId: string; status: string };
+    expect(decision.taskId).toBe("policy/build");
+    expect(decision.status).toBe("granted");
+  });
 });

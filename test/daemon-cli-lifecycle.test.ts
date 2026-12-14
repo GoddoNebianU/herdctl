@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { callOnce } from "../packages/daemon/src/index";
@@ -25,7 +25,6 @@ function spawnCli(args: string[], cwd: string, extra: Record<string, string>): P
     if (
       key === "HERD_STATE_DIR" ||
       key === "HERD_PLAN" ||
-      key === "HERD_ENGINE" ||
       key === "HERD_SOCKET" ||
       key === "HERD_DB" ||
       key === "XDG_DATA_HOME"
@@ -74,15 +73,26 @@ describe("CLI daemon lifecycle", () => {
     expect((JSON.parse(again.stdout) as Record<string, unknown>).already).toBe(true);
 
     const planPath = join(dir, "plan.json");
-    writeFileSync(planPath, readFileSync(join(import.meta.dir, "fixtures", "legacy-plan-v1.json"), "utf8"));
+    writeFileSync(
+      planPath,
+      JSON.stringify({
+        version: 1,
+        project: "alpha",
+        nodes: [{ id: "alpha", title: "Alpha", role: "implement" }],
+      }),
+    );
     const listing = await spawnCli(
       ["task", "list", "--file", planPath, "--socket", socketPath],
       dir,
-      { ...env, HERD_ENGINE: "v2" },
+      env,
     );
     expect(listing.code).toBe(0);
     expect(listing.stdout).toContain("alpha");
-    expect(listing.stdout).toContain("ready");
+    expect(listing.stdout).toContain("not started");
+
+    const fleet = await spawnCli(["status", "--socket", socketPath], dir, env);
+    expect(fleet.code).toBe(0);
+    expect(fleet.stdout).toContain("no tasks in the event store");
 
     const down = await spawnCli(["down", "--json", "--socket", socketPath], dir, env);
     expect((JSON.parse(down.stdout) as Record<string, unknown>).stopped).toBe(true);
@@ -97,7 +107,7 @@ describe("CLI daemon lifecycle", () => {
     const afterRestart = await spawnCli(
       ["task", "list", "--file", planPath, "--socket", socketPath],
       dir,
-      { ...env, HERD_ENGINE: "v2" },
+      env,
     );
     expect(afterRestart.code).toBe(0);
 

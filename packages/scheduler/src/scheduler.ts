@@ -1,6 +1,6 @@
 /**
  * Event-driven scheduler, admission control, fenced leases and crash recovery
- * (RFC §4.6, §4.7, §7).
+ *.
  *
  * The only writer is the supervisor that holds the state-root lock. Every
  * scheduling decision is a store transaction: a lease event, a lease row and
@@ -454,7 +454,7 @@ export class Scheduler {
     if (this.executor === null) {
       throw new SchedulerError(
         "executor_unavailable",
-        "no attempt executor is configured; scheduling needs a transport (WP-4) or check runner (WP-6)",
+        "no attempt executor is configured; scheduling needs a transport or check runner",
       );
     }
     this.reconcile();
@@ -1283,7 +1283,7 @@ export class Scheduler {
     });
   }
 
-  /** Apply an agent report with lease-epoch fencing (RFC §4.7, §5.4). */
+  /** Apply an agent report with lease-epoch fencing. */
   applyReport(report: AgentReport, agentId?: string): ReportResult {
     const lease = this.store.getLease(report.taskId);
     if (lease === null) {

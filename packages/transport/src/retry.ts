@@ -1,7 +1,7 @@
 /**
  * Retry decision for a supervised attempt. The scheduler owns creating the
  * next attempt; this module only answers whether the terminated attempt is
- * eligible, so a budget breach is never retried silently (RFC §4.8).
+ * eligible, so a budget breach is never retried silently.
  */
 import type { AttemptOutcome } from "./types";
 

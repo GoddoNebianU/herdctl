@@ -1,6 +1,6 @@
 /**
  * Event-store sink for supervised attempts. Every transport observation and
- * every terminal decision is appended to the one durable truth (RFC §4.5):
+ * every terminal decision is appended to the one durable truth:
  * there is no second transport journal.
  */
 import type { EventActor } from "../../core/src/index";

@@ -1,5 +1,5 @@
 /**
- * Command classifier for destructive shell actions (RFC §8, §4.13).
+ * Command classifier for destructive shell actions.
  *
  * This is a lexical analyser, not a sandbox. It tokenises and unwraps common
  * wrappers (`sudo`, `env`, `timeout`, `sh -c`, `xargs`) so the obvious bypasses

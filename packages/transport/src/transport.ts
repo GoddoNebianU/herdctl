@@ -1,8 +1,8 @@
 /**
- * omp RPC managed-agent transport and supervisor (RFC §4.3, §4.8, §5.2, §7).
+ * omp RPC managed-agent transport and supervisor.
  *
  * One instance owns one child process group and one attempt budget. The
- * scheduler consumes {@link AgentTransport}; nothing here parses a tmux pane,
+ * scheduler consumes {@link AgentTransport}; nothing here reads a pane title,
  * and settling produces a `verifying` claim, never a success.
  */
 import { mkdirSync } from "node:fs";
@@ -708,7 +708,7 @@ class SupervisedAgent implements ManagedAgent {
         return;
       }
       case "extension_ui_request": {
-        this.record("protocol_error", "permission/UI request received; approval routing is not in WP-4");
+        this.record("protocol_error", "permission/UI request received; no approval route is wired");
         void this.complete({
           status: "failed",
           failure: {

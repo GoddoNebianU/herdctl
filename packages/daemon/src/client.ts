@@ -235,7 +235,7 @@ function handleFrame(state: ClientState, frame: string): void {
   }
   const record = parsed as Record<string, unknown>;
   if (!("id" in record)) {
-    // A server-initiated notification. WP-3 has none; ignore unknown frames.
+    // A server-initiated notification. None are sent; ignore unknown frames.
     return;
   }
   const rawId = record.id;

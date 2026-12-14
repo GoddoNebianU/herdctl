@@ -49,11 +49,11 @@ import {
   hasTable,
   listUserTables,
   readSchemaVersion,
-  type V1EventRow,
+  type BaselineEventRow,
 } from "./schema";
 
-/** A v2 event row: the frozen v1 columns plus the canonical record. */
-interface EventRow extends V1EventRow {
+/** An event row: the baseline columns plus the canonical record. */
+interface EventRow extends BaselineEventRow {
   record: string | null;
   caused_by: number | null;
 }
@@ -164,49 +164,6 @@ export interface DiagnosticInput {
   ts?: string;
 }
 
-export interface ImportRecordInput {
-  project: string;
-  sourcePath?: string | null;
-  sourceHash: string;
-  planFile?: string | null;
-  planHash?: string | null;
-  createdAt?: string | null;
-  importedAt: string;
-  nodeCount: number;
-  diagnosticCount: number;
-}
-
-export interface LegacyNodeRecord {
-  taskId: string;
-  project: string;
-  status: string;
-  attempts: number;
-  startedAt: string | null;
-  endedAt: string | null;
-  evidenceDir: string | null;
-  lastError: string | null;
-  worktree: string | null;
-  branch: string | null;
-  commit: string | null;
-  session: string | null;
-  checks: unknown;
-  nodeJson: string;
-  importedAt: string;
-}
-
-export interface ImportRecordRow {
-  id: number;
-  project: string;
-  source_path: string | null;
-  source_hash: string;
-  plan_file: string | null;
-  plan_hash: string | null;
-  created_at: string | null;
-  imported_at: string;
-  node_count: number;
-  diagnostic_count: number;
-}
-
 export interface DiagnosticRow {
   id: number;
   project: string | null;
@@ -216,24 +173,6 @@ export interface DiagnosticRow {
   message: string;
   detail: string | null;
   created_at: string;
-}
-
-export interface LegacyNodeRow {
-  task_id: string;
-  project: string;
-  status: string;
-  attempts: number;
-  started_at: string | null;
-  ended_at: string | null;
-  evidence_dir: string | null;
-  last_error: string | null;
-  worktree: string | null;
-  branch: string | null;
-  commit_sha: string | null;
-  session: string | null;
-  checks: string;
-  node_json: string;
-  imported_at: string;
 }
 
 export interface EventFilter {
@@ -276,7 +215,7 @@ export interface StoredEventFilter {
 
 export interface RawEventRow {
   offset: number;
-  /** Canonical JSON record, or null for a row written before schema v2. */
+  /** Canonical JSON record, or null before the canonical-record migration. */
   record: string | null;
   /** The envelope column, usable even when `record` is unreadable. */
   taskId: string;
@@ -326,15 +265,14 @@ export interface IdempotencyDuplicate {
 }
 
 export interface ReferenceIssue {
-  code: "diagnostic_orphan_task" | "legacy_node_orphan_task";
+  code:
+    | "diagnostic_orphan_task"
+    | "attempt_orphan_task"
+    | "lease_orphan_task"
+    | "projection_orphan_task";
   id: number;
   taskId: string;
   detail: string;
-}
-
-export interface LegacyEvidenceRef {
-  taskId: string;
-  evidenceDir: string;
 }
 
 export interface Head {
@@ -481,7 +419,7 @@ export class EventStore {
 
   /**
    * Append a merge-queue event to the same hash-chained log. Integration
-   * events never touch the task projection (RFC §4.11).
+   * events never touch the task projection.
    */
   appendIntegrationEvent<T extends IntegrationEventType>(
     input: AppendIntegrationEventInput<T>,
@@ -816,7 +754,7 @@ export class EventStore {
     return result.changes > 0;
   }
 
-  /** Adopt a lease whose process survived the previous supervisor (legacy transports). */
+  /** Adopt a lease whose process survived the previous supervisor. */
   claimLease(taskId: string, epoch: number, owner: string): boolean {
     this.assertOpen();
     const result = this.db
@@ -1033,7 +971,7 @@ export class EventStore {
     return events;
   }
 
-  /** Raw rows, including a null record for a pre-v2 store. Read-only. */
+  /** Raw rows, including a null record before the canonical-record migration. */
   rawEventRows(): RawEventRow[] {
     this.assertOpen();
     return this.db
@@ -1168,7 +1106,7 @@ export class EventStore {
     return row.count;
   }
 
-  /** Diagnostics and legacy rows that point at a task the log never saw. */
+  /** Diagnostics, attempts, leases or projections that point at an unknown task. */
   referenceIssues(): ReferenceIssue[] {
     this.assertOpen();
     const issues: ReferenceIssue[] = [];
@@ -1188,33 +1126,52 @@ export class EventStore {
         detail: `diagnostic ${row.id} references task "${row.taskId}" with no event or projection`,
       });
     }
-    const orphanLegacy = this.db
+    const orphanAttempts = this.db
       .query(
-        "SELECT l.task_id AS taskId FROM legacy_nodes l " +
-          "WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = l.task_id) " +
-          "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = l.task_id) " +
+        "SELECT a.task_id AS taskId FROM attempts a " +
+          "WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = a.task_id) " +
+          "ORDER BY a.task_id",
+      )
+      .all() as { taskId: string }[];
+    for (const row of orphanAttempts) {
+      issues.push({
+        code: "attempt_orphan_task",
+        id: 0,
+        taskId: row.taskId,
+        detail: `attempt row for "${row.taskId}" has no task projection`,
+      });
+    }
+    const orphanLeases = this.db
+      .query(
+        "SELECT l.task_id AS taskId FROM leases l " +
+          "WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = l.task_id) " +
           "ORDER BY l.task_id",
       )
       .all() as { taskId: string }[];
-    for (const row of orphanLegacy) {
+    for (const row of orphanLeases) {
       issues.push({
-        code: "legacy_node_orphan_task",
+        code: "lease_orphan_task",
         id: 0,
         taskId: row.taskId,
-        detail: `legacy node "${row.taskId}" has no event or projection`,
+        detail: `lease for "${row.taskId}" has no task projection`,
+      });
+    }
+    const orphanProjections = this.db
+      .query(
+        "SELECT t.task_id AS taskId FROM tasks t " +
+          "WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.task_id) " +
+          "ORDER BY t.task_id",
+      )
+      .all() as { taskId: string }[];
+    for (const row of orphanProjections) {
+      issues.push({
+        code: "projection_orphan_task",
+        id: 0,
+        taskId: row.taskId,
+        detail: `projection for "${row.taskId}" has no event in the log`,
       });
     }
     return issues;
-  }
-
-  legacyEvidenceDirs(): LegacyEvidenceRef[] {
-    this.assertOpen();
-    return this.db
-      .query(
-        "SELECT task_id AS taskId, evidence_dir AS evidenceDir FROM legacy_nodes " +
-          "WHERE evidence_dir IS NOT NULL AND evidence_dir <> '' ORDER BY task_id",
-      )
-      .all() as LegacyEvidenceRef[];
   }
 
   /** Serialised projection. Two snapshots are equal iff their bytes are equal. */
@@ -1349,25 +1306,6 @@ export class EventStore {
     return compareProjections(readProjectionRows(this.db), expectedProjectionRows(this.db));
   }
 
-  stats(): StoreStats {
-    this.assertOpen();
-    const events = this.eventCount();
-    const tasks = this.db
-      .query("SELECT COUNT(*) AS count FROM tasks WHERE node_id NOT LIKE 'integration:%'")
-      .get() as { count: number };
-    const pageCount = this.db.query("PRAGMA page_count").get() as { page_count: number };
-    const pageSize = this.db.query("PRAGMA page_size").get() as { page_size: number };
-    const meta = this.meta();
-    return {
-      schemaVersion: SCHEMA_VERSION,
-      events,
-      tasks: tasks.count,
-      bytes: pageCount.page_count * pageSize.page_size,
-      headOffset: meta.headOffset,
-      headHash: meta.headHash,
-    };
-  }
-
   /** Idempotent per (project, task, code, message); returns 0 when already present. */
   recordDiagnostic(input: DiagnosticInput): number {
     this.assertOpen();
@@ -1395,72 +1333,23 @@ export class EventStore {
       .all(project) as DiagnosticRow[];
   }
 
-  recordImport(input: ImportRecordInput): number {
+  stats(): StoreStats {
     this.assertOpen();
-    const result = this.db
-      .query(
-        "INSERT INTO imports (project, source_path, source_hash, plan_file, plan_hash, created_at, " +
-          "imported_at, node_count, diagnostic_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        input.project,
-        input.sourcePath ?? null,
-        input.sourceHash,
-        input.planFile ?? null,
-        input.planHash ?? null,
-        input.createdAt ?? null,
-        input.importedAt,
-        input.nodeCount,
-        input.diagnosticCount,
-      );
-    return Number(result.lastInsertRowid);
-  }
-
-  latestImport(project: string): ImportRecordRow | null {
-    this.assertOpen();
-    return this.db
-      .query("SELECT * FROM imports WHERE project = ? ORDER BY id DESC LIMIT 1")
-      .get(project) as ImportRecordRow | null;
-  }
-
-  saveLegacyNode(record: LegacyNodeRecord): void {
-    this.assertOpen();
-    this.db
-      .query(
-        "INSERT INTO legacy_nodes (task_id, project, status, attempts, started_at, ended_at, " +
-          "evidence_dir, last_error, worktree, branch, commit_sha, session, checks, node_json, " +
-          "imported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-          "ON CONFLICT(task_id) DO UPDATE SET project = excluded.project, " +
-          "status = excluded.status, attempts = excluded.attempts, started_at = excluded.started_at, " +
-          "ended_at = excluded.ended_at, evidence_dir = excluded.evidence_dir, " +
-          "last_error = excluded.last_error, worktree = excluded.worktree, branch = excluded.branch, " +
-          "commit_sha = excluded.commit_sha, session = excluded.session, checks = excluded.checks, " +
-          "node_json = excluded.node_json, imported_at = excluded.imported_at",
-      )
-      .run(
-        record.taskId,
-        record.project,
-        record.status,
-        record.attempts,
-        record.startedAt,
-        record.endedAt,
-        record.evidenceDir,
-        record.lastError,
-        record.worktree,
-        record.branch,
-        record.commit,
-        record.session,
-        JSON.stringify(record.checks),
-        record.nodeJson,
-        record.importedAt,
-      );
-  }
-
-  listLegacyNodes(project: string): LegacyNodeRow[] {
-    this.assertOpen();
-    return this.db
-      .query("SELECT * FROM legacy_nodes WHERE project = ? ORDER BY task_id")
-      .all(project) as LegacyNodeRow[];
+    const events = this.eventCount();
+    const tasks = this.db
+      .query("SELECT COUNT(*) AS count FROM tasks WHERE node_id NOT LIKE 'integration:%'")
+      .get() as { count: number };
+    const pageCount = this.db.query("PRAGMA page_count").get() as { page_count: number };
+    const pageSize = this.db.query("PRAGMA page_size").get() as { page_size: number };
+    const meta = this.meta();
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      events,
+      tasks: tasks.count,
+      bytes: pageCount.page_count * pageSize.page_size,
+      headOffset: meta.headOffset,
+      headHash: meta.headHash,
+    };
   }
 
   close(): void {

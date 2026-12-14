@@ -1,6 +1,6 @@
 /**
  * Process identity helpers. Liveness is pid + start time, never pid alone:
- * a reused pid must not make a dead owner look alive (RFC §4.7).
+ * a reused pid must not make a dead owner look alive.
  */
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";

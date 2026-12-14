@@ -77,9 +77,9 @@ export function stringFlag(flags: ParsedArgs["flags"], name: string): string | u
   return typeof value === "string" ? value : undefined;
 }
 
-export function numberFlag(flags: ParsedArgs["flags"], name: string, fallback: number): number {
+export function numberFlag(flags: ParsedArgs["flags"], name: string, defaultValue: number): number {
   const value = flags[name];
-  if (typeof value !== "string") return fallback;
+  if (typeof value !== "string") return defaultValue;
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed < 0) {
     throw new HerdError(`flag --${name} needs a non-negative number`);

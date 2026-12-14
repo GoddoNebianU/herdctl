@@ -1,6 +1,6 @@
 /**
- * The scheduler's executor seam. WP-4's omp transport and WP-6's check runner
- * implement this; the scheduler itself never spawns agents or runs checks.
+ * The scheduler's executor seam. The omp transport and the check runner
+ * implement it; the scheduler itself never spawns agents or runs checks.
  *
  * A handle's `done` promise is the single completion signal the scheduler
  * trusts. It carries evidence (for verification) but cannot name a state: the
@@ -65,7 +65,7 @@ export interface AttemptExecutor {
   kill(lease: LeaseRecord): void | Promise<void>;
   /**
    * Optional: claim an existing process whose supervisor died. Only transports
-   * whose child outlives the supervisor (legacy tmux) can return true; an
+   * whose child outlives the supervisor can return true; an
    * un-reattachable attempt is failed and requeued instead of duplicated.
    */
   reattach?(lease: LeaseRecord): boolean;

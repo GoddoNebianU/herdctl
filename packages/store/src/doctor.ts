@@ -221,7 +221,7 @@ export function checkStoreInvariants(store: EventStore): DoctorInvariantsReport 
     invariant(
       "references",
       references,
-      "no orphaned diagnostics or legacy rows",
+      "no orphaned attempts, leases or projections",
       "orphaned references found",
     ),
   ];

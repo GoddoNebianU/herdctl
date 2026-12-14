@@ -3,32 +3,30 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "Herdctl orchestration policy, tools, guards and idle events for omp",
+  "description": "Herdctl orchestration policy and write guard for omp",
   "license": "MIT",
-  "keywords": ["pi-package", "omp-plugin", "herdctl"],
+  "keywords": [
+    "pi-package",
+    "omp-plugin",
+    "herdctl"
+  ],
   "omp": {
     "name": "herdctl",
-    "description": "Herd orchestration policy, read-only/orchestration tools, write guard and idle events",
+    "description": "Herd orchestration policy injection and a heuristic write guard",
     "features": {
       "policy": {
         "description": "Inject herd policy and preferences at session start and before every prompt",
         "default": true,
-        "extensions": ["./ext/policy.ts"]
-      },
-      "tools": {
-        "description": "herd_status/digest/tail/prefs/reflect/plan/next and spawn/send/wait tools",
-        "default": true,
-        "extensions": ["./ext/tools.ts"]
+        "extensions": [
+          "./ext/policy.ts"
+        ]
       },
       "guard": {
         "description": "Heuristically block out-of-root writes and read-only sessions (not a security boundary)",
         "default": false,
-        "extensions": ["./ext/guard.ts"]
-      },
-      "idle": {
-        "description": "Append structured agent_end idle events for herdctl notify",
-        "default": false,
-        "extensions": ["./ext/idle.ts"]
+        "extensions": [
+          "./ext/guard.ts"
+        ]
       }
     }
   }

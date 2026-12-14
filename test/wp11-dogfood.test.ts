@@ -149,7 +149,7 @@ async function waitSettled(host: EmbeddedHost, project: string, timeoutMs = 15_0
   }
 }
 
-describe("WP-11 dogfood: two-node plan through v2 transport and verification", () => {
+describe("Dogfood: two-node plan through the transport and verification", () => {
   test("both nodes succeed with sealed evidence and content-addressed artifacts", async () => {
     const base = temp("herdctl-wp11-dogfood-");
     const repo = join(base, "repo");

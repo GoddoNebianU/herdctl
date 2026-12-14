@@ -1,5 +1,5 @@
 /**
- * OS sandbox probe (RFC §4.13, §8).
+ * OS sandbox probe.
  *
  * Availability is proven by running bwrap once, never inferred from a path
  * lookup alone. A failed or absent probe returns `mode: "none"` with the

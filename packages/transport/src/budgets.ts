@@ -1,5 +1,5 @@
 /**
- * Hard budget enforcement (RFC §4.8). Limits are checked by the supervisor
+ * Hard budget enforcement. Limits are checked by the supervisor
  * and, where omp supports it, also passed to the child (`--max-cost`,
  * `--max-time`) so a wedged supervisor is not the only defense.
  */
@@ -103,7 +103,7 @@ export class BudgetTracker {
 
   /**
    * At settle, a cap that depends on usage the provider never reported is a
-   * hard failure: unknown is not zero (RFC §4.8, §7).
+   * hard failure: unknown is not zero.
    */
   settleUnknownBreach(usage: UsageSnapshot): BudgetBreach | null {
     if (!usage.unknown) return null;
@@ -139,7 +139,7 @@ export class DeadlineExceededError extends Error {
 
 /**
  * Runs one check under a hard wall-clock deadline. The caller owns process
- * termination (WP-6); this helper guarantees the result is a typed timeout
+ * termination; this helper guarantees the result is a typed timeout
  * instead of an unbounded await.
  */
 export async function withCheckDeadline<T>(

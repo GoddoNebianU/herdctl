@@ -79,7 +79,7 @@ export function readEvidence(evidenceDir: string): VerificationManifest {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new VerificationError(`evidence manifest "${path}" has an unknown schema`, "evidence_error");
   }
-  if (!("schema" in value) || value.schema !== "herd.v2.verification") {
+  if (!("schema" in value) || value.schema !== "herd.verification") {
     throw new VerificationError(`evidence manifest "${path}" has an unknown schema`, "evidence_error");
   }
   if (

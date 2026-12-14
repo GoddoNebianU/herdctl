@@ -1,5 +1,5 @@
 /**
- * Deterministic attempt worktrees (RFC §4.7).
+ * Deterministic attempt worktrees.
  *
  * Every attempt gets its own git worktree and branch under
  * `<stateDir>/runs/<project>/<node>/<attempt>/wt`. A path is never reused: if

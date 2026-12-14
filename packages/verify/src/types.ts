@@ -76,7 +76,7 @@ export interface VerificationFailure {
 export type VerificationStatus = "succeeded" | "awaiting_approval" | "failed";
 
 export interface VerificationManifest {
-  schema: "herd.v2.verification";
+  schema: "herd.verification";
   taskId: string;
   project: string;
   attempt: number;

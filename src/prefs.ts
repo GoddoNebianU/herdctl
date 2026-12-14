@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { HerdError } from "./errors";
-import { shellQuote } from "./tmux";
+import { shellQuote } from "./shell";
 
 export type JsonValue =
   | string
@@ -43,7 +43,8 @@ export interface ResolvedPreference extends PreferenceEntry {
 export interface UnsetResult {
   path: string;
   key: string;
-  removed: boolean;
+  /** True when the key existed in the user file. */
+  existed: boolean;
   value: JsonValue | null;
   source: PreferenceSource | null;
 }
@@ -177,8 +178,8 @@ export function unsetPreference(key: string, path = preferencesPath()): UnsetRes
   if (!key.trim()) throw new HerdError("preference key is empty");
   ensurePreferences(path);
   const file = readPreferencesFile(path);
-  const removed = Object.hasOwn(file, key);
-  if (removed) {
+  const existed = Object.hasOwn(file, key);
+  if (existed) {
     delete file[key];
     writePreferences(path, file);
   }
@@ -186,7 +187,7 @@ export function unsetPreference(key: string, path = preferencesPath()): UnsetRes
   return {
     path,
     key,
-    removed,
+    existed,
     value: hasDefault ? cloneValue(DEFAULT_PREFERENCES[key]!) : null,
     source: hasDefault ? "default" : null,
   };

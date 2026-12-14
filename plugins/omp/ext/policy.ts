@@ -63,7 +63,7 @@ export function buildPolicyBlock(input: PolicyInput, maxBytes = SESSION_BLOCK_BY
     `Ready: ${clip(input.ready.length > 0 ? input.ready.join(", ") : "none", 240)}`,
     `Status: ${clip(input.status || "(no STATUS.md)", 360)}`,
     `Prefs: ${clip(input.prefs || "(none)", 400)}`,
-    "Tools: herd_status, herd_digest, herd_tail, herd_prefs, herd_reflect, herd_plan, herd_next, herd_spawn, herd_send, herd_wait. CLI fallback: herdctl.",
+    "Workflow: herdctl status / wait / task read the event log; herdctl run executes a plan; approve and integrate are human-gated.",
     "</herd-policy>",
   ];
   return truncateText(lines.join("\n"), maxBytes, "\n…\n</herd-policy>").text;
@@ -75,7 +75,7 @@ export function buildTurnBlock(input: PolicyInput, maxBytes = TURN_BLOCK_BYTES):
   const lines = [
     `<herd v="1" agent="${attr(clip(input.agent, 32))}" role="${attr(clip(input.role, 16))}" mode="${attr(clip(input.mode, 12))}">`,
     `Write only: ${clip(roots, 120)}. Ready: ${clip(ready, 80)}.`,
-    "Use herd_* tools; no ship/pages; spawn only when the user asks.",
+    "Use the herdctl CLI; read state from the daemon, never from a pane.",
     "</herd>",
   ];
   return truncateText(lines.join("\n"), maxBytes, "\n…\n</herd>").text;

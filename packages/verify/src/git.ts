@@ -62,7 +62,7 @@ function parseStatusPaths(status: string): string[] {
 /**
  * Snapshot the exact revision a verification attempt is testing. `dirtyHash`
  * covers both the porcelain status and the unstaged diff, so equal HEADs with
- * different worktree content are distinguishable (RFC §4.10 step 1).
+ * different worktree content are distinguishable.
  */
 export async function snapshotAttempt(cwd: string): Promise<AttemptSnapshot> {
   const inside = await git(cwd, ["rev-parse", "--is-inside-work-tree"]);

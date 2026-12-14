@@ -72,15 +72,6 @@ export class StoreClosedError extends StoreError {
   }
 }
 
-export class LegacyStateError extends StoreError {
-  constructor(
-    code: string,
-    message: string,
-  ) {
-    super(code, message);
-  }
-}
-
 function describe(entry: StoreDiagnosis): string {
   const where: string[] = [];
   if (entry.offset !== undefined) where.push(`offset=${entry.offset}`);

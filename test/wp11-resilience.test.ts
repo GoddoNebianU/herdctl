@@ -240,14 +240,14 @@ describe("WP-11 completion approval", () => {
   }, 30_000);
 });
 
-describe("WP-11 CLI cutover", () => {
+describe("CLI execution", () => {
   const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 
   function cliEnv(root: string, extra: Record<string, string> = {}): Record<string, string> {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (value === undefined) continue;
-      if (["HERD_STATE_DIR", "HERD_PLAN", "HERD_ENGINE", "HERD_EXECUTOR", "XDG_DATA_HOME", "HERD_DB"].includes(key)) continue;
+      if (["HERD_STATE_DIR", "HERD_PLAN", "HERD_EXECUTOR", "XDG_DATA_HOME", "HERD_DB"].includes(key)) continue;
       env[key] = value;
     }
     env.NO_COLOR = "1";
@@ -255,7 +255,7 @@ describe("WP-11 CLI cutover", () => {
     return { ...env, ...extra };
   }
 
-  test("herdctl run defaults to v2 and executes with the scheduled executor", async () => {
+  test("herdctl run executes a plan with the scheduled executor", async () => {
     const base = temp("herdctl-wp11-cli-");
     const repo = join(base, "repo");
     mkdirSync(repo, { recursive: true });
@@ -307,30 +307,4 @@ describe("WP-11 CLI cutover", () => {
     }
   }, 60_000);
 
-  test("HERD_ENGINE=v1 still dry-runs the legacy runner through herdctl run", () => {
-    const base = temp("herdctl-wp11-cli-v1-");
-    const planFile = join(base, "plan.json");
-    const plan = makePlan("wp11-cli-v1", [{ id: "a", checks: ["true"] }]);
-    writeFileSync(planFile, JSON.stringify(planDocument(plan)));
-    const result = Bun.spawnSync(
-      [process.execPath, "run", CLI, "run", "--file", planFile, "--dry-run", "--json"],
-      {
-        cwd: base,
-        env: cliEnv(join(base, "state-root"), { HERD_ENGINE: "v1" }),
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    expect({ code: result.exitCode, stderr: result.stderr.toString() }).toEqual({
-      code: 0,
-      stderr: "",
-    });
-    const summary = JSON.parse(result.stdout.toString()) as {
-      dryRun: boolean;
-      actions: Array<{ node: string; session: string }>;
-    };
-    expect(summary.dryRun).toBe(true);
-    expect(summary.actions.map((action) => action.node)).toEqual(["a"]);
-    expect(summary.actions[0]?.session).toContain("hctl-wp11-cli-v1-a");
-  });
 });

@@ -1,5 +1,5 @@
 /**
- * Capability manifests (RFC §4.13, §8).
+ * Capability manifests.
  *
  * A manifest is compiled from the plan role and node scope for one task
  * attempt. Defaults are least privilege: read the repo, run checks, no write,

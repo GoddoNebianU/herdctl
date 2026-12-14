@@ -8,10 +8,10 @@ import {
   StoreIntegrityError,
   StoreMigrationError,
   StoreVersionError,
-  V1_SCHEMA_SQL,
+  BASELINE_SCHEMA_SQL,
   openStore,
-  v1EventHash,
-  type V1EventRow,
+  baselineEventHash,
+  type BaselineEventRow,
 } from "../packages/store/src/index";
 import { canonicalJson } from "../packages/core/src/index";
 
@@ -210,9 +210,9 @@ describe("tamper detection", () => {
   });
 });
 
-function insertV1Event(db: Database, input: Omit<V1EventRow, "hash">): string {
-  const row: V1EventRow = { ...input, hash: "" };
-  const hash = v1EventHash(input.prev_hash, row);
+function insertBaselineEvent(db: Database, input: Omit<BaselineEventRow, "hash">): string {
+  const row: BaselineEventRow = { ...input, hash: "" };
+  const hash = baselineEventHash(input.prev_hash, row);
   db.query(
     "INSERT INTO events (task_id, seq, ts, type, project, attempt, lease_epoch, actor_kind, " +
       "actor_id, reason, idempotency_key, payload, prev_hash, hash) " +
@@ -236,25 +236,25 @@ function insertV1Event(db: Database, input: Omit<V1EventRow, "hash">): string {
   return hash;
 }
 
-function emptyV1Store(dir: string): { path: string; db: Database } {
-  const path = join(dir, "legacy.db");
+function emptyBaselineStore(dir: string): { path: string; db: Database } {
+  const path = join(dir, "baseline.db");
   const db = new Database(path, { create: true });
-  db.run(V1_SCHEMA_SQL);
+  db.run(BASELINE_SCHEMA_SQL);
   db.query("INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)").run(
     1,
     TS,
-    "v1 baseline",
+    "baseline",
   );
   db.run("PRAGMA user_version = 1");
   return { path, db };
 }
 
 describe("schema migrations", () => {
-  test("v1 store schema migrates forward and rebuilds its projection", async () => {
+  test("a baseline store migrates forward and rebuilds its projection", async () => {
     await withTempDir((dir) => {
-      const { path, db } = emptyV1Store(dir);
+      const { path, db } = emptyBaselineStore(dir);
       try {
-        const created: Omit<V1EventRow, "hash"> = {
+        const created: Omit<BaselineEventRow, "hash"> = {
           offset: 0,
           task_id: "m/a",
           seq: 1,
@@ -270,8 +270,8 @@ describe("schema migrations", () => {
           payload: canonicalJson({ nodeId: "a", specHash: "seed-spec", priority: 0 }),
           prev_hash: null,
         };
-        const createdHash = insertV1Event(db, created);
-        insertV1Event(db, {
+        const createdHash = insertBaselineEvent(db, created);
+        insertBaselineEvent(db, {
           offset: 0,
           task_id: "m/a",
           seq: 2,
@@ -293,7 +293,7 @@ describe("schema migrations", () => {
 
       const store = openStore(path);
       try {
-        expect(store.stats().schemaVersion).toBe(3);
+        expect(store.stats().schemaVersion).toBe(4);
         expect(store.eventCount()).toBe(2);
         expect(store.verifyChain().ok).toBe(true);
         expect(store.verifyProjection()).toEqual([]);
@@ -310,20 +310,20 @@ describe("schema migrations", () => {
         const versions = raw.query("SELECT version FROM schema_migrations ORDER BY version").all() as {
           version: number;
         }[];
-        expect(versions.map((row) => row.version)).toEqual([1, 2, 3]);
+        expect(versions.map((row) => row.version)).toEqual([1, 2, 3, 4]);
         const userVersion = raw.query("PRAGMA user_version").get() as { user_version: number };
-        expect(userVersion.user_version).toBe(3);
+        expect(userVersion.user_version).toBe(4);
       } finally {
         raw.close();
       }
     });
   });
 
-  test("a v1 store with a broken hash chain is not blessed", async () => {
+  test("a baseline store with a broken hash chain is not blessed", async () => {
     await withTempDir((dir) => {
-      const { path, db } = emptyV1Store(dir);
+      const { path, db } = emptyBaselineStore(dir);
       try {
-        insertV1Event(db, {
+        insertBaselineEvent(db, {
           offset: 0,
           task_id: "m/a",
           seq: 1,

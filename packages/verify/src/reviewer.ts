@@ -6,7 +6,7 @@ import type { EvidenceAudit, VerificationIdentity, VerificationManifest, Verifie
 /**
  * A verifier-facing view of the attempt worktree. Reads resolve inside the
  * root; every write method throws, so an in-process reviewer cannot edit the
- * evidence it is judging (RFC §4.10, §8).
+ * evidence it is judging.
  */
 export class ReadOnlyWorkspace {
   private readonly realRoot: string;

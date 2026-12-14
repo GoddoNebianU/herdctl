@@ -1,5 +1,5 @@
 /**
- * Typed failures for verification (RFC §4.9, §4.10, §7).
+ * Typed failures for verification.
  *
  * A failure here never means "maybe": checks, evidence and artifacts either
  * prove the attempt or fail it.

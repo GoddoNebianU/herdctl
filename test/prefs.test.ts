@@ -83,7 +83,7 @@ describe("preferences", () => {
       expect(getPreference("games.deploy", path).value).toBe("cloudflare");
 
       const reset = unsetPreference("games.deploy", path);
-      expect(reset.removed).toBe(true);
+      expect(reset.existed).toBe(true);
       expect(reset.source).toBe("default");
       expect(reset.value).toBe("github-pages");
       expect(getPreference("games.deploy", path).value).toBe("github-pages");
@@ -103,10 +103,10 @@ describe("preferences", () => {
       expect(raw["custom.keep"]).toBe("yes");
       expect(raw["games.deploy"]).toBe("cloudflare");
 
-      const removed = unsetPreference("custom.keep", path);
-      expect(removed.removed).toBe(true);
-      expect(removed.source).toBeNull();
-      expect(removed.value).toBeNull();
+      const result = unsetPreference("custom.keep", path);
+      expect(result.existed).toBe(true);
+      expect(result.source).toBeNull();
+      expect(result.value).toBeNull();
       raw = readPreferencesFile(path);
       expect(Object.hasOwn(raw, "custom.keep")).toBe(false);
       expect(raw["games.pages.base"]).toBe("./");

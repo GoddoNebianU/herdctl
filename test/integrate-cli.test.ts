@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { waitForDaemon, waitForDaemonStop } from "../src/v2";
+import { waitForDaemon, waitForDaemonStop } from "../src/daemon";
 import { initGitRepo, tempDir } from "./support/scheduler-fixture";
 
 const cleanup: Array<() => void> = [];

@@ -1,5 +1,5 @@
 /**
- * Approval lifecycle (RFC §4.13, §8).
+ * Approval lifecycle.
  *
  * An approval is bound to one task, attempt, action, scope and subject
  * identity, expires, and carries a single-use token. The token itself is never

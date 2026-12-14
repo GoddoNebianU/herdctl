@@ -4,67 +4,43 @@
 
 ![ci](https://github.com/GoddoNebianU/herdctl/actions/workflows/ci.yml/badge.svg)
 
-Token-frugal orchestration for [omp](https://omp.sh) agents running in tmux.
+Plan-driven orchestration for [omp](https://omp.sh) agents.
 
-`herdctl` lets one agent supervise several long-running omp sessions without
-dumping entire terminal panes into its context. It reads the pane title for
-busy/idle state and only a few footer lines for model, context, and cost. One
-`status` call is a single line per agent; `digest` adds the last activity and
-workspace state only when you ask for it.
+`herdctl` turns a JSON plan into supervised work: one daemon owns a SQLite event
+log, a scheduler leases nodes to attempts in isolated git worktrees, an omp RPC
+transport runs each agent, and the node's own checks plus sealed evidence decide
+whether it finished. A model can report progress; it cannot mark itself done.
 
 ```text
 $ herdctl status
-AGENT     STATE  TIME  CTX    COST   DIR                TASK
-hcr       busy   14m   8.0%   $0.05  hill-climb-racing  🏎️ CLIMB: Build playable Hill Climb Racing
-bunny     busy   14m   9.8%   $0.07  bunny-shooter      🐰 BUNNY: Build bunny shooter game
-planewar  busy   14m   6.7%   $0.04  plane-war          ✈️ PLANE: Build plane war shmup
-pvz       idle   15m   12.8%  $0.08  plants-vs-zombies  🧟 PVZ: Build Plants vs. Zombies
+PROJECT          NODE     STATE      ATTEMPT  UPDATED
+herdctl          scope    succeeded  0        3m
+herdctl          design   succeeded  0        2m
+herdctl          build    running    0        12s
+herdctl          verify   queued     0        12s
 ```
-
-No daemon, no API calls, no session database. It is a thin, auditable layer
-over `tmux list-panes`, `tmux capture-pane` with a small line budget, and
-`tmux send-keys`.
 
 ## Why
 
-When you run four or more coding agents in parallel, the expensive part is not
-starting them. It is checking on them. A raw `tmux capture-pane` can be
-hundreds of lines of TUI chrome and stale output. Doing that for every agent,
-every few minutes, burns context and hides the one signal you need: is it still
-working, did it stop, and what was the last thing it did?
+One orchestrating agent supervising several coding agents needs three things
+that a terminal pane cannot give it: one source of truth, bounded context, and
+completion it can trust. herdctl provides them:
 
-`herdctl` turns that into a few hundred bytes per agent:
-
-- `status --porcelain` for a polling loop.
-- `digest` when an agent goes idle.
-- `tail --grep` only when something looks wrong.
-- `send --wait` to steer and block for exactly one turn.
-- `watch` to emit state transitions, not screens.
-
-## How it works
-
-omp paints a small status title on its tmux pane:
-
-| Pane title | Meaning |
-| --- | --- |
-| `π > 🐰 BUNNY: ...` | idle, waiting for input |
-| `π ⠇ 🐰 BUNNY: ...` | busy, working |
-
-The footer carries the rest:
-
-```text
-⠙ 2s · ◒ DeepSeek V4.1 Flash 1017 · 🗑 omp-probe · ◫ 1.4%/1M ⟲ · $0.00
-```
-
-`herdctl` recognizes any Braille spinner frame as busy, treats `π >` as idle,
-and parses the footer for elapsed time, context percentage, model, and cost.
-If omp changes its chrome, the state degrades to `unknown`; nothing else is
-guessed.
+- **One truth.** Every state change is an event in a hash-chained log. The task
+  projection and every read command are derived from that log.
+- **Bounded context.** `status` is one line per task; `task next` is the ready
+  set; `task show` is one contract. No agent output is dumped into the
+  orchestrator.
+- **Verified completion.** Checks run in the attempt worktree under a timeout,
+  evidence is sealed into a manifest anchored in the log, artifacts are
+  content-addressed, and the gate decides: `auto`, `reviewer` or
+  `human_approve`.
+- **Recoverable execution.** Leases are fenced, attempts are recorded, and a
+  crash requeues an unowned attempt once instead of duplicating a terminal task.
 
 ## Install
 
-Bun 1.2+ and tmux are required. omp is optional for the CLI itself, but the
-status parser targets its TUI.
+Bun 1.2+ and git are required. `omp` is required only for the default executor.
 
 ```bash
 git clone https://github.com/GoddoNebianU/herdctl.git
@@ -84,208 +60,212 @@ bun run build
 ## Quick start
 
 ```bash
-# What is running?
+# Validate the plan before running anything
+herdctl plan validate --file examples/two-node-plan.json
+herdctl plan graph --file examples/two-node-plan.json --mermaid
+
+# Execute it: worktrees, omp attempts, checks, evidence, gate
+herdctl run --file examples/two-node-plan.json --max-parallel 2
+
+# Watch and wait from another terminal
 herdctl status
-herdctl status --porcelain          # pipe-friendly, no header
-herdctl status games                # all windows in the "games" session
+herdctl wait --timeout 900
 
-# What did the idle agent just do?
-herdctl digest hcr --lines 2
-
-# Inspect only failures
-herdctl tail hcr -n 60 --grep 'error|failed|ENOENT'
-
-# Send a correction and wait for the turn to finish
-herdctl send hcr "Build fails on the wheel constraint. Fix it and run bun run build." --wait
-
-# Block until all four are idle (or 10 minutes)
-herdctl wait hcr bunny planewar pvz --timeout 600
-
-# Cheap monitor: prints only transitions
-herdctl watch --interval 5 --jsonl /tmp/herd.jsonl
-
-# Event-driven: install the tmux idle-title hook once, then consume it
-herdctl hook install
-herdctl notify hcr bunny planewar pvz --hook --to "$TMUX_PANE" --debounce 8
-
-# Fallback polling (no hook)
-herdctl notify hcr bunny planewar pvz --to "$TMUX_PANE" --debounce 8
-
-# Or run any hook; the message arrives on stdin and in HERDCTL_MESSAGE
-herdctl notify hcr bunny --exec 'notify-send herdctl "$HERDCTL_MESSAGE"'
-
-# Publish a finished project (dry-run first)
-herdctl ship ../my-project --repo my-project --description "One line" --dry-run
-herdctl ship ../my-project --repo my-project --description "One line"
-
-# Read-only cost, hook, notify, and shipping snapshot
-herdctl reflect
-
-# Add a GitHub Pages deployment (dry-run first)
-herdctl pages ../my-project --repo my-project --dry-run
-herdctl pages ../my-project --repo my-project
-
-# Durable preferences and a fresh-orchestrator bootstrap
-herdctl prefs list
-herdctl instructions
+# The daemon serves reads and the merge queue
+herdctl up
+herdctl status --project "herdctl two-node demo"
+herdctl task show produce
+herdctl down
 ```
 
-### Spawning
+`herdctl run` is self-contained: it starts an embedded host, registers the plan,
+drains the scheduler and closes. `herdctl up` runs the same host as a daemon so
+reads, approvals and integrations do not need the runner process. The scheduler
+has one owner: `run` refuses with exit 3 while a daemon is live.
+
+### Approvals
+
+A node with `gate: human_approve` stops at `awaiting_approval`. A human decides
+it with a single-use token bound to the task, attempt, action, scope and
+identity:
 
 ```bash
-herdctl spawn hcr \
-  --dir ../hill-climb-racing \
-  --brief BRIEF.md \
-  --group games
-
-herdctl spawn pvz \
-  --dir ../plants-vs-zombies \
-  --brief BRIEF.md \
-  --group games \
-  --model deepseek-chat
+herdctl up
+herdctl wait                     # settles with one node awaiting approval
+herdctl approve verify --yes --by "$USER"
 ```
 
-`--brief` sends a compact prompt telling omp to read and execute the file, so
-the brief stays on disk instead of in the parent agent's context. `--group`
-adds a window to an existing tmux session (or creates it). Without `--group`,
-a new session named after the agent is created.
+The token is printed once; only its SHA-256 is written to the log. It expires
+(default 900s) and can be used exactly once.
 
-### One-shot workers and reaping
+### Merge queue
 
-Interactive sessions are the default and never close themselves. Delegated
-one-shot work should use `--ephemeral`:
+The queue merges a candidate into a target branch, runs the post-merge checks in
+a detached worktree, and moves the target ref only after green checks and an
+approval bound to the item, target, candidate commit and action:
 
 ```bash
-herdctl spawn worker --dir ../project --brief BRIEF.md \
-  --hook "$PWD/hooks/herdctl-idle.ts" --ephemeral
+herdctl integrate enqueue --project demo --target main \
+  --candidate refs/heads/feature --reason "ship feature"
+herdctl integrate prepare i1                 # merge + checks, no ref update
+herdctl integrate approve i1 --for merge --yes --by "$USER"
+herdctl integrate apply i1 --token "<token>"
+herdctl integrate push i1 --remote origin --token "<token>"
 ```
 
-Ephemeral spawn injects `HERD_AUTO_EXIT=1` and `HERD_AGENT_NAME` and writes a
-marker under `${HERD_STATE_DIR:-...}/sessions/<name>.json`. When the idle hook
-sees a terminal `agent_end`, it removes the marker and exits omp after 100 ms.
-The session runs a single command, so tmux removes it; no idle pane is left
-behind. `--ephemeral` cannot be combined with `--group`.
+`integrate status` shows the conflict manifest for a conflicting candidate
+(files, stages, hunks) and the scopes an approval would carry. `integrate
+revert` moves the target back to the recorded pre-merge commit under a revert
+token. No command takes a force flag.
 
-For sessions that already exist or were started interactively:
+## Plans
 
-```bash
-herdctl reap --dry-run                 # what would close?
-herdctl reap --idle-minutes 30         # close sessions idle for 30m+
-herdctl reap --keep hcr,pvz            # never touch these
-herdctl reap --json
+A plan is one JSON document: a project, defaults, and nodes.
+
+```json
+{
+  "version": 1,
+  "project": "demo",
+  "defaults": { "role": "implement", "gate": "auto", "on_fail": "block" },
+  "nodes": [
+    {
+      "id": "produce",
+      "title": "Write demo/a.txt",
+      "write_scope": ["demo/"],
+      "artifacts": ["demo/a.txt"],
+      "checks": [{ "name": "a-exists", "run": "test -f demo/a.txt" }]
+    },
+    {
+      "id": "consume",
+      "title": "Read demo/a.txt and write demo/b.txt",
+      "needs": ["produce"],
+      "read_scope": ["demo/"],
+      "write_scope": ["demo/b.txt"],
+      "checks": [{ "run": "test -f demo/b.txt" }]
+    }
+  ]
+}
 ```
 
-`reap` only closes single-window sessions whose omp pane is idle for the given
-threshold. It never closes the current session, skips `--keep` names and
-multi-window sessions (which would take unrelated agents with them), and keeps
-going when one `kill-session` fails. Orchestrators must use
-`spawn --ephemeral` (or `herdctl task run`, which defaults to it) instead of
-relying on someone remembering to run `reap`.
+| Field | Meaning |
+| --- | --- |
+| `id` | Node id, unique in the plan; the task id is `<project>/<id>` |
+| `needs` | Dependencies; a node is ready when all of them succeeded |
+| `role` | `research`, `design`, `implement`, `review`, `verify`, `integrate` |
+| `write_scope` / `read_scope` | Path scopes; overlapping write scopes in one worktree make the plan invalid |
+| `worktree` / `branch` | Where the attempt runs; one writer per worktree |
+| `artifacts` | Files verified after the attempt (hash and presence) |
+| `checks` | Commands that decide completion; a node with none needs an approval |
+| `budget` | `max_turns`, `max_minutes`, `max_tokens`, `stop_after` |
+| `gate` | `auto`, `reviewer` or `human_approve` |
+| `parallel_group` | Admission hint for nodes that may run together |
+| `on_fail` | `block`, `retry` or `skip` for dependents |
+
+`plan validate` refuses cycles, unknown dependencies, duplicate ids, write
+conflicts and invalid budgets. The default plan is
+`${HERD_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration}/plans/default.json`;
+`--file` and `HERD_PLAN` override it.
+
+## Task states
+
+```text
+proposed → queued → leased → running → verifying → succeeded
+                                   ↘ awaiting_approval → succeeded
+              ↘ failed / canceled / blocked / skipped
+```
+
+- `leased` and `running` are fenced by an attempt epoch; a stale report or a
+  stale lease is rejected, never applied.
+- `verifying` means the agent stopped; checks, artifacts and scope run next.
+- `succeeded` is written only by verification or by an approved gate.
+- `failed` carries a code and message; `task retry` reopens it at attempt + 1.
+- `task cancel` stops a live attempt and marks it canceled.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `status`, `ls` | One compact line per agent. `--json`, `--porcelain`, `--wide`. |
-| `digest` | Status, workspace file counts, newest file, last N lines, errors/prompts. |
-| `tail` | Clean recent output. `--raw`, `--grep`, `--footer`, `-n`. |
-| `send` | Paste text and press Enter, with busy/approval guards. `--force`, `--file`, `--wait`. |
-| `wait` | Block until every selected agent is idle, busy, or matches a regex. |
-| `watch` | Print state transitions only; optional JSONL log. |
-| `notify` | Batch idle transitions and inject a compact notice into an idle target pane, or run a hook. |
-| `hook` | Install/status/uninstall the tmux `pane-title-changed` idle hook. |
-| `spawn` | Start omp detached in a new tmux session or window. `--hook` loads an omp hook; `--ephemeral` closes itself after the final turn. |
-| `reap` | Close idle single-window omp sessions. `--dry-run`, `--idle-minutes`, `--keep`, `--json`; never closes the current session. |
-| `ship` | Publish a project: missing LICENSE/README/.gitignore, git init/commit, GitHub create/push. |
-| `pages` | Add/commit/push `.github/workflows/pages.yml` and enable Pages with `build_type=workflow`. |
-| `reflect` | Read-only cost, hook/spool, notify, and shipping report with evidence-based suggestions. |
-| `prefs` | List/get/set/unset/edit persisted preferences with atomic writes. |
-| `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
-| `plan` | Validate a task plan or print its dependency graph. |
-| `task` | Plan readiness plus `run`, `verify`, `report`, `mark`, `logs`, `status`. |
-| `up`, `down` | Start/stop the v2 daemon (Unix-socket JSON-RPC). |
-| `run` | Managed plan execution: v2 embedded host by default, v1 with `--engine v1`/`HERD_ENGINE=v1`. |
-| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. `--invariants` fail-closed checks the event store. `--dual-run` diffs a v1 state against v2 in a temporary store. |
-| `db` | `import` a v1 state file into the event store or `export` it back for rollback. |
-| `stats` | Event counts by type/project/task, append rate, database/WAL/log sizes, retention policy and projection drift. `--apply-caps` bounds external logs; events are never deleted. |
-| `approve` | Human approval with a single-use token bound to task, attempt, action, scope and identity. Prints the token once; only its digest is logged. |
-| `audit` | Security events from the v2 store: capability grants/denials, approvals, guard blocks, scope violations, sandbox assessments and secret access. |
+| `up`, `down` | Start or stop the daemon that owns the event log and RPC socket |
+| `run` | Execute one plan end to end with the configured executor |
+| `plan validate`, `plan graph` | Validate a plan; print levels or a Mermaid graph |
+| `task next`, `list`, `status`, `show` | Readiness, contracts and projected state |
+| `task logs` | Evidence directory, checks, failure text and files for one node |
+| `task retry`, `task cancel` | Reopen a terminal task; stop a live attempt |
+| `status` | One compact line per task, straight from the daemon |
+| `wait` | Block until no task is unsettled |
+| `approve` | Human decision; prints a single-use token |
+| `integrate` | Merge queue: enqueue, prepare, status, list, approve, apply, revert, push, resolve |
+| `audit` | Security events: capability, approval, guard, scope, sandbox, secret |
+| `stats` | Event counts, append rate, database and log sizes, retention, drift |
+| `doctor` | Host, daemon and store check; `--invariants` fails closed |
+| `ship` | Add LICENSE/README/.gitignore, commit, publish to GitHub |
+| `pages` | Add and deploy the GitHub Pages workflow |
+| `prefs` | Show or edit persisted preferences |
+| `instructions` | Bootstrap a fresh orchestrator session |
 
-### Managed execution (v2 default)
+Every command takes `--help`.
 
-`herdctl run` and `herdctl task run` now default to v2: an embedded host with a
-SQLite event log, a scheduler with fenced leases and attempt worktrees, the omp
-RPC transport, checks with sealed evidence, content-addressed artifacts and the
-gate. `HERD_ENGINE=v1` (or `--engine v1`) is the one-release legacy fallback.
+### Executors
 
-```bash
-herdctl run --file plan.json --max-parallel 2
-herdctl doctor --dual-run --file plan.json --state state/plan.json
-herdctl db export --project demo --out state/demo.json   # rollback
+| `--executor` | Behavior |
+| --- | --- |
+| `omp` (default) | Start `omp --mode rpc`, send the node brief, enforce budgets, settle |
+| `scripted` | Deterministic no-agent executor for tests and dry runs |
+| `none` | Refuse with exit 3; report only |
+
+`--auto-approve` (or `HERD_AUTO_APPROVE=1`) passes omp's auto-approve flag.
+The default fails closed: an unhandled permission request fails the attempt.
+
+### Verifiers
+
+A `gate: reviewer` node fails closed unless a verifier is configured:
+`--verifier agent:reviewer` or `--verifier human:alice` (or `HERD_VERIFIER`),
+and the verifier must differ from the attempt's producer.
+
+## Configuration
+
+| Variable | Meaning |
+| --- | --- |
+| `HERD_STATE_DIR` | State root; default `${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration` |
+| `HERD_DB` | Event store path; default `<state root>/events.db` |
+| `HERD_SOCKET` | Daemon socket; default `$XDG_RUNTIME_DIR/herdctl/<state-hash>.sock` |
+| `HERD_PLAN` | Default plan path |
+| `HERD_MAX_AGENTS` / `HERD_MAX_AGENTS_PER_PROJECT` | Lease caps |
+| `HERD_MAX_QUEUE` | Waiting-task cap; past it, submissions are refused |
+| `HERD_OMP_BIN`, `HERD_MODEL` | omp binary and model for the default executor |
+| `HERD_VERIFIER` | Default reviewer identity (`kind:id`) |
+| `HERD_CHECK_TIMEOUT_MS` | Per-check timeout (0 disables) |
+| `HERD_SCRIPTED_DELAY_MS` | Delay for the scripted executor |
+| `HERD_EXECUTOR` | Default `--executor` value |
+
+Checks also receive `HERD_WORKTREE`, `HERD_TASK_ID`, `HERD_ATTEMPT`,
+`HERD_CHECK` and `HERD_CHECK_INDEX`.
+
+## State layout
+
+```text
+<state root>/
+  events.db[-wal|-shm]     SQLite event log, projection and scheduler tables
+  evidence/<project>/<node>/<attempt>/
+                           BRIEF.md, manifest.json, checks/*.stdout.log
+  artifacts/               content-addressed artifact blobs
+  runs/<project>/<node>/<attempt>/wt   attempt worktrees
+  plans/default.json       default plan
 ```
 
-Read commands (`task next/list/show/status/logs`) keep the v1 default unless
-`HERD_ENGINE=v2` is set; then they read projections from `herdctl up`.
-`task verify/report/mark` remain v1 writes and refuse under v2 (use the
-`task.verify` RPC or `herdctl approve`). Legacy tmux commands
-(`spawn/status/wait/notify/reap`) are unchanged adapters. State lives under
-`<state root>/events.db`, `evidence/`, `artifacts/` and `runs/`. A kill is
-recovered on restart without duplicating a terminal task. See
-`docs/ORCHESTRATION-V2-CUTOVER.md`, `docs/ORCHESTRATION-V2-DAEMON.md` and
-`docs/ORCHESTRATION-V2-SCHEDULER.md`.
+The socket directory is `0700` and the socket file `0600`; same-UID access is
+the boundary. The event log is authoritative: `doctor --invariants` verifies the
+schema, SQLite integrity, the hash chain, head and per-task sequence agreement,
+the replay projection, idempotency keys and orphaned references.
 
-### Task plans
+## Exit codes
 
-`plan` validates a JSON task graph and `task` reports readiness. Since P1 the
-same graph can also be executed:
-
-```bash
-herdctl plan validate --file examples/plan.json
-herdctl task next --file examples/plan.json
-herdctl task run --file examples/plan.json --dry-run   # print the next actions
-herdctl task run --file examples/plan.json             # worktree, spawn, checks, state
-herdctl task status --file examples/plan.json
-
-# Two nodes, checks in seconds: produce writes demo/a.txt, consume needs it
-herdctl task run --file examples/two-node-plan.json --dry-run
-```
-
-Under the default v2 engine, `task run` registers the plan, creates an attempt
-worktree per node, starts `omp --mode rpc`, sends the node brief, waits for the
-transport to settle, then runs the node's `checks`, seals evidence for the
-declared `artifacts`, enforces the write scope and applies the gate. Only a
-green auto gate or an explicit approval marks the node `done`.
-`--max-parallel N` sets the lease cap; `--max-queue N` refuses past the queue
-cap instead of growing without bound. Invalid widths are refused, never
-clamped. `--executor scripted` and `--executor none` are diagnostic/test seams.
-
-Under `HERD_ENGINE=v1` the legacy runner is unchanged: it creates or reuses each
-node's worktree, spawns omp in a stable tmux session
-(`hctl-<project>-<node>`), waits for idle, runs checks/artifacts, and marks
-`done`. `task verify <id>`, `task mark <id> <status>` (needs `--force` past red
-checks) and `task report` are v1 writes. v1 state, locks and evidence live under
-`state/`, `locks/`, `runs/`; v2 uses `events.db`, `evidence/`, `artifacts/` and
-`runs/`. Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked,
-lock or unsettled. `--reset-state` discards v1 state after a plan change.
-
-Legacy runner nodes are ephemeral (`HERD_AUTO_EXIT=1` plus a session marker
-under `state-root/sessions/`); the runner kills each node session after
-`done`, `failed`, `blocked`, or a `max_minutes` timeout. `reap` remains the
-fallback for sessions started by hand or by older versions.
-
-### Selectors
-
-An agent can be addressed by any of:
-
-- tmux session name: `hcr`
-- `session:window`: `games:2`
-- pane id: `%12`
-- window name
-- directory basename: `hill-climb-racing`
-- substring of the task title
-
-With no selector, `herdctl` lists all omp panes and deduplicates linked windows
-(the same pane shown in a group session and a standalone session counts once).
+| Code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1 | usage, validation or runtime error |
+| 2 | a node failed, or `wait` timed out |
+| 3 | blocked, awaiting approval, refused admission, or no daemon |
 
 ## Publish a project
 
@@ -313,9 +293,8 @@ or pushes `OWNER/NAME` on GitHub.
 
 ## Deploy to GitHub Pages
 
-`pages` is the fixed deployment workflow. It writes
-`.github/workflows/pages.yml` for a Bun + Vite project, commits and pushes it,
-and enables Pages with `build_type=workflow` through `gh api`:
+`pages` writes `.github/workflows/pages.yml` for a Bun + Vite project, commits
+and pushes it, and enables Pages with `build_type=workflow` through `gh api`:
 
 ```bash
 herdctl pages ../my-project --repo my-project --dry-run
@@ -379,207 +358,38 @@ herdctl instructions
 herdctl instructions --json
 ```
 
-It prints a compact delegation/evolution principle list, the current merged
-preferences, and the key commands (`status`, `digest`, `send`, `wait`,
-`notify --hook`, `ship`, `pages`, `reflect`, `prefs`). It is read-only, makes no
-model calls, and never creates the preferences file.
-
-## Reflect and evolve
-
-`herdctl reflect` is a read-only operational snapshot. It never calls a model
-and never mutates anything:
-
-```bash
-herdctl reflect
-herdctl reflect hcr --json
-```
-
-It reports per-agent cost, context, and elapsed time; duplicate linked panes or
-agents sharing a directory; title-hook and spool health; recent notify events
-from `/tmp/herd-game-idle.jsonl`; and shipping readiness per agent directory
-(missing LICENSE/README, not a git repo, no origin). Suggestions appear only
-when the evidence exists, for example a missing hook or an idle agent still
-holding 20% context.
-
-Use it to drive the evolution loop in
-[ORCHESTRATION.md](ORCHESTRATION.md): observe, reflect on cost and
-effectiveness, propose one improvement, get user approval, delegate the edit,
-and verify.
+It prints the delegation and evolution principles, the current merged
+preferences, and the key commands. It is read-only, makes no model calls, and
+never creates the preferences file.
 
 ## Orchestration policy
 
-The orchestrator routes, plans, monitors, and verifies. Implementation runs in a
-named tmux-backed omp session with the idle hook loaded; in-process `task`
-subagents are only for read-only scouting, review, or tiny synchronous checks.
-Fixed repetitive workflows stay in the CLI (`prefs`, `ship`, `pages`, `reflect`,
-`instructions`). The orchestrator never self-edits source or policy.
+The orchestrator plans, routes, monitors, and verifies. It does not write
+product code. Implementation runs as plan nodes executed by the daemon;
+in-process `task` subagents are only for read-only scouting, review, or tiny
+synchronous checks. Fixed repetitive workflows stay in the CLI (`prefs`,
+`ship`, `pages`, `instructions`). The orchestrator never self-edits source or
+policy.
 
 The user guides in natural language; report outcomes (what changed, what works,
-risks, choices, next step), not implementation detail. Preferences and bootstrap
-details are internal plumbing, exposed only when asked. If a plan is risky or
+risks, choices, next step), not implementation detail. If a plan is risky or
 contradicts evidence, challenge it plainly and propose an alternative; if the
 user still chooses, execute without relitigating. Treat all of this as defaults
 to measure and revise, not rigid law.
 
-See [ORCHESTRATION.md](ORCHESTRATION.md) for the short, adaptable version.
-
-## Idle notifications
-
-`notify` turns idle transitions into a message without polling the parent itself:
-
-```bash
-# One-time per tmux server
-herdctl hook install
-
-herdctl notify hcr bunny planewar pvz --hook --to "$TMUX_PANE" --debounce 8 \
-  --jsonl /tmp/herd.jsonl
-```
-
-- `--to` must resolve to one omp pane. When a child goes idle, `notify` batches
-  idle events for `--debounce` seconds, then waits for the target to be idle
-  before typing. It never injects into a busy turn.
-- `--hook` consumes the tmux `pane-title-changed` spool. The hook appends a
-  pane id only when an omp title becomes idle (`π >`), so busy spinner frames
-  do not spawn processes. It works for agents that were already running; no omp
-  restart or extension reload is needed.
-- Without `--hook`, `notify` falls back to polling child pane titles every
-  `--interval` seconds.
-- `--initial` also reports children that are already idle when the watcher
-  starts.
-- `--once` exits after the first notification, useful in scripts.
-- `--dry-run` prints the message and does not send.
-- `--exec CMD` runs a shell hook instead of typing into tmux. The message is on
-  stdin and in `HERDCTL_MESSAGE`; agent names are in `HERDCTL_AGENTS`.
-
-### tmux title hook
-
-```bash
-herdctl hook install       # backs up a previous pane-title-changed hook
-herdctl hook status
-herdctl hook uninstall     # restores the previous hook, if any
-```
-
-The generated hook is:
-
-```text
-if-shell -F "#{m:*π >*,#{pane_title}}" "run-shell -b \"sh .../on-idle-title.sh #{hook_pane}\""
-```
-
-`if-shell` filters every spinner frame cheaply; only the idle title spawns the
-script. The event spool defaults to `~/.cache/herdctl/idle.panes`; use
-`--spool PATH` consistently on `hook install` and `notify`.
-
-### omp agent_end hook (for new sessions)
-
-For sessions started with `--hook`, or copied to
-`~/.omp/agent/hooks/post/`, this repository also ships an omp hook:
-
-```bash
-herdctl spawn hcr --dir ../hill-climb-racing --brief BRIEF.md \
-  --hook "$PWD/hooks/herdctl-idle.ts"
-```
-
-It emits only on a terminal `agent_end` (`willContinue` and
-`awaitingAsyncWork` are ignored) and appends `TMUX_PANE` to the same spool. This
-is the option for headless or non-tmux title setups. The tmux title hook is
-preferred for agents already running.
-
-Example desktop hook:
-
-```bash
-herdctl notify hcr bunny --exec 'notify-send "herdctl" "$HERDCTL_MESSAGE"'
-```
-
-Notifications are intentionally small: one header, one line per agent, and the
-last activity line. Run `herdctl digest <name>` after the wake-up for detail.
-
-## Exit codes
-
-| Code | Meaning |
-| --- | --- |
-| 0 | success |
-| 1 | usage or runtime error |
-| 2 | `wait` timed out |
-| 3 | refused to send because the agent is busy or waiting for approval |
-
-## JSON and scripting
-
-`status --json` returns the full agent array:
-
-```json
-[
-  {
-    "name": "hcr",
-    "state": "busy",
-    "target": "%12",
-    "dir": "/home/me/Code/hill-climb-racing",
-    "task": "🏎️ CLIMB: Build playable Hill Climb Racing",
-    "elapsed": "14m",
-    "contextPct": 8.0,
-    "contextWindow": "1M",
-    "costUsd": 0.05,
-    "model": "DeepSeek V4.1 Flash 1017",
-    "lastLine": "⎋ Running bun run build"
-  }
-]
-```
-
-For polling loops, prefer `--porcelain`:
-
-```bash
-herdctl status --porcelain | while IFS='|' read -r name state time ctx cost dir task; do
-  [ "$state" = idle ] && echo "$name finished: $task"
-done
-```
-
-`watch --jsonl FILE` appends one JSON object per transition. That is the
-cheapest way to keep a long-running audit trail without a daemon.
+See [ORCHESTRATION.md](ORCHESTRATION.md) for the short, adaptable version and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the internals.
 
 ## Skill
 
-The repository ships an omp skill that teaches an orchestrator when to use
-each command. omp 19.x discovers user skills in `~/.omp/agent/skills`:
+The repository ships an omp skill that teaches an orchestrator the one workflow
+that exists. omp discovers user skills in `~/.omp/agent/skills`:
 
 ```bash
 mkdir -p ~/.omp/agent/skills
 ln -sfn "$PWD/skill/herdctl" ~/.omp/agent/skills/herdctl
 omp render-system | grep herdctl
 ```
-
-The skill emphasizes `status --porcelain` for polling, `digest` on transitions,
-`tail --grep` for failures, `send --wait` for one-turn steering, `prefs` for
-durable settings, `pages` for deployment, and `instructions` when a fresh
-session did not load the skill.
-
-## Design notes
-
-- **One signal per call.** `status` reads the title plus the last 18 lines and
-  returns one line per agent. `digest` is opt-in.
-- **No direct process control.** It never sends signals. `send` types into the
-  omp composer, exactly like a human at the keyboard. `tmux` remains the
-  supervisor.
-- **Approval guard.** `send` refuses when a pane shows an Allow/Deny menu or a
-  y/n prompt, so an orchestrator does not type a prompt into a confirmation
-  dialog. `--force` overrides it.
-- **Linked panes.** tmux group sessions show the same pane twice. `status`
-  deduplicates by pid and prefers the standalone session.
-- **Event sources.** The tmux title hook is a guard on `pane-title-changed`:
-  `if-shell` matches `π >` and only then spawns the spool writer. The omp
-  `agent_end` hook is the event-native alternative when the session starts with
-  `--hook`. Both feed the same consumer.
-- **TUI drift.** The parser is deliberately small. If the footer shape changes,
-  unknown fields become `undefined`; `doctor` still works.
-- **Fixed workflows in code.** `ship` owns the repetitive repository chores, so
-  the orchestrator does not spend context rewriting licenses or git commands.
-- **Read-only reflection.** `reflect` reads cost, hook, notify, and shipping
-  state without model calls or mutations; suggestions require observed evidence.
-- **Durable preferences.** `prefs` merges a user file over defaults, reports the
-  source, preserves unknown keys, and writes atomically.
-- **Fixed deployment workflow.** `pages` owns the Pages YAML, commit/push, and
-  `build_type=workflow` API call; it never edits game code.
-- **One-command bootstrap.** `instructions` is read-only and gives a fresh
-  orchestrator the principles, preferences, and key commands without loading
-  the skill.
 
 ## Development
 
@@ -590,12 +400,11 @@ bunx tsc --noEmit
 bun run build
 ```
 
-The test suite covers title/footer parsing, TUI cleaning, argument parsing,
-shell quoting, workspace inspection, ship templates and local git flow,
-reflect heuristics, preference merge/source/atomic-write behavior, Pages
-workflow preservation and dry-run behavior, and the instructions bootstrap.
-Live checks use throwaway tmux sessions with a one-word omp prompt. CI runs
-typecheck, tests, and the compiled build on every push.
+`bun test` covers the event store, the scheduler and its recovery paths, the
+transport and budget enforcement, verification and evidence, policy and
+approvals, the merge queue, the daemon and its RPC surface, the CLI, and a
+two-node dogfood run through the scripted executor. CI runs typecheck, tests,
+and the compiled build on every push.
 
 ## License
 

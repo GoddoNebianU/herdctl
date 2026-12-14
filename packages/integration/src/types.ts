@@ -1,5 +1,5 @@
 /**
- * Merge-queue domain types (WP-8, RFC §4.11).
+ * Merge-queue domain types.
  *
  * An integration item is a serialized candidate for one target branch. It is
  * deliberately not a task: the task projection, its FSM and its approvals stay
@@ -165,7 +165,7 @@ export interface IntegrationScope {
 }
 
 /**
- * WP-7 owns policy. WP-8 only consumes this narrow gate. An absent hook and a
+ * Policy owns approvals. The merge queue only consumes this narrow gate. An absent hook and a
  * hook that returns false are the same answer: no.
  */
 export interface ApprovalHook {

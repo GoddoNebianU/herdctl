@@ -176,7 +176,7 @@ function buildManifest(
   completedAt: string,
 ): VerificationManifest {
   return {
-    schema: "herd.v2.verification",
+    schema: "herd.verification",
     taskId: options.taskId,
     project: options.project,
     attempt: options.attempt,
@@ -198,7 +198,7 @@ function buildManifest(
 }
 
 /**
- * Verify one settled attempt (RFC §4.10): snapshot the revision, run every
+ * Verify one settled attempt: snapshot the revision, run every
  * check under a hard timeout, register and verify artifacts, enforce the write
  * scope, audit the evidence, then apply the gate. Returns a verdict; recording
  * events is a separate, explicit step.
@@ -445,7 +445,7 @@ export interface RecordVerificationOptions {
  * Record a completed verification as events. Green auto gates and approved
  * reviewer gates move the task to `succeeded`; red checks, timeouts, missing or
  * mismatched artifacts and scope violations fail it. Human gates stop at
- * `awaiting_approval` because the approval belongs to WP-7.
+ * `awaiting_approval` because a human or reviewer approval closes it.
  */
 export function recordVerification(
   store: EventStore,

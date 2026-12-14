@@ -1,5 +1,5 @@
 /**
- * Security audit taxonomy (RFC §4.13, §8).
+ * Security audit taxonomy.
  *
  * Audit events are ordinary task events in the same hash-chained log, so
  * `verifyChain` detects after-the-fact edits. The store exposes a query that

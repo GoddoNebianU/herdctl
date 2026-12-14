@@ -12,10 +12,10 @@ import { planDocument, ScriptedExecutor } from "../../packages/scheduler/src/ind
 import { makePlan } from "./scheduler-fixture";
 
 const argv = process.argv.slice(2);
-const flag = (name: string, fallback?: string): string => {
+const flag = (name: string, defaultValue?: string): string => {
   const index = argv.indexOf(`--${name}`);
   if (index >= 0 && argv[index + 1] !== undefined) return argv[index + 1]!;
-  if (fallback !== undefined) return fallback;
+  if (defaultValue !== undefined) return defaultValue;
   throw new Error(`missing --${name}`);
 };
 

@@ -1,8 +1,8 @@
 /**
- * Managed-agent transport for the orchestration v2 substrate (WP-4).
+ * Managed-agent transport: one supervised omp child per attempt.
  *
- * The scheduler consumes {@link AgentTransport}; tmux remains a display-only
- * v1 adapter and is never used for completion here.
+ * The scheduler consumes {@link AgentTransport}; completion comes from the
+ * transport and the checks, never from a pane title.
  */
 export * from "./types";
 export * from "./budgets";

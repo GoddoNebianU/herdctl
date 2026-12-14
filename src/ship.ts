@@ -235,7 +235,7 @@ function ensureOrigin(dir: string, remote: string, force: boolean): void {
   git(dir, ["remote", "set-url", "origin", remote], "git remote set-url origin");
 }
 
-function prepareCreate(dir: string, remote: string, force: boolean): void {
+function prepareDropOrigin(dir: string, force: boolean): void {
   const current = originUrl(dir);
   if (!current) return;
   if (!force) {
@@ -374,7 +374,7 @@ export function runShip(options: ShipOptions): ShipResult {
       git(dir, pushArgs, "git push");
       pushed = true;
     } else {
-      prepareCreate(dir, remote, force);
+      prepareDropOrigin(dir, force);
       const createArgs = [
         "repo",
         "create",

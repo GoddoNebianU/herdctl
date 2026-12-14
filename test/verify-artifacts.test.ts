@@ -29,13 +29,13 @@ describe("content-addressed artifacts", () => {
   test("registers bytes by hash and verifies them", () => {
     const worktree = temp();
     const store = new ArtifactStore(join(temp(), "blobs"));
-    writeFileSync(join(worktree, "report.txt"), "v1\n");
+    writeFileSync(join(worktree, "report.txt"), "one\n");
     const record = store.register(worktree, "report.txt", { mediaType: "text/plain" });
     expect(record.verified).toBe(true);
     expect(record.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(record.bytes).toBe(3);
+    expect(record.bytes).toBe(4);
     expect(store.verifyBlob(record.sha256)).toBe(true);
-    expect(store.read(record.sha256).toString("utf8")).toBe("v1\n");
+    expect(store.read(record.sha256).toString("utf8")).toBe("one\n");
     expect(store.verify(worktree, record).verified).toBe(true);
   });
 
@@ -53,9 +53,9 @@ describe("content-addressed artifacts", () => {
   test("a modified artifact fails verification", () => {
     const worktree = temp();
     const store = new ArtifactStore(join(temp(), "blobs"));
-    writeFileSync(join(worktree, "report.txt"), "v1");
+    writeFileSync(join(worktree, "report.txt"), "one");
     const record = store.register(worktree, "report.txt");
-    writeFileSync(join(worktree, "report.txt"), "v2");
+    writeFileSync(join(worktree, "report.txt"), "two");
     const verified = store.verify(worktree, record);
     expect(verified.verified).toBe(false);
     expect(verified.reason).toBe("artifact_hash_mismatch");

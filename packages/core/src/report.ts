@@ -16,7 +16,7 @@ import {
   readStringArray,
 } from "./validate";
 
-/** Agent report schema, RFC §5.4. Reports are claims, never completions. */
+/** Agent report schema. Reports are claims, never completions. */
 export const REPORT_SCHEMA_VERSION = 1;
 export const REPORT_MAX_BYTES = 64 * 1024;
 
@@ -200,7 +200,7 @@ function readPayload(kind: ReportKind, value: unknown): AgentReport["payload"] {
 
 /**
  * Validate an untrusted report. Unknown versions and kinds are rejected with
- * a typed error rather than guessed (RFC §5.4 invariant 7).
+ * a typed error rather than guessed.
  */
 export function parseAgentReport(value: unknown): AgentReport {
   const raw = readObject(value, "report");
@@ -228,7 +228,7 @@ export function parseAgentReport(value: unknown): AgentReport {
   return { ...envelope, kind: reportKind, payload } as AgentReport;
 }
 
-/** RFC §5.4 invariant 1: task, attempt and lease epoch must match a live lease. */
+/** Invariant: task, attempt and lease epoch must match a live lease. */
 export function assertReportMatchesLease(report: AgentReport, lease: LeaseRef): void {
   if (report.taskId !== lease.taskId) {
     throw new StaleLeaseError(

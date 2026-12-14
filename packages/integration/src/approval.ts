@@ -1,8 +1,8 @@
 /**
- * WP-7 policy adapter for the merge queue (WP-8).
+ * Policy adapter for the merge queue.
  *
  * The queue asks one question per action: may this exact merge/push happen?
- * WP-7 answers it with a capability decision plus a single-use approval bound
+ * The policy service answers it with a capability decision plus a single-use approval bound
  * to project, target, item, candidate commit and action. The queue never
  * duplicates policy: an absent token is a deny, and policy errors keep their
  * stable codes so a replay, expiry, scope or identity mismatch is visible.
@@ -53,7 +53,7 @@ const DEFAULT_IDENTITY = "agent";
 
 /**
  * Audit task id an integration approval binds to. It is a real task-shaped id
- * (`<project>/<nodeId>`) so WP-7 approval events can project; the node id
+ * (`<project>/<nodeId>`) so approval events can project; the node id
  * marks it as audit-only and the scheduler never runs it.
  */
 export function integrationApprovalTaskId(project: string, itemId: string): string {

@@ -1,7 +1,7 @@
 import { IllegalTransitionError, TerminalStateError, UnknownStateError } from "./errors";
 
 /**
- * Canonical task states (RFC §4.4). `proposed` is the admission state; every
+ * Canonical task states. `proposed` is the admission state; every
  * later state is either on the main path or a terminal one.
  */
 export const TASK_STATES = [

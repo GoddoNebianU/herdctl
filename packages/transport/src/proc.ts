@@ -1,5 +1,5 @@
 /**
- * Process-group ownership for managed agents (RFC §4.3, §7).
+ * Process-group ownership for managed agents.
  *
  * A managed child is started with `setsid` (`detached: true`), so its pid is
  * its process-group id. Every signal targets the group; no kill-by-name and no

@@ -14,7 +14,7 @@ import {
   type LogDirStats,
   type StoreDiskSize,
 } from "./observability";
-import { formatBytes } from "./workspace";
+import { formatBytes } from "./ui";
 
 export interface StatsInput {
   store: EventStore;

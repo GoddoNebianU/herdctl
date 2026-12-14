@@ -10,7 +10,7 @@ export const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
 const MIN_CAP_BYTES = 128;
 
 /**
- * A bounded, tail-preserving log file (RFC §4.3, §7.1).
+ * A bounded, tail-preserving log file.
  *
  * Output is written straight to disk up to the cap. Past the cap the newest
  * bytes stay in a bounded in-memory ring and the file is rewritten on close as

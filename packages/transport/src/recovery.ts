@@ -1,5 +1,5 @@
 /**
- * Transport recovery after a daemon crash or restart (RFC §7.2).
+ * Transport recovery after a daemon crash or restart.
  *
  * An RPC child cannot be reattached: its supervisor owned stdin and the event
  * loop. Recovery therefore refuses to pretend the attempt is still running,

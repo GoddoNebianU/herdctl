@@ -6,4 +6,3 @@ export * from "./stream";
 export * from "./verify";
 export * from "./doctor";
 export * from "./stats";
-export * from "./legacy";

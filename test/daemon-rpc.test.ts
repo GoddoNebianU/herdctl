@@ -300,7 +300,7 @@ describe("task lifecycle over RPC", () => {
         expect(submitted).toEqual({ taskId: "p/a", state: "queued", attempt: 0, duplicate: false });
 
         const view = await client.call<Record<string, unknown>>("task.get", { taskId: "p/a" });
-        expect(view.schema).toBe("herd.v2.task");
+        expect(view.schema).toBe("herd.task");
         expect(view.state).toBe("queued");
 
         const canceled = await client.call<{ state: string }>("task.cancel", { taskId: "p/a" });

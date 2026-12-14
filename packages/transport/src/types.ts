@@ -1,8 +1,8 @@
 /**
- * Supervisor-facing types for the managed-agent transport (RFC §4.3, §4.8).
+ * Supervisor-facing types for the managed-agent transport.
  *
- * The scheduler (WP-5) consumes {@link AgentTransport}; it never parses a tmux
- * pane or a TUI. Budgets are hard stops, and settling is a claim that moves a
+ * The scheduler consumes {@link AgentTransport}; it never reads a pane title
+ * or a TUI. Budgets are hard stops, and settling is a claim that moves a
  * task to `verifying`, never to `succeeded`.
  */
 import type {

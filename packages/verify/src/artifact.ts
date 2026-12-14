@@ -57,7 +57,7 @@ function resolveArtifact(worktree: string, path: string): string {
 }
 
 /**
- * Content-addressed artifact blobs (RFC §4.9). Blobs live under
+ * Content-addressed artifact blobs. Blobs live under
  * `<root>/sha256/<prefix>/<hash>` and are never overwritten; metadata stays in
  * the evidence manifest. Paths are validated against the attempt worktree,
  * including symlink resolution.

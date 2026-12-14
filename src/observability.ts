@@ -1,6 +1,6 @@
 /**
- * Operational surface for the v2 store: default paths, bounded logs and the
- * text form of the doctor invariants report.
+ * Operational surface for the store: paths, bounded logs and the text form of
+ * the doctor invariants report.
  *
  * Log caps only ever touch external log/evidence files. The event database and
  * its WAL/SHM files are always skipped: an event is never deleted or rewritten
@@ -15,7 +15,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { StoreInspection } from "../packages/store/src/index";
 import { stateRoot } from "./plan";
 
@@ -28,14 +28,16 @@ export const RETENTION_POLICY = {
   artifacts: "while referenced",
 } as const;
 
-export function defaultStorePath(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.HERD_STORE;
-  if (override && override.length > 0) return resolve(override);
-  return join(stateRoot(env), "herd.db");
+/** The one store path: `HERD_DB`, else `<state root>/events.db`. */
+export function storePath(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.HERD_DB;
+  if (override && override.trim().length > 0) return resolve(override);
+  return join(stateRoot(env), "events.db");
 }
 
+/** Log directories live beside the store; the store itself is never capped. */
 export function defaultLogDirs(env: NodeJS.ProcessEnv = process.env): string[] {
-  const root = stateRoot(env);
+  const root = dirname(storePath(env));
   return [join(root, "logs"), join(root, "evidence")];
 }
 
@@ -91,7 +93,7 @@ export interface CappedLogFile {
   path: string;
   beforeBytes: number;
   afterBytes: number;
-  removedBytes: number;
+  trimmedBytes: number;
 }
 
 export interface LogCapReport {
@@ -131,7 +133,7 @@ function capFile(path: string, maxBytes: number): CappedLogFile | null {
     path,
     beforeBytes: before.size,
     afterBytes: output.length,
-    removedBytes: before.size - output.length,
+    trimmedBytes: before.size - output.length,
   };
 }
 
@@ -261,7 +263,7 @@ export function formatLogCapReport(report: LogCapReport): string {
   for (const file of report.capped) {
     lines.push(
       `capped ${file.path}: ${file.beforeBytes} -> ${file.afterBytes} bytes ` +
-        `(-${file.removedBytes})`,
+        `(-${file.trimmedBytes})`,
     );
   }
   if (report.capped.length === 0) lines.push("no file exceeded the cap");

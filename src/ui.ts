@@ -5,11 +5,9 @@ const paint = (code: string) => (value: string) => (tty ? `\x1b[${code}m${value}
 
 export const color = {
   dim: paint("2"),
-  bold: paint("1"),
   green: paint("32"),
   yellow: paint("33"),
   red: paint("31"),
-  cyan: paint("36"),
 };
 
 export function shortHome(path: string): string {
@@ -17,21 +15,6 @@ export function shortHome(path: string): string {
   if (path === home) return "~";
   if (path.startsWith(`${home}/`)) return `~${path.slice(home.length)}`;
   return path;
-}
-
-export function truncate(value: string, width: number): string {
-  if (width <= 0) return "";
-  if (value.length <= width) return value;
-  if (width <= 1) return value.slice(0, width);
-  return `${value.slice(0, width - 1)}…`;
-}
-
-export function stateColor(state: string, width?: number): string {
-  const label = width === undefined ? state : state.padEnd(width);
-  if (state === "idle") return color.green(label);
-  if (state === "busy") return color.yellow(label);
-  if (state === "blocked") return color.red(label);
-  return color.dim(label);
 }
 
 export function renderTable(rows: string[][], header = true): string {
@@ -54,6 +37,13 @@ export function renderTable(rows: string[][], header = true): string {
     .join("\n");
 }
 
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)}M`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)}G`;
+}
+
 export function formatAge(mtimeMs: number, now = Date.now()): string {
   const seconds = Math.max(0, Math.round((now - mtimeMs) / 1000));
   if (seconds < 60) return `${seconds}s`;
@@ -62,12 +52,4 @@ export function formatAge(mtimeMs: number, now = Date.now()): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
-}
-
-export function formatUsd(value: number | undefined): string {
-  return value === undefined ? "-" : `$${value.toFixed(2)}`;
-}
-
-export function formatPct(value: number | undefined): string {
-  return value === undefined ? "-" : `${value.toFixed(1)}%`;
 }

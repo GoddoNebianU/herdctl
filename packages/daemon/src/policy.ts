@@ -1,11 +1,11 @@
 /**
- * Policy, approval, guard and audit service (RFC §4.13, §8, WP-7).
+ * Policy, approval, guard and audit service.
  *
  * The daemon is the trusted writer: this service owns token generation and the
  * event appends. Approvals, capability decisions, guard blocks and sandbox
  * assessments are ordinary events in the hash-chained log. Same-UID socket
  * access remains the boundary; a claimed human identity in `params` is only as
- * trustworthy as the client, as stated in RFC §5.3.
+ * trustworthy as the client.
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
@@ -42,7 +42,7 @@ const APPROVAL_EVENT_TYPES: readonly TaskEventType[] = [
 export type ApprovalStatus = "requested" | "granted" | "rejected" | "used" | "expired";
 
 export interface ApprovalView {
-  schema: "herd.v2.approval";
+  schema: "herd.approval";
   approvalId: string;
   taskId: string;
   attempt: number;
@@ -65,7 +65,7 @@ export interface ApprovalDecideResult extends ApprovalView {
 }
 
 export interface ApprovalUseResult {
-  schema: "herd.v2.approval.use";
+  schema: "herd.approval.use";
   approvalId: string;
   action: ApprovalAction;
   scope: string[];
@@ -74,7 +74,7 @@ export interface ApprovalUseResult {
 }
 
 export interface AuthorizationResult {
-  schema: "herd.v2.authorization";
+  schema: "herd.authorization";
   capability: string;
   decision: "allow" | "approval" | "deny";
   allowed: boolean;
@@ -84,7 +84,7 @@ export interface AuthorizationResult {
 }
 
 export interface GuardCheckResult {
-  schema: "herd.v2.guard";
+  schema: "herd.guard";
   decision: "allow" | "approval_required" | "block";
   effective: "allow" | "block";
   requiresApproval: boolean;
@@ -107,7 +107,7 @@ export interface PolicySubject {
 
 /**
  * Where a policy subject lives. Task projections are the default; integration
- * items register their own audit-only subject so WP-7 tokens can authorize a
+ * items register their own audit-only subject so approval tokens can authorize a
  * merge or push without pretending the item is a scheduler task.
  */
 export type PolicySubjectResolver = (taskId: string) => PolicySubject | null;
@@ -579,7 +579,7 @@ export class PolicyService {
     }
 
     return {
-      schema: "herd.v2.approval.use",
+      schema: "herd.approval.use",
       approvalId: payload.approvalId,
       action: payload.action,
       scope: grant.scope,
@@ -596,7 +596,7 @@ export class PolicyService {
       if (event.type === "approval.requested") {
         const payload = event.payload;
         views.set(payload.approvalId, {
-          schema: "herd.v2.approval",
+          schema: "herd.approval",
           approvalId: payload.approvalId,
           taskId: event.taskId,
           attempt: event.attempt,
@@ -693,7 +693,7 @@ export class PolicyService {
         });
       }
       return {
-        schema: "herd.v2.authorization",
+        schema: "herd.authorization",
         capability: input.request.capability,
         decision: decision.decision,
         allowed: false,
@@ -714,7 +714,7 @@ export class PolicyService {
         });
       }
       return {
-        schema: "herd.v2.authorization",
+        schema: "herd.authorization",
         capability: input.request.capability,
         decision: "allow",
         allowed: true,
@@ -761,7 +761,7 @@ export class PolicyService {
       scope: used.scope,
     });
     return {
-      schema: "herd.v2.authorization",
+      schema: "herd.authorization",
       capability: input.request.capability,
       decision: "approval",
       allowed: true,
@@ -825,7 +825,7 @@ export class PolicyService {
 
     if (verdict.decision === "block" || verdict.decision === "allow") {
       return {
-        schema: "herd.v2.guard",
+        schema: "herd.guard",
         decision: verdict.decision,
         effective: verdict.decision === "allow" ? "allow" : "block",
         requiresApproval: false,
@@ -857,7 +857,7 @@ export class PolicyService {
         identity: input.identity,
       });
       return {
-        schema: "herd.v2.guard",
+        schema: "herd.guard",
         decision: verdict.decision,
         effective: "allow",
         requiresApproval: true,
@@ -873,7 +873,7 @@ export class PolicyService {
     }
 
     return {
-      schema: "herd.v2.guard",
+      schema: "herd.guard",
       decision: verdict.decision,
       effective: "block",
       requiresApproval: true,

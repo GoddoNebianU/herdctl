@@ -1,5 +1,5 @@
 /**
- * Newline-delimited JSON framing for omp RPC (RFC §4.3, §5.2).
+ * Newline-delimited JSON framing for omp RPC.
  *
  * The decoder is hostile-input tolerant: partial lines, oversized lines,
  * interrupted chunk sequences, invalid base64 and invalid JSON become typed

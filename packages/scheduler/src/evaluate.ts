@@ -76,7 +76,7 @@ function fixedState(node: PlanNode): SchedulerNodeState | null {
 /**
  * Evaluate a plan. `specHashes` is the current hash of each node; a task whose
  * recorded spec hash differs is held with `spec_changed` instead of being run
- * against a contract it did not admit (RFC §7.1 plan-edited-mid-run).
+ * against a contract it did not admit.
  */
 export function evaluatePlanTasks(
   plan: Plan,

@@ -1,5 +1,5 @@
 /**
- * Verification for the orchestration v2 substrate (WP-6).
+ * Verification: checks, evidence, artifacts and the gate verdict.
  *
  * Checks run in the attempt worktree under a hard per-check timeout, evidence
  * is a sealed manifest anchored in the event log, artifacts are content

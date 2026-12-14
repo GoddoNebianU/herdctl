@@ -1,5 +1,5 @@
 /**
- * OS sandbox assessment (RFC §4.13, §8).
+ * OS sandbox assessment.
  *
  * A sandbox is either proven usable by a real probe or reported absent. There
  * is no "assumed isolated" state: callers must render `mode: "none"` honestly

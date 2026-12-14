@@ -405,8 +405,8 @@ describe("example plan", () => {
     const file = join(import.meta.dir, "..", "examples", "plan.json");
     const loaded = loadPlan(file);
     expect(loaded.validation.errors).toEqual([]);
-    expect(loaded.validation.plan?.project).toBe("herdctl task dispatcher");
-    expect(loaded.validation.plan?.nodes.length).toBeGreaterThanOrEqual(6);
+    expect(loaded.validation.plan?.project).toBe("demo");
+    expect(loaded.validation.plan?.nodes.length).toBe(3);
   });
 
   test("reports invalid JSON and missing files", () => {

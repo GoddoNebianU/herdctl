@@ -1,7 +1,7 @@
 /**
  * Scheduler configuration. Every width is a finite positive integer: there is
  * deliberately no "unbounded" value, because an unbounded width is not
- * admission control (RFC §4.6).
+ * admission control.
  */
 export interface SchedulerConfig {
   /** Global concurrent leases. */
@@ -18,7 +18,7 @@ export interface SchedulerConfig {
   heartbeatMs: number;
   /** A lease expires this long after its last heartbeat. */
   leaseTtlMs: number;
-  /** Safety timer period (RFC §4.6: 1 s). */
+  /** Safety timer period (1 s). */
   tickMs: number;
   /** Grace period for running attempts during a graceful stop. */
   drainMs: number;

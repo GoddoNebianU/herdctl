@@ -1,9 +1,9 @@
 /**
  * Request handlers shared by the daemon and the embedded foreground host.
  *
- * WP-3 serves the event store and read commands. WP-5 adds the scheduler,
- * fenced leases and task reports; WP-6 adds `task.verify`, which runs checks,
- * seals an evidence manifest and records the gate verdict. `schedule.start`
+ * The core serves the event store and read commands, the scheduler (fenced
+ * leases, task reports) and `task.verify`, which runs checks, seals an
+ * evidence manifest and records the gate verdict. `schedule.start`
  * refuses without a configured executor, so no scheduler run is faked here.
  */
 import { dirname, join, resolve } from "node:path";
@@ -48,7 +48,6 @@ import {
   StoreError,
   sha256,
   type EventStore,
-  type LegacyNodeRow,
 } from "../../store/src/index";
 import { PolicyService } from "./policy";
 import {
@@ -90,29 +89,6 @@ export interface RegisteredPlan {
   nodes: PlanNode[];
 }
 
-export interface LegacyCheckView {
-  name: string | null;
-  run: string;
-  exitCode: number;
-  startedAt: string;
-  durationMs: number;
-  log: string | null;
-}
-
-export interface LegacyTaskView {
-  status: string;
-  attempts: number;
-  startedAt: string | null;
-  endedAt: string | null;
-  evidenceDir: string | null;
-  lastError: string | null;
-  worktree: string | null;
-  branch: string | null;
-  commit: string | null;
-  session: string | null;
-  checks: LegacyCheckView[];
-}
-
 export interface IntegrationApprovalOffer {
   taskId: string;
   action: "merge" | "push";
@@ -121,7 +97,7 @@ export interface IntegrationApprovalOffer {
 }
 
 export interface IntegrationItemView extends IntegrationItem {
-  schema: "herd.v2.integration";
+  schema: "herd.integration";
   /** Tokens that would authorize the item's next actions; null when unavailable. */
   approval: {
     merge: IntegrationApprovalOffer | null;
@@ -131,7 +107,7 @@ export interface IntegrationItemView extends IntegrationItem {
 }
 
 export interface TaskView {
-  schema: "herd.v2.task";
+  schema: "herd.task";
   taskId: string;
   project: string;
   nodeId: string;
@@ -149,8 +125,6 @@ export interface TaskView {
   updatedAt: string;
   /** Last sandbox assessment for the task, or null when none was recorded. */
   sandbox: SandboxMode | null;
-  /** Present only when a v1 import recorded a task with the same id. */
-  legacy?: LegacyTaskView;
 }
 
 export interface DaemonCoreOptions {
@@ -166,7 +140,7 @@ export interface DaemonCoreOptions {
   sandbox?: SandboxAssessment;
   /** Called after a successful `daemon.shutdown` response is queued. */
   onShutdown?: () => void;
-  /** Transport/check-runner implementation; absent until WP-4/WP-6 wire one. */
+  /** Transport/check-runner implementation; absent means nothing can start. */
   executor?: AttemptExecutor;
   schedulerConfig?: Partial<SchedulerConfig>;
   /** Root for attempt worktrees; defaults to the database's directory. */
@@ -443,49 +417,6 @@ function toCheckSpec(check: { name: string | null; run: string }): CheckSpec {
   return { name: check.name, command: check.run };
 }
 
-function parseLegacyChecks(raw: string): LegacyCheckView[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const checks: LegacyCheckView[] = [];
-  for (const entry of parsed) {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-    const record = entry as Record<string, unknown>;
-    const run = typeof record.run === "string" ? record.run : null;
-    const exitCode = typeof record.exitCode === "number" ? record.exitCode : null;
-    if (run === null || exitCode === null) continue;
-    checks.push({
-      name: typeof record.name === "string" ? record.name : null,
-      run,
-      exitCode,
-      startedAt: typeof record.startedAt === "string" ? record.startedAt : "",
-      durationMs: typeof record.durationMs === "number" ? record.durationMs : 0,
-      log: typeof record.log === "string" ? record.log : null,
-    });
-  }
-  return checks;
-}
-
-function legacyView(row: LegacyNodeRow): LegacyTaskView {
-  return {
-    status: row.status,
-    attempts: row.attempts,
-    startedAt: row.started_at,
-    endedAt: row.ended_at,
-    evidenceDir: row.evidence_dir,
-    lastError: row.last_error,
-    worktree: row.worktree,
-    branch: row.branch,
-    commit: row.commit_sha,
-    session: row.session,
-    checks: parseLegacyChecks(row.checks),
-  };
-}
-
 export class DaemonCore {
   private readonly handlers = new Map<string, Handler>();
   private readonly plans = new Map<string, RegisteredPlan>();
@@ -656,7 +587,7 @@ export class DaemonCore {
     if (this.scheduler.executorName === null) {
       throw new RpcFailure(
         RPC_ERROR_CODES.unavailable,
-        "no attempt executor is configured; schedule.start needs the WP-4 transport or the WP-6 check runner",
+        "no attempt executor is configured; schedule.start needs a transport or check runner",
         { code: "executor_unavailable" },
       );
     }
@@ -835,11 +766,10 @@ export class DaemonCore {
   private taskView(
     projection: TaskProjection,
     updatedAt: string,
-    legacy: LegacyNodeRow | null,
     sandbox: SandboxMode | null,
   ): TaskView {
-    const view: TaskView = {
-      schema: "herd.v2.task",
+    return {
+      schema: "herd.task",
       taskId: projection.taskId,
       project: projection.project,
       nodeId: projection.nodeId,
@@ -857,8 +787,6 @@ export class DaemonCore {
       updatedAt,
       sandbox,
     };
-    if (legacy !== null) view.legacy = legacyView(legacy);
-    return view;
   }
 
   private listTasks(params: unknown): TaskView[] {
@@ -867,16 +795,6 @@ export class DaemonCore {
     const entries = this.options.store
       .listProjectionEntries()
       .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId));
-    const legacy = new Map<string, LegacyNodeRow>();
-    const projects =
-      project === undefined
-        ? new Set(entries.map((entry) => entry.projection.project))
-        : new Set([project]);
-    for (const name of projects) {
-      for (const row of this.options.store.listLegacyNodes(name)) {
-        legacy.set(row.task_id, row);
-      }
-    }
     const sandbox = new Map<string, SandboxMode>();
     for (const stored of this.options.store.readStoredEvents({ types: ["sandbox.assessed"] })) {
       if (stored.event.type === "sandbox.assessed") {
@@ -889,7 +807,6 @@ export class DaemonCore {
         this.taskView(
           entry.projection,
           entry.updatedAt,
-          legacy.get(entry.projection.taskId) ?? null,
           sandbox.get(entry.projection.taskId) ?? null,
         ),
       );
@@ -905,9 +822,6 @@ export class DaemonCore {
     if (entry === null) {
       throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown task "${taskId}"`, { taskId });
     }
-    const legacy = this.options.store
-      .listLegacyNodes(entry.projection.project)
-      .find((row) => row.task_id === taskId) ?? null;
     let sandbox: SandboxMode | null = null;
     for (const stored of this.options.store.readStoredEvents({
       taskId,
@@ -915,7 +829,7 @@ export class DaemonCore {
     })) {
       if (stored.event.type === "sandbox.assessed") sandbox = stored.event.payload.mode;
     }
-    return this.taskView(entry.projection, entry.updatedAt, legacy, sandbox);
+    return this.taskView(entry.projection, entry.updatedAt, sandbox);
   }
 
   private submitTask(params: unknown): unknown {
@@ -1201,7 +1115,7 @@ export class DaemonCore {
       { actor: { kind: "daemon", id: DAEMON_NAME }, reason: "daemon verification" },
     );
     return {
-      schema: "herd.v2.verification",
+      schema: "herd.verification",
       status: run.status,
       failure: run.failure,
       manifest: run.manifest,
@@ -1330,7 +1244,7 @@ export class DaemonCore {
   }
 
   /**
-   * WP-7 approval events are task events, so an integration subject needs a
+   * Approval events are task events, so an integration subject needs a
    * projection before its first approval row. It is audit-only: the scheduler
    * never sees it and task.list/status hide it.
    */
@@ -1374,7 +1288,7 @@ export class DaemonCore {
     };
     return {
       ...structuredClone(item),
-      schema: "herd.v2.integration",
+      schema: "herd.integration",
       approval: {
         merge:
           item.integrated === null &&
@@ -1604,7 +1518,7 @@ export class DaemonCore {
         ...(status === undefined ? {} : { status }),
       })
       .map((item) => this.integrationView(item));
-    return { schema: "herd.v2.integration.list", items };
+    return { schema: "herd.integration.list", items };
   }
 
   private policyManifest(params: unknown): unknown {
@@ -1617,7 +1531,7 @@ export class DaemonCore {
     const attempt = readIntField(record, "attempt", "params", projection.attempt);
     const manifest = this.capabilityManifestFor(taskId, attempt);
     return {
-      schema: "herd.v2.capabilities",
+      schema: "herd.capabilities",
       taskId,
       attempt,
       manifestHash: sha256(canonicalJson(manifest)),
@@ -1686,7 +1600,7 @@ export class DaemonCore {
       });
     }
     return {
-      schema: "herd.v2.capability",
+      schema: "herd.capability",
       capability,
       decision: decision.decision,
       allowed: decision.allowed,
@@ -1715,7 +1629,7 @@ export class DaemonCore {
       scope: manifest.grants,
     });
     return {
-      schema: "herd.v2.capabilities",
+      schema: "herd.capabilities",
       taskId,
       attempt,
       manifestHash: sha256(canonicalJson(manifest)),
@@ -1942,7 +1856,7 @@ export class DaemonCore {
       detail: `secret "${name}" accessed under approval ${used.approvalId}`,
     });
     return {
-      schema: "herd.v2.secret",
+      schema: "herd.secret",
       name,
       approvalId: used.approvalId,
       usedAt: used.usedAt,
@@ -1982,7 +1896,7 @@ export class DaemonCore {
       limit,
     });
     return {
-      schema: "herd.v2.audit",
+      schema: "herd.audit",
       count: events.length,
       types: AUDIT_EVENT_TYPES,
       events: events.map((stored) => ({ offset: stored.offset, event: stored.event })),
@@ -1991,7 +1905,7 @@ export class DaemonCore {
 
   private sandboxStatus(params: unknown): unknown {
     readRecord(params, "params");
-    return { schema: "herd.v2.sandbox", assessment: this.sandbox };
+    return { schema: "herd.sandbox", assessment: this.sandbox };
   }
 
   private sandboxAssess(params: unknown): unknown {
@@ -2005,7 +1919,7 @@ export class DaemonCore {
     const actor = readActor(record, "params", { kind: "daemon", id: "sandbox" });
     const result = this.policy.assessSandbox({ actor, taskId, attempt });
     return {
-      schema: "herd.v2.sandbox",
+      schema: "herd.sandbox",
       assessment: result.assessment,
       seq: result.seq,
     };
