@@ -222,4 +222,61 @@ describe("integrate CLI over a real daemon", () => {
     expect(stats.stdout).toContain("integration.reverted");
     expect(stats.stdout).toContain("projection: ok");
   }, 30_000);
+
+  test("prepare waits past the default RPC timeout for slow checks", async () => {
+    const root = temp("herdctl-integrate-slow-");
+    const repo = join(root, "repo");
+    mkdirSync(repo, { recursive: true });
+    const seed = initGitRepo(repo, "a.txt");
+    git(repo, ["branch", "feature", seed]);
+    git(repo, ["checkout", "feature"]);
+    writeFileSync(join(repo, "b.txt"), "b\n");
+    git(repo, ["add", "b.txt"]);
+    git(repo, ["commit", "-m", "feature"]);
+    git(repo, ["checkout", "main"]);
+
+    const state = join(root, "state");
+    const socket = join(state, "daemon.sock");
+    const dbPath = join(state, "events.db");
+    const env = {
+      HERD_STATE_DIR: join(root, "state-root"),
+      HERD_DB: dbPath,
+      HERD_SOCKET: socket,
+    };
+    const daemon = Bun.spawn([process.execPath, "run", CLI, "up", "--foreground"], {
+      cwd: repo,
+      env: { ...process.env, ...env },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    cleanup.push(() => {
+      try {
+        daemon.kill();
+      } catch {
+        // already stopped
+      }
+    });
+    expect(await waitForDaemon(socket, 10_000)).toBe(true);
+
+    const enqueued = ok(
+      runCli(
+        ["integrate", "enqueue", "--project", "slow", "--target", "main",
+          "--candidate", "feature", "--check", "sleep 6", "--json"],
+        repo,
+        env,
+      ),
+      "enqueue slow",
+    );
+    const itemId = (JSON.parse(enqueued) as CliItem).itemId;
+    const started = Date.now();
+    const prepared = json<CliItem>(
+      runCli(["integrate", "prepare", itemId, "--project", "slow", "--json"], repo, env),
+      "prepare slow",
+    );
+    expect(Date.now() - started).toBeGreaterThanOrEqual(6000);
+    expect(prepared.status).toBe("prepared");
+
+    ok(runCli(["down", "--socket", socket], repo, env), "down");
+    expect(await waitForDaemonStop(socket, 5000)).toBe(true);
+  }, 60_000);
 });

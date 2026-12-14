@@ -64,8 +64,10 @@ change them when another arrangement is cheaper or more effective.
 Execution limits are machine settings. Run `herdctl instructions --json` and
 read its `limits` block before sizing a plan. The settle budget resolves from
 `--settle-minutes`, then `HERD_SETTLE_MINUTES`, then the
-`orchestration.run.settleMinutes` preference, then the built-in default. Never
-copy a limit into prose; the block is the truth.
+`orchestration.run.settleMinutes` preference, then the built-in default. The
+default plan budget resolves from `orchestration.plan.maxTurns` and
+`orchestration.plan.maxMinutes`, then the built-in defaults; a plan or node
+`budget` overrides it. Never copy a limit into prose; the block is the truth.
 
 `herdctl instructions --check` is the drift gate: it compares the session
 contract and the shipped skill with the effective limits and exits 1 with one

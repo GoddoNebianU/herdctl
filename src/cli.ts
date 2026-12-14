@@ -88,6 +88,10 @@ import { runPages, type PagesAction, type PagesResult, type WorkflowAction } fro
 
 const VERSION = "0.1.0";
 
+/** Checks, git ref updates and pushes can outlast the 5s default RPC bound. */
+const LONG_DAEMON_CALL_TIMEOUT_MS = 60 * 60_000;
+const LONG_DAEMON_CALL = { timeoutMs: LONG_DAEMON_CALL_TIMEOUT_MS };
+
 const HELP = `herdctl ${VERSION} - token-frugal orchestration for omp agents
 
 Usage: herdctl <command> [options]
@@ -2025,21 +2029,26 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
         tasksFlag === undefined
           ? undefined
           : tasksFlag.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
-      const result = await callOnce<IntegrationItemView>(socketPath, "integration.enqueue", {
-        project,
-        target,
-        candidate,
-        ...(checks === undefined ? {} : { checks }),
-        ...(tasks === undefined ? {} : { tasks }),
-        ...(attempt === undefined ? {} : { attempt }),
-        ...(stringFlag(parsed.flags, "base") === undefined
-          ? {}
-          : { base: stringFlag(parsed.flags, "base") }),
-        ...(itemId === undefined ? {} : { itemId }),
-        ...(stringFlag(parsed.flags, "reason") === undefined
-          ? {}
-          : { reason: stringFlag(parsed.flags, "reason") }),
-      });
+      const result = await callOnce<IntegrationItemView>(
+        socketPath,
+        "integration.enqueue",
+        {
+          project,
+          target,
+          candidate,
+          ...(checks === undefined ? {} : { checks }),
+          ...(tasks === undefined ? {} : { tasks }),
+          ...(attempt === undefined ? {} : { attempt }),
+          ...(stringFlag(parsed.flags, "base") === undefined
+            ? {}
+            : { base: stringFlag(parsed.flags, "base") }),
+          ...(itemId === undefined ? {} : { itemId }),
+          ...(stringFlag(parsed.flags, "reason") === undefined
+            ? {}
+            : { reason: stringFlag(parsed.flags, "reason") }),
+        },
+        LONG_DAEMON_CALL,
+      );
       console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
       return;
     }
@@ -2075,10 +2084,12 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
     }
 
     if (action === "prepare") {
-      const result = await callOnce<IntegrationItemView>(socketPath, "integration.prepare", {
-        itemId,
-        ...commonProject,
-      });
+      const result = await callOnce<IntegrationItemView>(
+        socketPath,
+        "integration.prepare",
+        { itemId, ...commonProject },
+        LONG_DAEMON_CALL,
+      );
       console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
       return;
     }
@@ -2179,6 +2190,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
         socketPath,
         `integration.${action}`,
         params,
+        LONG_DAEMON_CALL,
       );
       console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
       return;
@@ -2189,14 +2201,19 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
     if (candidate === undefined || reason === undefined) {
       throw new HerdError("integrate resolve needs --candidate and --reason");
     }
-    const result = await callOnce<IntegrationItemView>(socketPath, "integration.resolve", {
-      itemId,
-      candidate,
-      reason,
-      ...(checks === undefined ? {} : { checks }),
-      ...(attempt === undefined ? {} : { attempt }),
-      ...commonProject,
-    });
+    const result = await callOnce<IntegrationItemView>(
+      socketPath,
+      "integration.resolve",
+      {
+        itemId,
+        candidate,
+        reason,
+        ...(checks === undefined ? {} : { checks }),
+        ...(attempt === undefined ? {} : { attempt }),
+        ...commonProject,
+      },
+      LONG_DAEMON_CALL,
+    );
     console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
   } catch (error) {
     throw rpcHerdError(socketPath, error);

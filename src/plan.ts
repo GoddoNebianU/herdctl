@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { HerdError } from "./errors";
+import { listPreferences, planBudgetFromEntries } from "./prefs";
 import { validatePlan, type PlanValidation } from "../packages/core/src/plan";
 
 export * from "../packages/core/src/plan";
@@ -68,5 +69,6 @@ export function loadPlan(path = resolvePlanPath()): LoadedPlan {
       },
     };
   }
-  return { path: resolved, validation: validatePlan(value) };
+  const budgetDefaults = planBudgetFromEntries(listPreferences().entries);
+  return { path: resolved, validation: validatePlan(value, budgetDefaults) };
 }

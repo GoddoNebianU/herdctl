@@ -52,8 +52,11 @@ herdctl instructions --check   # drift gate: session contract and this skill
 The settle budget resolves in order: `--settle-minutes`, then
 `HERD_SETTLE_MINUTES`, then the `orchestration.run.settleMinutes` preference,
 then the built-in default (`DEFAULT_SETTLE_MINUTES` in `src/prefs.ts`). The
-effective value is the `settleMinutes` field of the `limits` block; never copy
-a limit into a plan, a brief or this skill.
+default plan budget resolves from `orchestration.plan.maxTurns` and
+`orchestration.plan.maxMinutes`, then the built-in defaults; a plan or node
+`budget` overrides it. The effective values are the `settleMinutes` and
+`planBudget` fields of the `limits` block; never copy a limit into a plan, a
+brief or this skill.
 
 `--check` compares `AGENTS.md` and this skill with those limits and exits 1 with
 one line per finding: a restated change policy instead of
