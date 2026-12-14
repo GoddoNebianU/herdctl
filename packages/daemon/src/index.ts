@@ -2,4 +2,6 @@ export * from "./protocol";
 export * from "./handlers";
 export * from "./server";
 export * from "./client";
+export * from "./policy";
+export * from "./sandbox";
 export { EmbeddedHost } from "./embedded";

@@ -5,6 +5,7 @@
  */
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { SandboxAssessment } from "../../core/src/index";
 import { openStore, type EventStore } from "../../store/src/index";
 import { DaemonCore } from "./handlers";
 
@@ -16,6 +17,8 @@ export interface EmbeddedHostOptions {
   now?: () => string;
   /** Skip event-store chain/projection verification (tests only). */
   verifyStore?: boolean;
+  /** Probe result; omitted means probe the host when the core starts. */
+  sandbox?: SandboxAssessment;
 }
 
 export class EmbeddedHost {
@@ -43,6 +46,7 @@ export class EmbeddedHost {
       pid: options.pid ?? process.pid,
       startedAt: options.startedAt ?? new Date().toISOString(),
       ...(now === undefined ? {} : { now }),
+      ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
     });
     return new EmbeddedHost(core, store);
   }

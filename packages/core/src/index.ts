@@ -5,3 +5,8 @@ export * from "./task";
 export * from "./report";
 export * from "./events";
 export * from "./reduce";
+export * from "./capability";
+export * from "./approval";
+export * from "./audit";
+export * from "./sandbox";
+export * from "./guard-command";
