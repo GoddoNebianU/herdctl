@@ -182,7 +182,8 @@ herdctl reap --json
 | `instructions` | 只读的全新会话引导：原则、偏好、关键命令。 |
 | `plan` | 校验任务计划或打印依赖图。 |
 | `task` | 计划就绪状态，以及 `run`、`verify`、`report`、`mark`、`logs`、`status`。 |
-| `doctor` | 检查 tmux/omp/bun，统计活跃 agent 与 idle 会话，并提示 `reap`。 |
+| `doctor` | 检查 tmux/omp/bun，统计活跃 agent 与 idle 会话，并提示 `reap`。`--invariants` 对事件库做失败即停的校验：schema、SQLite 完整性、哈希链、head/序列、重放投影、幂等键与孤儿引用。 |
+| `stats` | 按类型/项目/任务统计事件数、追加速率、数据库/WAL/日志大小、保留策略与投影漂移。`--apply-caps` 限制外部日志；事件永不删除。 |
 
 ### 任务计划
 

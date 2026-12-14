@@ -203,7 +203,8 @@ relying on someone remembering to run `reap`.
 | `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
 | `plan` | Validate a task plan or print its dependency graph. |
 | `task` | Plan readiness plus `run`, `verify`, `report`, `mark`, `logs`, `status`. |
-| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. |
+| `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. `--invariants` fail-closed checks the event store: schema, SQLite integrity, hash chain, head/sequence, replay projection, idempotency keys and orphaned references. |
+| `stats` | Event counts by type/project/task, append rate, database/WAL/log sizes, retention policy and projection drift. `--apply-caps` bounds external logs; events are never deleted. |
 
 ### Task plans
 
