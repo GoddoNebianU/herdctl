@@ -1,8 +1,9 @@
-# Orchestration v2 — daemon, RPC and CLI client (WP-3)
+# Orchestration v2 — daemon, RPC and CLI client (WP-3, WP-6 verification)
 
 Status: implemented on branch `orchestration-v2`. WP-3 serves the event store
-and read commands only. Scheduling, leases, the omp transport, check execution
-and approvals remain WP-4/5/6/7 and are not faked here.
+and read commands. WP-6 adds `task.verify`: bounded check execution, sealed
+evidence, content-addressed artifacts and gate verdicts. Scheduling, leases,
+the omp transport and approvals remain WP-4/5/7 and are not faked here.
 
 ## Hosts
 
@@ -88,6 +89,7 @@ domain errors are structured `error` objects; none crash the daemon.
 | `task.submit` | `planId` or `project`+`nodeId`, `specHash?`, `priority?`, `actor?`, `idempotencyKey?` | `{taskId,state,attempt,duplicate}` |
 | `task.cancel` | `taskId`, `reason?`, `idempotencyKey?` | `{taskId,state,duplicate}` |
 | `task.retry` | `taskId`, `reason?`, `idempotencyKey?` | `{taskId,state,attempt,duplicate}` |
+| `task.verify` | `taskId`, `worktree`, `verifier?`, `expectedArtifacts?`, `checkTimeoutMs?`, `evidenceDir?`, `artifactRoot?` | `{schema:"herd.v2.verification", status, failure, manifest}` |
 | `event.replay` | `afterOffset?`, `limit?` (≤10000), `taskId?`, `project?` | `{from,count,events}` |
 | `doctor.run` | — | chain/projection checks + store stats |
 | `stats.query` | — | events, tasks, attempts, cost/tokens `0`, wallMs, `budgetsEnforced:false` |
@@ -101,6 +103,34 @@ states; `retry` reopens terminal tasks at `attempt + 1` (`task.reopened`).
 Registered plans live in daemon memory. The v2 CLI re-registers on every read,
 so a restart does not make existing tasks unreadable; a direct client that
 submits by `planId` across a restart must register again first.
+
+## Verification (WP-6)
+
+`task.verify` accepts a task in `verifying` and the attempt worktree. If the
+plan is registered, its gate, checks, write scope and artifacts are used;
+otherwise `gate`, `checks`, `writeScope` and `artifacts` must be supplied.
+
+Check execution runs `/bin/sh -c` in the worktree with an allowlist environment
+(`PATH`, `HOME`, locale, `CI=true`, task identity, check-declared vars). Each
+check has a hard timeout; expiry sends `SIGTERM` to the process group, then
+`SIGKILL` and a group sweep. Stdout/stderr are bounded and tail-preserving.
+
+Evidence lives under `<state>/evidence/<project>/<node>/<attempt>/`:
+
+- `manifest.json` — sealed with `manifestHash = sha256(canonical body)`;
+- `checks/<NN>-<name>.{stdout,stderr}.log` — bounded logs, hashed in the manifest.
+
+The manifest records the worktree branch, head SHA, dirty hash (porcelain v2 +
+unstaged diff), env hash, changed paths, check results and artifact hashes. The
+`verification.completed` event carries the same summary plus `manifestHash`, so
+the event chain is the tamper anchor.
+
+Artifacts are copied to `<state>/artifacts/sha256/<prefix>/<hash>`; paths are
+validated against the worktree, including symlink resolution. Missing files,
+hash mismatches, write-scope violations and timeouts fail the attempt. A green
+`auto` gate or an approved `reviewer` gate records `task.succeeded`; a reviewer
+verdict is an `approval.granted` row from a different identity. `human_approve`
+stops at `awaiting_approval`; the human approval itself belongs to WP-7.
 
 ## CLI under `HERD_ENGINE=v2`
 

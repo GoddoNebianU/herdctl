@@ -1,10 +1,11 @@
 /**
  * Request handlers shared by the daemon and the embedded foreground host.
  *
- * WP-3 serves the event store and read commands. Scheduling, leases, agent
- * transports and check execution are deliberately absent; those handlers land
- * with WP-4/5/6 and must not be faked here.
+ * WP-3 serves the event store and read commands. WP-6 adds `task.verify`, which
+ * runs checks, seals an evidence manifest and records the gate verdict. The
+ * scheduler and leases (WP-5) are still absent and are never faked here.
  */
+import { dirname, join } from "node:path";
 import {
   ACTOR_KINDS,
   canonicalJson,
@@ -16,11 +17,20 @@ import {
   CoreError,
   type EventActor,
   type Plan,
+  type PlanGate,
   type PlanNode,
   type TaskEvent,
   type TaskProjection,
   type TaskState,
 } from "../../core/src/index";
+import {
+  ArtifactStore,
+  VerificationError,
+  recordVerification,
+  runVerification,
+  type CheckSpec,
+  type VerificationIdentity,
+} from "../../verify/src/index";
 import {
   StoreError,
   sha256,
@@ -193,6 +203,126 @@ function readActor(record: Record<string, unknown>, label: string, fallback: Eve
   return { kind: kind as EventActor["kind"], id };
 }
 
+function readGate(record: Record<string, unknown>): PlanGate {
+  const value = record.gate;
+  if (value === undefined) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      "params.gate is required when the plan node is not registered",
+    );
+  }
+  if (value !== "auto" && value !== "reviewer" && value !== "human_approve") {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      'params.gate must be "auto", "reviewer" or "human_approve"',
+    );
+  }
+  return value;
+}
+
+function readStringList(record: Record<string, unknown>, key: string): string[] {
+  const value = record[key];
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      `params.${key} must be an array of strings`,
+    );
+  }
+  return value;
+}
+
+function readExplicitChecks(record: Record<string, unknown>): CheckSpec[] {
+  const value = record.checks;
+  if (!Array.isArray(value)) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      "params.checks is required when the plan node is not registered",
+    );
+  }
+  return value.map((entry, index) => {
+    const check = readRecord(entry, `params.checks[${index}]`);
+    const run = readStringField(check, "run", `params.checks[${index}]`);
+    if (run === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        `params.checks[${index}].run is required`,
+      );
+    }
+    const timeoutMs = readOptionalPositiveInt(check, "timeoutMs");
+    const env = readStringMap(check, "env");
+    return {
+      name: readStringField(check, "name", `params.checks[${index}]`, true) ?? null,
+      command: run,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(env === undefined ? {} : { env }),
+    };
+  });
+}
+
+function readStringMap(
+  record: Record<string, unknown>,
+  key: string,
+): Record<string, string> | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  const raw = readRecord(value, `params.${key}`);
+  const result: Record<string, string> = {};
+  for (const [name, entry] of Object.entries(raw)) {
+    if (typeof entry !== "string") {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        `params.${key}.${name} must be a string`,
+      );
+    }
+    result[name] = entry;
+  }
+  return result;
+}
+
+function readOptionalPositiveInt(
+  record: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      `params.${key} must be a positive integer`,
+    );
+  }
+  return value;
+}
+
+function readVerifier(record: Record<string, unknown>): VerificationIdentity | undefined {
+  const value = record.verifier;
+  if (value === undefined) return undefined;
+  const raw = readRecord(value, "params.verifier");
+  const kind = readStringField(raw, "kind", "params.verifier");
+  const id = readStringField(raw, "id", "params.verifier");
+  if (kind !== "agent" && kind !== "human") {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      'params.verifier.kind must be "agent" or "human"',
+    );
+  }
+  if (id === undefined) {
+    throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.verifier.id is required");
+  }
+  return { kind, id };
+}
+
+function readExpectedArtifacts(
+  record: Record<string, unknown>,
+): Record<string, string> | undefined {
+  return readStringMap(record, "expectedArtifacts");
+}
+
+function toCheckSpec(check: { name: string | null; run: string }): CheckSpec {
+  return { name: check.name, command: check.run };
+}
+
 function planHash(plan: Plan): string {
   return sha256(
     canonicalJson({
@@ -292,6 +422,19 @@ export class DaemonCore {
     if (error instanceof StoreError) {
       return new RpcFailure(RPC_ERROR_CODES.domain, error.message, { code: error.code });
     }
+    if (error instanceof VerificationError) {
+      const invalidConfig =
+        error.code === "empty_checks" ||
+        error.code === "verifier_required" ||
+        error.code === "self_verification" ||
+        error.code === "invalid_verifier" ||
+        error.code === "invalid_worktree";
+      return new RpcFailure(
+        invalidConfig ? RPC_ERROR_CODES.invalidParams : RPC_ERROR_CODES.domain,
+        error.message,
+        { code: error.code },
+      );
+    }
     const message = error instanceof Error ? error.message : String(error);
     return new RpcFailure(RPC_ERROR_CODES.internalError, message);
   }
@@ -307,6 +450,7 @@ export class DaemonCore {
     this.handlers.set("task.submit", (params) => this.submitTask(params));
     this.handlers.set("task.cancel", (params) => this.cancelTask(params));
     this.handlers.set("task.retry", (params) => this.retryTask(params));
+    this.handlers.set("task.verify", (params) => this.verifyTask(params));
     this.handlers.set("event.replay", (params) => this.replayEvents(params));
     this.handlers.set("doctor.run", () => this.doctor());
     this.handlers.set("stats.query", () => this.stats());
@@ -683,6 +827,94 @@ export class DaemonCore {
       payload: { reason },
     });
     return { taskId, state: "queued", attempt, duplicate: false };
+  }
+
+  private async verifyTask(params: unknown): Promise<unknown> {
+    const record = readRecord(params, "params");
+    const taskId = readStringField(record, "taskId", "params");
+    if (taskId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
+    }
+    const worktree = readStringField(record, "worktree", "params");
+    if (worktree === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.worktree is required");
+    }
+    const projection = this.requireProjection(taskId);
+    if (projection.state !== "verifying") {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidState,
+        `task ${taskId} is ${projection.state}; only verifying tasks can be verified`,
+        { state: projection.state },
+      );
+    }
+
+    const node =
+      this.plans
+        .get(projection.project)
+        ?.nodes.find((candidate) => candidate.id === projection.nodeId) ?? null;
+    const gate = node?.gate ?? readGate(record);
+    const checks = node === null ? readExplicitChecks(record) : node.checks.map(toCheckSpec);
+    const artifacts = node === null ? readStringList(record, "artifacts") : node.artifacts;
+    const writeScope = node === null ? readStringList(record, "writeScope") : node.writeScope;
+    const verifier = readVerifier(record);
+    const expectedArtifacts = readExpectedArtifacts(record);
+    const checkTimeoutMs = readOptionalPositiveInt(record, "checkTimeoutMs");
+    const evidenceDir =
+      readStringField(record, "evidenceDir", "params", true) ??
+      this.defaultEvidenceDir(projection);
+    const artifactRoot =
+      readStringField(record, "artifactRoot", "params", true) ??
+      join(dirname(this.options.dbPath), "artifacts");
+
+    const run = await runVerification({
+      project: projection.project,
+      taskId: projection.taskId,
+      attempt: projection.attempt,
+      leaseEpoch: projection.leaseEpoch,
+      worktree,
+      writeScope,
+      gate,
+      checks,
+      artifacts,
+      evidenceDir,
+      artifactStore: new ArtifactStore(artifactRoot),
+      producer:
+        projection.workerId === null
+          ? null
+          : { kind: "agent", id: projection.workerId },
+      ...(verifier === undefined ? {} : { verifier }),
+      ...(expectedArtifacts === undefined ? {} : { expectedArtifacts }),
+      ...(checkTimeoutMs === undefined ? {} : { checkTimeoutMs }),
+      now: this.now,
+    });
+    recordVerification(
+      this.store,
+      {
+        project: projection.project,
+        taskId: projection.taskId,
+        attempt: projection.attempt,
+        leaseEpoch: projection.leaseEpoch,
+      },
+      run,
+      { actor: { kind: "daemon", id: DAEMON_NAME }, reason: "daemon verification" },
+    );
+    return {
+      schema: "herd.v2.verification",
+      status: run.status,
+      failure: run.failure,
+      manifest: run.manifest,
+    };
+  }
+
+  private defaultEvidenceDir(projection: TaskProjection): string {
+    const safe = (value: string): string => value.replace(/[^A-Za-z0-9._-]+/g, "_");
+    return join(
+      dirname(this.options.dbPath),
+      "evidence",
+      safe(projection.project),
+      safe(projection.nodeId),
+      String(projection.attempt),
+    );
   }
 
   private replayEvents(params: unknown): unknown {

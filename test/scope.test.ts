@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeScope, parseScope, scopesOverlap } from "../src/scope";
+import { normalizeScope, parseScope, scopeCoversPath, scopesOverlap } from "../src/scope";
 
 function expectOverlap(left: string, right: string, expected: boolean): void {
   expect(scopesOverlap(left, right)).toBe(expected);
@@ -21,6 +21,26 @@ describe("normalizeScope", () => {
     expect(parseScope("src/**")?.tail).toBe(false);
     expect(parseScope("src/*.ts")?.segments).toEqual(["src", "*.ts"]);
     expect(parseScope(".")).toEqual({ raw: ".", segments: [], tail: true });
+  });
+});
+
+describe("scopeCoversPath", () => {
+  test("covers prefixes, exact paths and globs", () => {
+    expect(scopeCoversPath("src/", "src/cli.ts")).toBe(true);
+    expect(scopeCoversPath("src", "src/cli.ts")).toBe(false);
+    expect(scopeCoversPath("src/cli.ts", "src/cli.ts")).toBe(true);
+    expect(scopeCoversPath("src/cli.ts", "src/plan.ts")).toBe(false);
+    expect(scopeCoversPath(".", "anything/at/all")).toBe(true);
+  });
+
+  test("handles ** and single-segment wildcards", () => {
+    expect(scopeCoversPath("src/**", "src/a/b/c.ts")).toBe(true);
+    expect(scopeCoversPath("src/**/test.ts", "src/test.ts")).toBe(true);
+    expect(scopeCoversPath("src/**/test.ts", "src/a/b/other.ts")).toBe(false);
+    expect(scopeCoversPath("src/*.ts", "src/cli.ts")).toBe(true);
+    expect(scopeCoversPath("src/*.ts", "src/deep/cli.ts")).toBe(false);
+    expect(scopeCoversPath("**/*.ts", "a.ts")).toBe(true);
+    expect(scopeCoversPath("**/*.ts", "a/b/c.ts")).toBe(true);
   });
 });
 

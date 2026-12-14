@@ -93,6 +93,7 @@ function isGreen(evidence: VerificationManifestInput): boolean {
     evidence.checks.every(
       (check) =>
         check.exitCode === 0 &&
+        check.timedOut !== true &&
         typeof check.evidenceHash === "string" &&
         check.evidenceHash.length > 0,
     );

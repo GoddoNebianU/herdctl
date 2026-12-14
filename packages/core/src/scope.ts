@@ -151,3 +151,84 @@ export function scopesOverlap(left: string, right: string): boolean {
   if (!leftPattern || !rightPattern) return false;
   return pathOverlap(leftPattern, 0, rightPattern, 0, new Map());
 }
+
+function segmentMatches(pattern: string, segment: string): boolean {
+  const memo = new Map<string, boolean>();
+  const walk = (patternIndex: number, segmentIndex: number): boolean => {
+    const key = `${patternIndex}:${segmentIndex}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    const patternDone = patternIndex >= pattern.length;
+    const segmentDone = segmentIndex >= segment.length;
+    let result: boolean;
+    if (patternDone) {
+      result = segmentDone;
+    } else {
+      const char = pattern[patternIndex]!;
+      if (char === "*") {
+        result =
+          walk(patternIndex + 1, segmentIndex) ||
+          (!segmentDone && walk(patternIndex, segmentIndex + 1));
+      } else if (char === "?") {
+        result = !segmentDone && walk(patternIndex + 1, segmentIndex + 1);
+      } else {
+        result =
+          !segmentDone &&
+          char === segment[segmentIndex] &&
+          walk(patternIndex + 1, segmentIndex + 1);
+      }
+    }
+    memo.set(key, result);
+    return result;
+  };
+  return walk(0, 0);
+}
+
+/**
+ * True when a write-scope pattern covers a repository-relative path. `*` and
+ * `?` match inside one path segment, `**` matches whole segments, and a
+ * pattern ending in `/` (or `.`) covers everything below it.
+ */
+export function scopeCoversPath(scope: string, path: string): boolean {
+  const pattern = parseScope(scope);
+  if (!pattern) return false;
+  const normalizedPath = normalizeScope(path);
+  const pathSegments =
+    normalizedPath === "" || normalizedPath === "."
+      ? []
+      : normalizedPath.split("/").filter((segment) => segment.length > 0);
+  const memo = new Map<string, boolean>();
+
+  const walk = (patternIndex: number, pathIndex: number): boolean => {
+    const key = `${patternIndex}:${pathIndex}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    let result: boolean;
+    if (patternIndex >= pattern.segments.length) {
+      result = pattern.tail || pathIndex >= pathSegments.length;
+    } else {
+      const segment = pattern.segments[patternIndex]!;
+      if (segment === "**") {
+        if (patternIndex + 1 >= pattern.segments.length) {
+          result = true;
+        } else {
+          result =
+            walk(patternIndex + 1, pathIndex) ||
+            (pathIndex < pathSegments.length && walk(patternIndex, pathIndex + 1));
+        }
+      } else if (pathIndex >= pathSegments.length) {
+        result = false;
+      } else {
+        result =
+          segmentMatches(segment, pathSegments[pathIndex]!) &&
+          walk(patternIndex + 1, pathIndex + 1);
+      }
+    }
+    memo.set(key, result);
+    return result;
+  };
+
+  return walk(0, 0);
+}

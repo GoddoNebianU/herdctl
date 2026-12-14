@@ -85,12 +85,22 @@ export interface VerificationCheck {
   command: string;
   exitCode: number;
   evidenceHash: string | null;
+  /** A check that hit its hard timeout is never green, even if it exits 0. */
+  timedOut?: boolean;
+  durationMs?: number;
+  signal?: string | null;
+  /** Evidence-relative paths; the manifest directory is the base. */
+  stdoutPath?: string | null;
+  stderrPath?: string | null;
 }
 
 export interface VerificationArtifact {
   path: string;
   sha256: string;
   verified: boolean;
+  bytes?: number;
+  /** Why an artifact failed verification (missing, hash_mismatch, ...). */
+  reason?: string | null;
 }
 
 export interface VerificationManifestInput {
@@ -99,6 +109,16 @@ export interface VerificationManifestInput {
   artifacts: VerificationArtifact[];
   scopeClean: boolean;
   changedPaths: string[];
+  /** Exact revision and environment the checks ran against. */
+  headSha?: string;
+  dirtyHash?: string;
+  envHash?: string;
+  /** sha256 of the sealed evidence manifest; the event is the anchor. */
+  manifestHash?: string;
+  startedAt?: string;
+  endedAt?: string;
+  verifier?: EventActor;
+  verdict?: "approved" | "rejected";
 }
 
 export interface TaskCreatedPayload {
@@ -277,6 +297,27 @@ function readCheck(value: unknown, label: string): VerificationCheck {
     command: readString(raw.command, `${label}.command`),
     exitCode: readInt(raw.exitCode, `${label}.exitCode`, -255),
     evidenceHash,
+    ...(raw.timedOut === undefined
+      ? {}
+      : { timedOut: readBool(raw.timedOut, `${label}.timedOut`) }),
+    ...(raw.durationMs === undefined
+      ? {}
+      : { durationMs: readInt(raw.durationMs, `${label}.durationMs`, 0) }),
+    ...(raw.signal === undefined
+      ? {}
+      : { signal: raw.signal === null ? null : readString(raw.signal, `${label}.signal`) }),
+    ...(raw.stdoutPath === undefined
+      ? {}
+      : {
+          stdoutPath:
+            raw.stdoutPath === null ? null : readString(raw.stdoutPath, `${label}.stdoutPath`),
+        }),
+    ...(raw.stderrPath === undefined
+      ? {}
+      : {
+          stderrPath:
+            raw.stderrPath === null ? null : readString(raw.stderrPath, `${label}.stderrPath`),
+        }),
   };
 }
 
@@ -284,8 +325,12 @@ function readArtifact(value: unknown, label: string): VerificationArtifact {
   const raw = readObject(value, label);
   return {
     path: readString(raw.path, `${label}.path`),
-    sha256: readString(raw.sha256, `${label}.sha256`),
+    sha256: raw.sha256 === "" ? "" : readString(raw.sha256, `${label}.sha256`),
     verified: readBool(raw.verified, `${label}.verified`),
+    ...(raw.bytes === undefined ? {} : { bytes: readInt(raw.bytes, `${label}.bytes`, 0) }),
+    ...(raw.reason === undefined
+      ? {}
+      : { reason: raw.reason === null ? null : readString(raw.reason, `${label}.reason`) }),
   };
 }
 
@@ -299,6 +344,14 @@ function readManifest(value: unknown): VerificationManifestInput {
   if (!Array.isArray(checksRaw)) fail("invalid_event", "verification.checks must be an array");
   const artifactsRaw = raw.artifacts;
   if (!Array.isArray(artifactsRaw)) fail("invalid_event", "verification.artifacts must be an array");
+  const verifier = raw.verifier === undefined ? undefined : readActor(raw.verifier);
+  let verdict: "approved" | "rejected" | undefined;
+  if (raw.verdict !== undefined) {
+    if (raw.verdict !== "approved" && raw.verdict !== "rejected") {
+      fail("invalid_event", 'verification.verdict must be "approved" or "rejected"');
+    }
+    verdict = raw.verdict;
+  }
   return {
     gate: gate as PlanGate,
     checks: checksRaw.map((entry, index) => readCheck(entry, `verification.checks[${index}]`)),
@@ -310,6 +363,26 @@ function readManifest(value: unknown): VerificationManifestInput {
       raw.changedPaths === undefined
         ? []
         : readStringArray(raw.changedPaths, "verification.changedPaths"),
+    ...(raw.headSha === undefined
+      ? {}
+      : { headSha: readString(raw.headSha, "verification.headSha") }),
+    ...(raw.dirtyHash === undefined
+      ? {}
+      : { dirtyHash: readString(raw.dirtyHash, "verification.dirtyHash") }),
+    ...(raw.envHash === undefined
+      ? {}
+      : { envHash: readString(raw.envHash, "verification.envHash") }),
+    ...(raw.manifestHash === undefined
+      ? {}
+      : { manifestHash: readString(raw.manifestHash, "verification.manifestHash") }),
+    ...(raw.startedAt === undefined
+      ? {}
+      : { startedAt: readIsoTimestamp(raw.startedAt, "verification.startedAt") }),
+    ...(raw.endedAt === undefined
+      ? {}
+      : { endedAt: readIsoTimestamp(raw.endedAt, "verification.endedAt") }),
+    ...(verifier === undefined ? {} : { verifier }),
+    ...(verdict === undefined ? {} : { verdict }),
   };
 }
 
