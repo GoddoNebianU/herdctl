@@ -209,7 +209,7 @@ export function dialOrThrow(socketPath: string): Promise<RpcClient> {
   });
 }
 
-function rpcHerdError(socketPath: string, error: unknown): HerdError {
+export function rpcHerdError(socketPath: string, error: unknown): HerdError {
   if (error instanceof HerdError) return error;
   if (error instanceof DaemonUnavailableError) {
     return new HerdError(

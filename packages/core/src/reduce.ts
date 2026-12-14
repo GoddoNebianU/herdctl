@@ -111,6 +111,18 @@ function requireState(projection: TaskProjection, allowed: readonly TaskState[],
   }
 }
 
+/** Audit events advance the log without changing task state. */
+const AUDIT_STATES: readonly TaskState[] = [
+  "proposed",
+  "queued",
+  "leased",
+  "running",
+  "awaiting_input",
+  "verifying",
+  "awaiting_approval",
+  "blocked",
+];
+
 type CreatedEvent = Extract<TaskEvent, { type: "task.created" }>;
 
 function createProjection(event: CreatedEvent): TaskProjection {
@@ -254,6 +266,12 @@ export function applyTaskEvent(
       return next;
     }
     case "approval.granted": {
+      if (event.payload.action !== "complete") {
+        // Push/deploy/secret/scope gates are audit records, not task
+        // transitions. Completion still uses the original approval gate.
+        requireState(current, AUDIT_STATES, event);
+        return applied(current, event);
+      }
       requireState(current, ["awaiting_approval"], event);
       if (event.actor.kind !== "human" && event.actor.kind !== "agent") {
         throw new ProtocolError(
@@ -278,6 +296,10 @@ export function applyTaskEvent(
       return next;
     }
     case "approval.rejected": {
+      if (event.payload.action !== "complete") {
+        requireState(current, AUDIT_STATES, event);
+        return applied(current, event);
+      }
       assertTransition(current.state, "failed", event.type);
       const payload = event.payload;
       const next = applied(current, event);
@@ -360,6 +382,19 @@ export function applyTaskEvent(
       const next = applied(current, event);
       next.state = "skipped";
       return next;
+    }
+    case "approval.requested":
+    case "approval.used":
+    case "approval.expired":
+    case "capability.granted":
+    case "capability.denied":
+    case "guard.blocked":
+    case "scope.violation":
+    case "sandbox.assessed":
+    case "secret.accessed": {
+      // Security audit records advance the log and nothing else.
+      requireState(current, AUDIT_STATES, event);
+      return applied(current, event);
     }
     case "agent.transport": {
       // Transport observations advance the log and nothing else. They are

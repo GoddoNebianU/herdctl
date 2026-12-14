@@ -11,12 +11,17 @@ import {
 import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
-import { callOnce } from "../packages/daemon/src/index";
+import {
+  callOnce,
+  type ApprovalDecideResult,
+  type ApprovalView,
+} from "../packages/daemon/src/index";
 import {
   SchedulerConfigError,
   schedulerConfigFromEnv,
   type SchedulerConfig,
 } from "../packages/scheduler/src/index";
+import type { TaskEvent } from "../packages/core/src/index";
 import { compareEngines, engineComparisonText, engineFromEnv } from "./engine";
 import { runPlanV2 } from "./engine-v2";
 import {
@@ -35,6 +40,7 @@ import {
   daemonPing,
   daemonSocketPath,
   loadRuntimeStateV2,
+  rpcHerdError,
   startForegroundDaemon,
   waitForDaemon,
   waitForDaemonStop,
@@ -146,6 +152,8 @@ Commands:
   task next|run|...       Dispatch readiness and the P1 plan runner
   doctor                  Check tmux/omp/bun; --invariants checks the event store
   stats                   Event counts, append rate, database/log sizes, drift
+  approve <task>          Human approval; prints a single-use token
+  audit                   Security events: capability, approval, guard, sandbox
 
 Agent selectors: session name, session:window, pane id (%12), window name,
 directory basename, or a substring of the task title. No selector = all
@@ -302,6 +310,35 @@ log sizes; retention policy; and whether the stored projection matches replay.
 
 Retention: events forever; logs 90 days; worktrees 30 days; artifacts while
 referenced. Caps are size-only and always keep the tail of a log.`;
+
+const APPROVE_HELP = `Usage: herdctl approve <task> --yes|--no [--action ACTION]
+       [--attempt N] [--identity ID] [--by ID] [--reason TEXT] [--scope a,b]
+       [--ttl SECONDS] [--approval ID] [--socket PATH] [--json]
+
+Decides an approval as a human and prints the single-use token. Without
+--approval, a request is created for the task and then decided in one step.
+The token is shown once; only its SHA-256 is written to the event log. It is
+bound to the task, attempt, action, scope and identity, and expires.
+
+  --action ACTION  complete (default) | push | merge | delete | deploy | secret
+                   | scope | guard.bypass
+  --identity ID    Subject the token authorizes (default: agent)
+  --by ID          Human deciding (default: $USER)
+  --scope a,b      Approval scope, e.g. origin/main or a command hash
+  --ttl SECONDS    Lifetime (default 900, maximum 86400)
+
+Non-completion actions are audit records; they do not move the task state.`;
+
+const AUDIT_HELP = `Usage: herdctl audit [--task ID] [--project NAME] [--type TYPE]
+       [--after N] [--through N] [--limit N] [--socket PATH] [--json]
+
+Prints security events from the v2 event store in append order: capability
+grants and denials, approval request/grant/reject/use/expiry, guard blocks,
+scope violations, sandbox assessments and secret access. The events are part
+of the hash-chained log; editing one breaks \`herdctl doctor --invariants\`.
+
+  --type TYPE  Comma-separated filter, e.g. guard.blocked,approval.used
+  --limit N    Maximum events (default 100, maximum 10000)`;
 
 const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
        [--message TEXT] [--dry-run] [--json] [--no-push] [--force]
@@ -2412,6 +2449,207 @@ function cmdStats(argv: string[]): void {
   }
 }
 
+function auditEventDetail(event: TaskEvent): string {
+  switch (event.type) {
+    case "capability.granted":
+    case "capability.denied":
+      return `${event.payload.decision} ${event.payload.capability}`;
+    case "approval.requested":
+      return `${event.payload.action} requested for ${event.payload.identity}`;
+    case "approval.granted":
+      return `${event.payload.action} granted by ${event.payload.grantedBy ?? event.actor.id}`;
+    case "approval.rejected":
+      return `${event.payload.action} rejected`;
+    case "approval.used":
+      return `${event.payload.action} used`;
+    case "approval.expired":
+      return `${event.payload.action} expired`;
+    case "guard.blocked":
+      return `${event.payload.decision} ${event.payload.rule}`;
+    case "scope.violation":
+      return `${event.payload.capability} ${event.payload.path}`;
+    case "sandbox.assessed":
+      return `${event.payload.mode} available=${event.payload.available}`;
+    case "secret.accessed":
+      return event.payload.name;
+    default:
+      return "";
+  }
+}
+
+async function cmdApprove(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    yes: { type: "bool" },
+    no: { type: "bool" },
+    action: { type: "value" },
+    attempt: { type: "value" },
+    identity: { type: "value" },
+    by: { type: "value" },
+    reason: { type: "value" },
+    scope: { type: "value" },
+    ttl: { type: "value" },
+    approval: { type: "value" },
+    socket: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(APPROVE_HELP);
+    return;
+  }
+  const yes = parsed.flags.yes === true;
+  const no = parsed.flags.no === true;
+  if (yes === no) throw new HerdError("approve needs exactly one of --yes or --no");
+  const socketPath = stringFlag(parsed.flags, "socket") ?? daemonSocketPath();
+  const by = stringFlag(parsed.flags, "by") ?? process.env.USER ?? "human";
+  const actor = { kind: "human" as const, id: by };
+  const reason = stringFlag(parsed.flags, "reason");
+  const existing = stringFlag(parsed.flags, "approval");
+  const decision = yes ? "approved" : "rejected";
+
+  try {
+    let result: ApprovalView | ApprovalDecideResult;
+    if (existing !== undefined) {
+      result = await callOnce<ApprovalDecideResult>(socketPath, "approval.decide", {
+        approvalId: existing,
+        decision,
+        ...(reason === undefined ? {} : { reason }),
+        actor,
+      });
+    } else {
+      const taskId = parsed.positionals[0];
+      if (taskId === undefined || parsed.positionals.length > 1) {
+        throw new HerdError("approve needs exactly one task id (or --approval ID)");
+      }
+      const task = await callOnce<{ attempt: number }>(socketPath, "task.get", { taskId });
+      const attemptFlag = stringFlag(parsed.flags, "attempt");
+      const attempt = attemptFlag === undefined ? task.attempt : Number(attemptFlag);
+      if (!Number.isInteger(attempt) || attempt < 0) {
+        throw new HerdError("--attempt needs a non-negative integer");
+      }
+      const ttlFlag = stringFlag(parsed.flags, "ttl");
+      const ttlSeconds = ttlFlag === undefined ? 900 : Number(ttlFlag);
+      if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0) {
+        throw new HerdError("--ttl needs a positive integer");
+      }
+      const scopeFlag = stringFlag(parsed.flags, "scope");
+      const scope =
+        scopeFlag === undefined
+          ? []
+          : scopeFlag
+              .split(",")
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0);
+      const request = await callOnce<ApprovalView>(socketPath, "approval.request", {
+        taskId,
+        attempt,
+        action: stringFlag(parsed.flags, "action") ?? "complete",
+        identity: stringFlag(parsed.flags, "identity") ?? "agent",
+        scope,
+        ttlSeconds,
+        ...(reason === undefined ? {} : { reason }),
+        actor,
+      });
+      result = await callOnce<ApprovalDecideResult>(socketPath, "approval.decide", {
+        approvalId: request.approvalId,
+        decision,
+        ...(reason === undefined ? {} : { reason }),
+        actor,
+      });
+    }
+
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(`approval ${result.approvalId}: ${result.status}`);
+    console.log(`task: ${result.taskId} attempt ${result.attempt}`);
+    console.log(`action: ${result.action} scope=${result.scope.join(",") || "(none)"}`);
+    console.log(`identity: ${result.identity}`);
+    console.log(`expires: ${result.expiresAt}`);
+    if ("token" in result && typeof result.token === "string") {
+      console.log(`token: ${result.token}`);
+      console.log("The token is single-use and is not stored; save it now.");
+    }
+  } catch (error) {
+    throw rpcHerdError(socketPath, error);
+  }
+}
+
+async function cmdAudit(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    task: { type: "value" },
+    project: { type: "value" },
+    type: { type: "value" },
+    after: { type: "value" },
+    through: { type: "value" },
+    limit: { type: "value" },
+    socket: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(AUDIT_HELP);
+    return;
+  }
+  const socketPath = stringFlag(parsed.flags, "socket") ?? daemonSocketPath();
+  const task = stringFlag(parsed.flags, "task");
+  const project = stringFlag(parsed.flags, "project");
+  const typeFlag = stringFlag(parsed.flags, "type");
+  const types =
+    typeFlag === undefined
+      ? undefined
+      : typeFlag
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+  const parseOffset = (name: string): number | undefined => {
+    const raw = stringFlag(parsed.flags, name);
+    if (raw === undefined) return undefined;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new HerdError(`--${name} needs a non-negative integer`);
+    }
+    return value;
+  };
+  const after = parseOffset("after");
+  const through = parseOffset("through");
+  const limitRaw = stringFlag(parsed.flags, "limit");
+  const limit = limitRaw === undefined ? 100 : Number(limitRaw);
+  if (!Number.isInteger(limit) || limit < 0 || limit > 10_000) {
+    throw new HerdError("--limit needs an integer between 0 and 10000");
+  }
+
+  try {
+    const result = await callOnce<{
+      count: number;
+      events: { offset: number; event: TaskEvent }[];
+    }>(socketPath, "audit.query", {
+      ...(task === undefined ? {} : { taskId: task }),
+      ...(project === undefined ? {} : { project }),
+      ...(types === undefined ? {} : { types }),
+      ...(after === undefined ? {} : { afterOffset: after }),
+      ...(through === undefined ? {} : { throughOffset: through }),
+      limit,
+    });
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    for (const entry of result.events) {
+      const event = entry.event;
+      const detail = auditEventDetail(event);
+      console.log(
+        `#${entry.offset} ${event.ts} ${event.type} ${event.taskId} ` +
+          `${event.actor.kind}:${event.actor.id}${detail.length > 0 ? ` ${detail}` : ""}`,
+      );
+    }
+    if (result.events.length === 0) console.log("no security events");
+  } catch (error) {
+    throw rpcHerdError(socketPath, error);
+  }
+}
+
 async function main(argv: string[]): Promise<void> {
   const command = argv[0];
   const rest = argv.slice(1);
@@ -2492,6 +2730,12 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "stats":
       cmdStats(rest);
+      return;
+    case "approve":
+      await cmdApprove(rest);
+      return;
+    case "audit":
+      await cmdAudit(rest);
       return;
     default:
       throw new HerdError(`unknown command "${command}"; run herdctl help`);

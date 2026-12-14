@@ -184,6 +184,8 @@ herdctl reap --json
 | `task` | 计划就绪状态，以及 `run`、`verify`、`report`、`mark`、`logs`、`status`。 |
 | `doctor` | 检查 tmux/omp/bun，统计活跃 agent 与 idle 会话，并提示 `reap`。`--invariants` 对事件库做失败即停的校验：schema、SQLite 完整性、哈希链、head/序列、重放投影、幂等键与孤儿引用。 |
 | `stats` | 按类型/项目/任务统计事件数、追加速率、数据库/WAL/日志大小、保留策略与投影漂移。`--apply-caps` 限制外部日志；事件永不删除。 |
+| `approve` | 人工审批，签发绑定任务/尝试/动作/范围/身份的一次性 token；只打印一次，日志只存摘要。 |
+| `audit` | 查询 v2 安全事件：能力授予/拒绝、审批、guard 阻断、范围越界、沙箱评估与密钥访问。 |
 
 ### 任务计划
 

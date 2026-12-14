@@ -7,6 +7,7 @@
 import { mkdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
+import type { SandboxAssessment } from "../../core/src/index";
 import { openStore, type EventStore } from "../../store/src/index";
 import {
   acquireSupervisorLock,
@@ -31,6 +32,8 @@ export interface EmbeddedHostOptions {
   repoRoot?: string;
   autoStartScheduler?: boolean;
   worktrees?: boolean;
+  /** Probe result; omitted means probe the host when the core starts. */
+  sandbox?: SandboxAssessment;
 }
 
 export class EmbeddedHost {
@@ -81,6 +84,7 @@ export class EmbeddedHost {
           ? {}
           : { autoStartScheduler: options.autoStartScheduler }),
         ...(options.worktrees === undefined ? {} : { worktrees: options.worktrees }),
+        ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
       });
       return new EmbeddedHost(core, store, supervisorLock);
     } catch (error) {

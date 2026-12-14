@@ -207,6 +207,8 @@ relying on someone remembering to run `reap`.
 | `run` | Experimental v2 embedded host for one plan; no socket. |
 | `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. `--invariants` fail-closed checks the event store: schema, SQLite integrity, hash chain, head/sequence, replay projection, idempotency keys and orphaned references. |
 | `stats` | Event counts by type/project/task, append rate, database/WAL/log sizes, retention policy and projection drift. `--apply-caps` bounds external logs; events are never deleted. |
+| `approve` | Human approval with a single-use token bound to task, attempt, action, scope and identity. Prints the token once; only its digest is logged. |
+| `audit` | Security events from the v2 store: capability grants/denials, approvals, guard blocks, scope violations, sandbox assessments and secret access. |
 
 `HERD_ENGINE=v2` makes `task list`, `status`, `show`, `next` and `logs` read
 task projections from the daemon started by `herdctl up`. v1 remains the

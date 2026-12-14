@@ -26,7 +26,9 @@ export function parseScope(raw: string): ScopePattern | null {
   if (trimmed.length === 0) return null;
   const trailingSlash = /\/+$/.test(trimmed);
   const normalized = normalizeScope(trimmed);
-  if (normalized === ".") return { raw: trimmed, segments: [], tail: true };
+  if (normalized === "." || normalized === "/") {
+    return { raw: trimmed, segments: [], tail: true };
+  }
   const segments = normalized.split("/").filter((segment) => segment.length > 0);
   if (segments.length === 0) return null;
   return { raw: trimmed, segments, tail: trailingSlash };
@@ -150,6 +152,77 @@ export function scopesOverlap(left: string, right: string): boolean {
   const rightPattern = parseScope(right);
   if (!leftPattern || !rightPattern) return false;
   return pathOverlap(leftPattern, 0, rightPattern, 0, new Map());
+}
+
+function segmentContains(pattern: string, value: string): boolean {
+  const memo = new Map<string, boolean>();
+  const walk = (patternIndex: number, valueIndex: number): boolean => {
+    const key = `${patternIndex}:${valueIndex}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    let result: boolean;
+    if (patternIndex >= pattern.length) {
+      result = valueIndex >= value.length;
+    } else if (pattern[patternIndex] === "*") {
+      result =
+        walk(patternIndex + 1, valueIndex) ||
+        (valueIndex < value.length && walk(patternIndex, valueIndex + 1));
+    } else if (valueIndex >= value.length) {
+      result = false;
+    } else if (pattern[patternIndex] === "?" || pattern[patternIndex] === value[valueIndex]) {
+      result = walk(patternIndex + 1, valueIndex + 1);
+    } else {
+      result = false;
+    }
+
+    memo.set(key, result);
+    return result;
+  };
+  return walk(0, 0);
+}
+
+/**
+ * True when a concrete path is inside a scope entry. A trailing `/` or a
+ * trailing `**` makes the entry a prefix; any other entry names one path.
+ * `*` and `?` match within a segment. This is lexical: symlinks are not
+ * resolved and callers must resolve relative paths first.
+ */
+export function scopeContainsPath(rawScope: string, rawPath: string): boolean {
+  const scope = parseScope(rawScope);
+  if (!scope) return false;
+  const normalizedPath = normalizeScope(rawPath);
+  const pathSegments =
+    normalizedPath === "."
+      ? []
+      : normalizedPath.split("/").filter((segment) => segment.length > 0);
+
+  const memo = new Map<string, boolean>();
+  const walk = (scopeIndex: number, pathIndex: number): boolean => {
+    const key = `${scopeIndex}:${pathIndex}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    let result: boolean;
+    if (scopeIndex >= scope.segments.length) {
+      result = pathIndex >= pathSegments.length || scope.tail;
+    } else if (scope.segments[scopeIndex] === "**") {
+      result =
+        walk(scopeIndex + 1, pathIndex) ||
+        (pathIndex < pathSegments.length && walk(scopeIndex, pathIndex + 1));
+    } else if (pathIndex >= pathSegments.length) {
+      result = false;
+    } else {
+      result =
+        segmentContains(scope.segments[scopeIndex]!, pathSegments[pathIndex]!) &&
+        walk(scopeIndex + 1, pathIndex + 1);
+    }
+
+    memo.set(key, result);
+    return result;
+  };
+
+  return walk(0, 0);
 }
 
 function segmentMatches(pattern: string, segment: string): boolean {

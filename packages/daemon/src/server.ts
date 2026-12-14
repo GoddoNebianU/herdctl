@@ -29,6 +29,7 @@ import {
   type SupervisorLock,
 } from "../../scheduler/src/index";
 import { DaemonCore, type DaemonCoreOptions } from "./handlers";
+import type { SandboxAssessment } from "../../core/src/index";
 import {
   DAEMON_API_VERSION,
   DEFAULT_MAX_REQUEST_BYTES,
@@ -64,6 +65,8 @@ export interface StartDaemonOptions {
   maxRequestBytes?: number;
   /** Skip the event-store chain/projection verification (tests only). */
   verifyStore?: boolean;
+  /** Probe result; omitted means probe the host when the core starts. */
+  sandbox?: SandboxAssessment;
   /**
    * Runs during `stop()` after connections drain and before the store closes.
    * The daemon host uses it to kill managed agent process groups.
@@ -201,6 +204,7 @@ export class Daemon {
         ? {}
         : { autoStartScheduler: options.autoStartScheduler }),
       ...(options.worktrees === undefined ? {} : { worktrees: options.worktrees }),
+      ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
       onShutdown: () => {
         setTimeout(() => {
           void this.stop();

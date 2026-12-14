@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import {
+  AUDIT_EVENT_TYPES,
   EVENT_SCHEMA_VERSION,
   applyTaskEvent,
   canonicalJson,
@@ -887,6 +888,16 @@ export class EventStore {
       offset: row.offset,
       event: this.decodeRow(row),
     }));
+  }
+
+  /**
+   * Security events in append order. With no `types`, only the audit taxonomy
+   * is returned; this never mutates the log.
+   */
+  auditEvents(filter: StoredEventFilter = {}): StoredEvent[] {
+    const types =
+      filter.types !== undefined && filter.types.length > 0 ? filter.types : AUDIT_EVENT_TYPES;
+    return this.readStoredEvents({ ...filter, types });
   }
 
   /** Raw rows, including a null record for a pre-v2 store. Read-only. */
