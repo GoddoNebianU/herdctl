@@ -9,7 +9,7 @@ import { eventHash } from "./hash";
 import { StoreMigrationError } from "./errors";
 
 /** Current store schema version. Bump only with a forward migration. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** Frozen v1 schema. Do not edit: migration tests build databases from it. */
 export const V1_SCHEMA_SQL = `
@@ -166,6 +166,55 @@ CREATE UNIQUE INDEX diagnostics_unique ON diagnostics (
 );
 `;
 
+/**
+ * WP-5 scheduling tables: registered plans (the DAG must survive a daemon
+ * restart), fenced leases (one live lease per task) and attempt history
+ * (worktrees, branches, SHAs, terminal outcome). They are projections of
+ * scheduling decisions, never a second source of task truth: every scheduling
+ * transition still appends an event in the same transaction.
+ */
+const V3_SCHEDULER_SQL = `
+CREATE TABLE plans (
+  plan_id       TEXT PRIMARY KEY,
+  project       TEXT NOT NULL UNIQUE,
+  hash          TEXT NOT NULL,
+  path          TEXT,
+  registered_at TEXT NOT NULL,
+  document      TEXT NOT NULL
+) STRICT;
+CREATE TABLE leases (
+  task_id      TEXT PRIMARY KEY REFERENCES tasks(task_id),
+  epoch        INTEGER NOT NULL,
+  owner        TEXT NOT NULL,
+  attempt      INTEGER NOT NULL,
+  pid          INTEGER,
+  pgid         INTEGER,
+  pid_start    TEXT,
+  host         TEXT NOT NULL,
+  boot_id      TEXT,
+  started_at   TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+) STRICT;
+CREATE INDEX leases_owner ON leases (owner);
+CREATE TABLE attempts (
+  task_id     TEXT NOT NULL REFERENCES tasks(task_id),
+  attempt     INTEGER NOT NULL,
+  state       TEXT NOT NULL,
+  worktree    TEXT,
+  branch      TEXT,
+  repo        TEXT,
+  base_sha    TEXT,
+  head_sha    TEXT,
+  started_at  TEXT,
+  ended_at    TEXT,
+  failure     TEXT,
+  quarantined TEXT,
+  PRIMARY KEY (task_id, attempt)
+) STRICT;
+CREATE INDEX attempts_state ON attempts (state);
+`;
+
 export interface Migration {
   version: number;
   description: string;
@@ -188,6 +237,13 @@ export const MIGRATIONS: readonly Migration[] = [
       db.run("ALTER TABLE events ADD COLUMN caused_by INTEGER");
       db.run(V2_IMPORT_TABLES_SQL);
       backfillRecords(db);
+    },
+  },
+  {
+    version: 3,
+    description: "scheduler plans, fenced leases and attempt worktrees",
+    up(db) {
+      db.run(V3_SCHEDULER_SQL);
     },
   },
 ];

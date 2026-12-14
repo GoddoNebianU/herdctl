@@ -19,8 +19,15 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { openStore, type EventStore } from "../../store/src/index";
+import {
+  acquireSupervisorLock,
+  type AttemptExecutor,
+  type SchedulerConfig,
+  type SupervisorLock,
+} from "../../scheduler/src/index";
 import { DaemonCore, type DaemonCoreOptions } from "./handlers";
 import {
   DAEMON_API_VERSION,
@@ -62,6 +69,12 @@ export interface StartDaemonOptions {
    * The daemon host uses it to kill managed agent process groups.
    */
   onStop?: () => Promise<void> | void;
+  executor?: AttemptExecutor;
+  schedulerConfig?: Partial<SchedulerConfig>;
+  stateDir?: string;
+  repoRoot?: string;
+  autoStartScheduler?: boolean;
+  worktrees?: boolean;
 }
 
 type ResolvedStartOptions = StartDaemonOptions & {
@@ -163,6 +176,7 @@ export class Daemon {
     options: ResolvedStartOptions,
     lockPath: string | null,
     private readonly maxRequestBytes: number,
+    private readonly supervisorLock: SupervisorLock,
   ) {
     this.socketPath = options.socketPath;
     this.dbPath = options.dbPath;
@@ -179,6 +193,14 @@ export class Daemon {
       pid: options.pid,
       startedAt: options.startedAt,
       ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.executor === undefined ? {} : { executor: options.executor }),
+      ...(options.schedulerConfig === undefined ? {} : { schedulerConfig: options.schedulerConfig }),
+      ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+      ...(options.repoRoot === undefined ? {} : { repoRoot: options.repoRoot }),
+      ...(options.autoStartScheduler === undefined
+        ? {}
+        : { autoStartScheduler: options.autoStartScheduler }),
+      ...(options.worktrees === undefined ? {} : { worktrees: options.worktrees }),
       onShutdown: () => {
         setTimeout(() => {
           void this.stop();
@@ -222,14 +244,19 @@ export class Daemon {
     this.connections.clear();
     this.bySocket.clear();
     this.listener.stop(true);
-    if (this.onStop !== null) {
-      try {
-        await this.onStop();
-      } catch {
-        // Shutdown proceeds even when an agent refuses to stop cleanly.
+    try {
+      await this.core.stopScheduler();
+      if (this.onStop !== null) {
+        try {
+          await this.onStop();
+        } catch {
+          // Shutdown proceeds even when an agent refuses to stop cleanly.
+        }
       }
+    } finally {
+      this.store.close();
+      this.supervisorLock.release();
     }
-    this.store.close();
 
     if (options.keepSocket === true) {
       // Bun removes the socket when its listener stops; recreate the stale
@@ -502,11 +529,24 @@ export async function startDaemon(options: StartDaemonOptions): Promise<Daemon> 
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  const store = openStore(options.dbPath, {
-    verifyChain: options.verifyStore !== false,
-    verifyProjection: options.verifyStore !== false,
-    ...(options.now === undefined ? {} : { now: options.now }),
+  const supervisorLock = acquireSupervisorLock({
+    path: `${options.dbPath}.supervisor.lock`,
+    host: hostname(),
+    bootId: null,
+    startedAt,
+    pid,
   });
+  let store: EventStore;
+  try {
+    store = openStore(options.dbPath, {
+      verifyChain: options.verifyStore !== false,
+      verifyProjection: options.verifyStore !== false,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  } catch (error) {
+    supervisorLock.release();
+    throw error;
+  }
 
   let daemon: Daemon | null = null;
   const earlySockets: Bun.Socket<unknown>[] = [];
@@ -545,6 +585,7 @@ export async function startDaemon(options: StartDaemonOptions): Promise<Daemon> 
     });
   } catch (error) {
     store.close();
+    supervisorLock.release();
     const detail = error instanceof Error ? error.message : String(error);
     throw new DaemonConflictError(options.socketPath, detail);
   }
@@ -563,16 +604,27 @@ export async function startDaemon(options: StartDaemonOptions): Promise<Daemon> 
     listener.stop(true);
     unlinkQuiet(options.socketPath);
     store.close();
+    supervisorLock.release();
     throw error;
   }
 
-  daemon = new Daemon(
-    listener,
-    store,
-    { ...options, version, pid, startedAt },
-    lockPath,
-    maxRequestBytes,
-  );
+  try {
+    daemon = new Daemon(
+      listener,
+      store,
+      { ...options, version, pid, startedAt },
+      lockPath,
+      maxRequestBytes,
+      supervisorLock,
+    );
+  } catch (error) {
+    listener.stop(true);
+    unlinkQuiet(options.socketPath);
+    store.close();
+    supervisorLock.release();
+    if (lockPath !== null) unlinkQuiet(lockPath);
+    throw error;
+  }
   for (const socket of earlySockets) daemon.createConnection(socket);
   return daemon;
 }

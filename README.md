@@ -210,8 +210,10 @@ relying on someone remembering to run `reap`.
 
 `HERD_ENGINE=v2` makes `task list`, `status`, `show`, `next` and `logs` read
 task projections from the daemon started by `herdctl up`. v1 remains the
-default and its output is unchanged. WP-3 has no scheduler, agents or checks
-yet; see `docs/ORCHESTRATION-V2-DAEMON.md`.
+default and its output is unchanged. The daemon now serves the scheduler, the
+omp RPC transport and verification RPCs; a real `task run` still refuses until
+an executor is wired into the CLI. See `docs/ORCHESTRATION-V2-DAEMON.md` and
+`docs/ORCHESTRATION-V2-SCHEDULER.md`.
 
 ### Task plans
 

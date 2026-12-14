@@ -1,22 +1,73 @@
 /**
- * Experimental orchestration v2 entry point (WP-3).
+ * Embedded orchestration v2 entry point.
  *
- * The target architecture lives in docs/ORCHESTRATION-V2-RFC.md. WP-3 provides
- * the daemon, JSON-RPC and read commands. The embedded host registers the plan
- * in the v2 store but does not schedule or execute nodes; that is WP-5. This
- * function reports the missing scheduler and exits blocked rather than
- * pretending a run happened.
+ * The scheduler, leases and recovery live in `packages/scheduler` (WP-5). This
+ * host runs them for one plan. It deliberately has no agent transport: when no
+ * executor is supplied, a real run refuses with exit 3 instead of pretending a
+ * task happened. WP-4's transport is injected here at integration.
  */
 import { join } from "node:path";
-import { EmbeddedHost } from "../packages/daemon/src/index";
+import { EmbeddedHost, type TaskView } from "../packages/daemon/src/index";
+import {
+  resolveSchedulerConfig,
+  SchedulerConfigError,
+  SupervisorLockError,
+  type AttemptExecutor,
+  type SchedulerConfig,
+} from "../packages/scheduler/src/index";
 import type { Plan } from "./plan";
 import { stateRoot } from "./plan";
-import type { RunSummary } from "./runner";
-import { planDocument } from "./v2";
+import type { RunAction, RunSummary } from "./runner";
 
 export interface RunPlanV2Options {
-  /** Validate and report only; create no store and register nothing. */
+  /** Validate and report only; create no store and execute nothing. */
   dryRun?: boolean;
+  /** Concurrent leases (finite positive integer; never unbounded). */
+  maxParallel?: number;
+  /** Queue cap; submissions past it are refused with a reason. */
+  maxQueue?: number;
+  executor?: AttemptExecutor;
+  repoRoot?: string;
+  /** Wall-clock budget for the embedded run; 0 waits indefinitely. */
+  timeoutMs?: number;
+}
+
+const UNSETTLED: Record<string, true> = {
+  proposed: true,
+  queued: true,
+  leased: true,
+  running: true,
+  awaiting_input: true,
+  verifying: true,
+};
+
+function emptySummary(plan: Plan, planFile: string, statePath: string, dryRun: boolean): RunSummary {
+  return {
+    dryRun,
+    project: plan.project,
+    planFile,
+    statePath,
+    actions: [],
+    completed: [],
+    failed: [],
+    blocked: [],
+    lockConflicts: [],
+    error: null,
+    exitCode: 0,
+  };
+}
+
+function plannedActions(plan: Plan): RunAction[] {
+  return plan.nodes.map((node) => ({
+    node: node.id,
+    role: node.role,
+    worktree: node.worktree,
+    worktreePath: node.worktree,
+    session: `attempt 0 (scheduled at run time)`,
+    brief: "",
+    checks: node.checks.length,
+    artifacts: [...node.artifacts],
+  }));
 }
 
 export async function runPlanV2(
@@ -24,35 +75,123 @@ export async function runPlanV2(
   planFile: string,
   options: RunPlanV2Options = {},
 ): Promise<RunSummary> {
-  const dbPath = join(stateRoot(), "events.db");
-  const summary = (dryRun: boolean, error: string): RunSummary => ({
-    dryRun,
-    project: plan.project,
-    planFile,
-    statePath: dbPath,
-    actions: [],
-    completed: [],
-    failed: [],
-    blocked: [],
-    lockConflicts: [],
-    error,
-    exitCode: 3,
-  });
-  if (options.dryRun === true) {
-    return summary(
-      true,
-      "the v2 scheduler is not implemented yet (WP-5); nothing was registered or executed",
-    );
-  }
-  const host = EmbeddedHost.open({ dbPath });
+  const stateDir = stateRoot();
+  const dbPath = join(stateDir, "events.db");
+  const summary = emptySummary(plan, planFile, dbPath, options.dryRun === true);
+  let config: SchedulerConfig;
   try {
-    await host.call("plan.register", { plan: planDocument(plan), path: planFile });
-    return summary(
-      false,
-      "the v2 scheduler is not implemented yet (WP-5); the plan was registered in the v2 " +
-        "store and no nodes were executed",
-    );
+    config = resolveSchedulerConfig({
+      ...(options.maxParallel === undefined ? {} : { maxAgents: options.maxParallel, maxAgentsPerProject: options.maxParallel }),
+      ...(options.maxQueue === undefined ? {} : { maxQueue: options.maxQueue }),
+    });
+  } catch (error) {
+    if (error instanceof SchedulerConfigError) {
+      summary.error = error.message;
+      summary.exitCode = 1;
+      return summary;
+    }
+    throw error;
+  }
+
+  if (options.dryRun === true) {
+    summary.actions = plannedActions(plan);
+    summary.error =
+      options.executor === undefined
+        ? "dry run only: no attempt executor is configured (WP-4 transport)"
+        : null;
+    if (options.executor === undefined) summary.exitCode = 3;
+    return summary;
+  }
+  if (options.executor === undefined) {
+    summary.error =
+      "the v2 scheduler is ready but this build has no agent transport (WP-4); " +
+      "nothing was enqueued. Use HERD_ENGINE=v1 or wire an executor.";
+    summary.exitCode = 3;
+    return summary;
+  }
+
+  const host = EmbeddedHost.open({
+    dbPath,
+    stateDir,
+    repoRoot: options.repoRoot ?? process.cwd(),
+    executor: options.executor,
+    schedulerConfig: config,
+  });
+  try {
+    await host.call("plan.register", {
+      plan: {
+        version: plan.version,
+        project: plan.project,
+        nodes: plan.nodes.map((node) => ({
+          id: node.id,
+          title: node.title,
+          role: node.role,
+          needs: [...node.needs],
+          write_scope: [...node.writeScope],
+          read_scope: [...node.readScope],
+          worktree: node.worktree,
+          ...(node.branch === null ? {} : { branch: node.branch }),
+          artifacts: [...node.artifacts],
+          checks: node.checks.map((check) =>
+            check.name === null ? { run: check.run } : { name: check.name, run: check.run },
+          ),
+          budget: {
+            ...(node.budget.maxTurns === undefined ? {} : { max_turns: node.budget.maxTurns }),
+            ...(node.budget.maxMinutes === undefined ? {} : { max_minutes: node.budget.maxMinutes }),
+            ...(node.budget.maxTokens === undefined ? {} : { max_tokens: node.budget.maxTokens }),
+            ...(node.budget.stopAfter === undefined ? {} : { stop_after: node.budget.stopAfter }),
+          },
+          gate: node.gate,
+          ...(node.parallelGroup === null ? {} : { parallel_group: node.parallelGroup }),
+          on_fail: node.onFail,
+          status: node.status,
+        })),
+      },
+      path: planFile,
+    });
+    summary.actions = plannedActions(plan);
+    await host.scheduler.start();
+    const settled = await waitForQuiescence(host, options.timeoutMs ?? 15 * 60 * 1000);
+    const tasks = await host.call<TaskView[]>("task.list", { project: plan.project });
+    for (const task of tasks) {
+      if (task.state === "succeeded") {
+        summary.completed.push({ id: task.nodeId, status: "done", attempts: task.attempt + 1 });
+      } else if (task.state === "failed" || task.state === "canceled") {
+        summary.failed.push(task.nodeId);
+      } else if (task.state === "blocked" || task.state === "skipped") {
+        summary.blocked.push(task.nodeId);
+      }
+    }
+    const unsettled = tasks.filter((task) => UNSETTLED[task.state] === true);
+    if (!settled) {
+      summary.error = `run did not settle within ${options.timeoutMs ?? 15 * 60 * 1000}ms`;
+      summary.exitCode = 3;
+    } else if (unsettled.length > 0) {
+      summary.error = `tasks did not settle: ${unsettled
+        .map((task) => `${task.nodeId} (${task.state})`)
+        .join(", ")}`;
+      summary.exitCode = 3;
+    } else {
+      summary.exitCode = summary.failed.length > 0 ? 2 : summary.blocked.length > 0 ? 3 : 0;
+    }
+    return summary;
+  } catch (error) {
+    summary.error = error instanceof Error ? error.message : String(error);
+    summary.exitCode = error instanceof SupervisorLockError ? 3 : 2;
+    return summary;
   } finally {
-    host.close();
+    await host.close();
+  }
+}
+
+async function waitForQuiescence(host: EmbeddedHost, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const status = host.scheduler.status();
+    const tasks = await host.call<TaskView[]>("task.list", {});
+    const unsettled = tasks.some((task) => UNSETTLED[task.state] === true);
+    if (status.active.length === 0 && status.leases.length === 0 && !unsettled) return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(25);
   }
 }

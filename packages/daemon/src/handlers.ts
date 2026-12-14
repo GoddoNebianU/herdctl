@@ -1,22 +1,21 @@
 /**
  * Request handlers shared by the daemon and the embedded foreground host.
  *
- * WP-3 serves the event store and read commands. WP-6 adds `task.verify`, which
- * runs checks, seals an evidence manifest and records the gate verdict. The
- * scheduler and leases (WP-5) are still absent and are never faked here.
+ * WP-3 serves the event store and read commands. WP-5 adds the scheduler,
+ * fenced leases and task reports; WP-6 adds `task.verify`, which runs checks,
+ * seals an evidence manifest and records the gate verdict. `schedule.start`
+ * refuses without a configured executor, so no scheduler run is faked here.
  */
 import { dirname, join } from "node:path";
 import {
   ACTOR_KINDS,
-  canonicalJson,
   canTransition,
   isTerminalState,
-  nodeToJson,
+  parseAgentReport,
   taskIdFor,
   validatePlan,
   CoreError,
   type EventActor,
-  type Plan,
   type PlanGate,
   type PlanNode,
   type TaskEvent,
@@ -33,10 +32,18 @@ import {
 } from "../../verify/src/index";
 import {
   StoreError,
-  sha256,
   type EventStore,
   type LegacyNodeRow,
 } from "../../store/src/index";
+import {
+  Scheduler,
+  nodeSpecHash,
+  type AttemptExecutor,
+  type RegisteredPlan as SchedulerRegisteredPlan,
+  type SchedulerConfig,
+  type SchedulerStatus,
+  type TickResult,
+} from "../../scheduler/src/index";
 import {
   DAEMON_API_VERSION,
   RPC_ERROR_CODES,
@@ -109,6 +116,18 @@ export interface DaemonCoreOptions {
   now?: () => string;
   /** Called after a successful `daemon.shutdown` response is queued. */
   onShutdown?: () => void;
+  /** Transport/check-runner implementation; absent until WP-4/WP-6 wire one. */
+  executor?: AttemptExecutor;
+  schedulerConfig?: Partial<SchedulerConfig>;
+  /** Root for attempt worktrees; defaults to the database's directory. */
+  stateDir?: string;
+  repoRoot?: string;
+  /** Start ticking immediately when the daemon opens. */
+  autoStartScheduler?: boolean;
+  /** Reconcile leases left by a previous supervisor (default true). */
+  reconcileOnOpen?: boolean;
+  /** false disables git attempt worktrees (tests without a repository). */
+  worktrees?: boolean;
 }
 
 export interface HandlerContext {
@@ -130,6 +149,13 @@ export interface DaemonStatus {
   tasks: { total: number; byState: Record<string, number> };
   agents: unknown[];
   queue: { pending: number; running: number; terminal: number };
+  scheduler: {
+    running: boolean;
+    executor: string | null;
+    maxAgents: number;
+    active: number;
+    pendingRefusals: number;
+  };
   budgets: { wallMs: number; costUsd: number; tokens: number };
   store: {
     schemaVersion: number;
@@ -323,20 +349,6 @@ function toCheckSpec(check: { name: string | null; run: string }): CheckSpec {
   return { name: check.name, command: check.run };
 }
 
-function planHash(plan: Plan): string {
-  return sha256(
-    canonicalJson({
-      version: plan.version,
-      project: plan.project,
-      nodes: plan.nodes.map((node) => nodeToJson(node)),
-    }),
-  );
-}
-
-function nodeSpecHash(node: PlanNode): string {
-  return sha256(canonicalJson(nodeToJson(node)));
-}
-
 function parseLegacyChecks(raw: string): LegacyCheckView[] {
   let parsed: unknown;
   try {
@@ -384,14 +396,34 @@ export class DaemonCore {
   private readonly handlers = new Map<string, Handler>();
   private readonly plans = new Map<string, RegisteredPlan>();
   private readonly now: () => string;
+  readonly scheduler: Scheduler;
 
   constructor(private readonly options: DaemonCoreOptions) {
     this.now = options.now ?? (() => new Date().toISOString());
+    this.scheduler = new Scheduler({
+      store: options.store,
+      stateDir: options.stateDir ?? dirname(options.dbPath),
+      repoRoot: options.repoRoot ?? process.cwd(),
+      config: options.schedulerConfig,
+      ...(options.executor === undefined ? {} : { executor: options.executor }),
+      now: () => Date.parse(this.now()),
+      reconcileOnOpen: options.reconcileOnOpen,
+      ...(options.worktrees === undefined ? {} : { worktrees: options.worktrees }),
+    });
     this.registerMethods();
+    if (options.autoStartScheduler === true && options.executor !== undefined) {
+      void this.scheduler.start().catch(() => {
+        // The daemon stays readable; scheduler.status reports executor_unavailable.
+      });
+    }
   }
 
   get store(): EventStore {
     return this.options.store;
+  }
+
+  async stopScheduler(drainMs?: number): Promise<void> {
+    await this.scheduler.stop(drainMs === undefined ? {} : { drainMs });
   }
 
   methodNames(): string[] {
@@ -451,9 +483,48 @@ export class DaemonCore {
     this.handlers.set("task.cancel", (params) => this.cancelTask(params));
     this.handlers.set("task.retry", (params) => this.retryTask(params));
     this.handlers.set("task.verify", (params) => this.verifyTask(params));
+    this.handlers.set("task.report", (params) => this.taskReport(params));
+    this.handlers.set("scheduler.status", () => this.scheduler.status());
+    this.handlers.set("schedule.start", () => this.scheduleStart());
+    this.handlers.set("schedule.stop", (params) => this.scheduleStop(params));
+    this.handlers.set("schedule.tick", () => this.scheduleTick());
     this.handlers.set("event.replay", (params) => this.replayEvents(params));
     this.handlers.set("doctor.run", () => this.doctor());
     this.handlers.set("stats.query", () => this.stats());
+  }
+
+  private async scheduleStart(): Promise<SchedulerStatus> {
+    if (this.scheduler.executorName === null) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.unavailable,
+        "no attempt executor is configured; schedule.start needs the WP-4 transport or the WP-6 check runner",
+        { code: "executor_unavailable" },
+      );
+    }
+    await this.scheduler.start();
+    return this.scheduler.status();
+  }
+
+  private async scheduleStop(params: unknown): Promise<SchedulerStatus> {
+    const record = readRecord(params, "params");
+    const drainMs = readIntField(record, "drainMs", "params", 0);
+    if (drainMs < 0) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.drainMs must be >= 0");
+    }
+    await this.scheduler.stop({ drainMs });
+    return this.scheduler.status();
+  }
+
+  private scheduleTick(): Promise<TickResult> {
+    return this.scheduler.tick();
+  }
+
+  private taskReport(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const raw = record.report ?? record;
+    const report = parseAgentReport(raw);
+    const agentId = readStringField(record, "agentId", "params", true);
+    return this.scheduler.applyReport(report, agentId);
   }
 
   private ping(): unknown {
@@ -490,6 +561,7 @@ export class DaemonCore {
       }
     }
     const storeStats = this.options.store.stats();
+    const scheduler = this.scheduler.status();
     return {
       name: DAEMON_NAME,
       version: this.options.version,
@@ -506,6 +578,13 @@ export class DaemonCore {
       tasks: { total: entries.length, byState },
       agents: [],
       queue: { pending, running, terminal },
+      scheduler: {
+        running: scheduler.running,
+        executor: scheduler.executor,
+        maxAgents: scheduler.config.maxAgents,
+        active: scheduler.active.length,
+        pendingRefusals: scheduler.refusals.length,
+      },
       budgets: { wallMs: 0, costUsd: 0, tokens: 0 },
       store: {
         schemaVersion: storeStats.schemaVersion,
@@ -559,23 +638,35 @@ export class DaemonCore {
       );
     }
     const plan = validation.plan;
-    const planId = planHash(plan);
+    const path = readStringField(record, "path", "params", true) ?? null;
+    const stored = this.scheduler.registerPlan(plan, path);
     const registered: RegisteredPlan = {
-      planId,
-      hash: planId,
-      project: plan.project,
-      path: readStringField(record, "path", "params", true) ?? null,
-      registeredAt: this.now(),
-      nodes: plan.nodes,
+      planId: stored.planId,
+      hash: stored.hash,
+      project: stored.project,
+      path: stored.path,
+      registeredAt: stored.registeredAt,
+      nodes: stored.nodes,
     };
     this.plans.set(plan.project, registered);
     return {
-      planId,
-      hash: planId,
-      project: plan.project,
-      nodes: plan.nodes.map((node) => node.id),
+      planId: registered.planId,
+      hash: registered.hash,
+      project: registered.project,
+      nodes: registered.nodes.map((node) => node.id),
       registeredAt: registered.registeredAt,
       warnings: validation.warnings,
+    };
+  }
+
+  private registeredView(plan: SchedulerRegisteredPlan): RegisteredPlan {
+    return {
+      planId: plan.planId,
+      hash: plan.hash,
+      project: plan.project,
+      path: plan.path,
+      registeredAt: plan.registeredAt,
+      nodes: plan.nodes,
     };
   }
 
@@ -648,10 +739,20 @@ export class DaemonCore {
     if (planId !== undefined) {
       plan = [...this.plans.values()].find((candidate) => candidate.planId === planId) ?? null;
       if (plan === null) {
+        const stored = this.scheduler
+          .listPlans()
+          .find((candidate) => candidate.planId === planId);
+        plan = stored === undefined ? null : this.registeredView(stored);
+      }
+      if (plan === null) {
         throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown plan "${planId}"`, { planId });
       }
     } else if (projectParam !== undefined) {
       plan = this.plans.get(projectParam) ?? null;
+      if (plan === null) {
+        const stored = this.scheduler.getPlan(projectParam);
+        plan = stored === null ? null : this.registeredView(stored);
+      }
     }
 
     const node =
@@ -692,6 +793,16 @@ export class DaemonCore {
 
     const submitKey = this.idempotencyKey(record, `submit:${taskId}`);
     const existing = this.options.store.getProjection(taskId);
+    if (existing === null) {
+      const queued = this.options.store.countTasksInStates(["proposed", "queued"]);
+      if (queued >= this.scheduler.config.maxQueue) {
+        throw new RpcFailure(
+          RPC_ERROR_CODES.unavailable,
+          `queue is full: ${queued} tasks waiting, cap ${this.scheduler.config.maxQueue}`,
+          { code: "queue_full", queued, maxQueue: this.scheduler.config.maxQueue },
+        );
+      }
+    }
     if (existing !== null) {
       if (existing.state === "proposed") {
         this.options.store.appendEvent({
@@ -750,7 +861,7 @@ export class DaemonCore {
     return projection;
   }
 
-  private cancelTask(params: unknown): unknown {
+  private async cancelTask(params: unknown): Promise<unknown> {
     const record = readRecord(params, "params");
     const taskId = readStringField(record, "taskId", "params");
     if (taskId === undefined) {
@@ -787,6 +898,7 @@ export class DaemonCore {
       idempotencyKey: this.idempotencyKey(record, `cancel:${taskId}:${projection.attempt}`),
       payload: { reason },
     });
+    await this.scheduler.onCanceled(taskId);
     return { taskId, state: this.store.getProjection(taskId)?.state ?? "canceled", duplicate: false };
   }
 
