@@ -28,6 +28,7 @@ import {
   type CapabilityManifest,
   type EventActor,
   type PlanGate,
+  type AnyEvent,
   type PlanNode,
   type SandboxAssessment,
   type SandboxMode,
@@ -1120,7 +1121,7 @@ export class DaemonCore {
     }
     const taskId = readStringField(record, "taskId", "params", true);
     const project = readStringField(record, "project", "params", true);
-    const events: TaskEvent[] = this.store.readEvents({
+    const events: AnyEvent[] = this.store.readEvents({
       afterOffset,
       limit,
       ...(taskId === undefined ? {} : { taskId }),

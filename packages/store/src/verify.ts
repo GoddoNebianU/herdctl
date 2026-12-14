@@ -6,8 +6,9 @@
 import {
   applyTaskEvent,
   canonicalJson,
-  decodeTaskEvent,
-  type TaskEvent,
+  decodeEvent,
+  isIntegrationEvent,
+  type AnyEvent,
   type TaskProjection,
 } from "../../core/src/index";
 import { projectionToRow, snapshotOf } from "./projection";
@@ -67,7 +68,7 @@ function compareAt(
   );
 }
 
-function recordTaskId(event: TaskEvent | null, record: string | null): string {
+function recordTaskId(event: AnyEvent | null, record: string | null): string {
   if (event !== null) return event.taskId;
   if (record === null) return "<unreadable>";
   try {
@@ -111,10 +112,10 @@ export function replayVerify(store: EventStore): ReplayVerification {
   };
 
   for (const row of rows) {
-    let event: TaskEvent | null = null;
+    let event: AnyEvent | null = null;
     try {
       if (row.record === null) throw new Error("canonical record is missing");
-      event = decodeTaskEvent(row.record);
+      event = decodeEvent(row.record);
     } catch (error) {
       const taskId = row.taskId.length > 0 ? row.taskId : recordTaskId(null, row.record);
       addDivergence(`offset:${row.offset}`, {
@@ -128,6 +129,10 @@ export function replayVerify(store: EventStore): ReplayVerification {
       });
       continue;
     }
+
+    // Integration events are audited by the log and doctor, but they do not
+    // project onto tasks; an invalid one already failed decode above.
+    if (isIntegrationEvent(event)) continue;
 
     const state = states.get(event.taskId) ?? { projection: null, recorded: false };
     let next: TaskProjection;

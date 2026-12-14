@@ -92,7 +92,28 @@ export const TRANSPORT_EVENT_KINDS = [
 
 export type TransportEventKind = (typeof TRANSPORT_EVENT_KINDS)[number];
 
+/**
+ * Integration/merge-queue audit events (RFC §4.11). They share the event log
+ * and hash chain with task events but never participate in the task
+ * projection: a merge candidate is not a task. Their envelope `taskId` is
+ * `integrationTaskId(project, itemId)` so per-item sequences stay isolated.
+ */
+export const INTEGRATION_EVENT_TYPES = [
+  "integration.queued",
+  "integration.prepared",
+  "integration.conflict",
+  "integration.checks",
+  "integration.integrated",
+  "integration.blocked",
+  "integration.reverted",
+  "integration.pushed",
+] as const;
+
+export type IntegrationEventType = (typeof INTEGRATION_EVENT_TYPES)[number];
+
 export type TaskEventType = (typeof TASK_EVENT_TYPES)[number];
+
+export type AnyEventType = TaskEventType | IntegrationEventType;
 
 export interface EventActor {
   kind: ActorKind;
@@ -284,6 +305,117 @@ export interface TaskSkippedPayload {
   reason: string;
 }
 
+/** A task branch/attempt worktree offered to the merge queue. */
+export interface IntegrationCandidate {
+  /** Branch name, or the commit when no branch was supplied. */
+  ref: string;
+  sha: string;
+  /** Attempt number of the source task. */
+  attempt: number;
+  /** Tasks whose work this candidate carries; used in the conflict manifest. */
+  tasks: string[];
+}
+
+export interface IntegrationCheckSpec {
+  name: string | null;
+  command: string;
+}
+
+export interface IntegrationConflictHunk {
+  /** 1-based line of the `<<<<<<<` marker. */
+  startLine: number;
+  /** 1-based line of the `>>>>>>>` marker. */
+  endLine: number;
+  oursLabel: string;
+  theirsLabel: string;
+}
+
+export interface IntegrationConflictFile {
+  path: string;
+  /** Unmerged index stages present for the path: base, ours, theirs. */
+  stages: ("base" | "ours" | "theirs")[];
+  hunks: IntegrationConflictHunk[];
+}
+
+export interface IntegrationQueuedPayload {
+  itemId: string;
+  target: string;
+  baseRef: string;
+  baseSha: string;
+  candidate: IntegrationCandidate;
+  checks: IntegrationCheckSpec[];
+  reason?: string;
+}
+
+export interface IntegrationPreparedPayload {
+  itemId: string;
+  target: string;
+  baseSha: string;
+  candidateCommit: string;
+  integrationBranch: string;
+  worktree: string;
+  candidate: IntegrationCandidate;
+  /** `merge` for a git --no-ff merge; `worktree` for a resolved worktree commit. */
+  resolution: "merge" | "worktree";
+}
+
+export interface IntegrationConflictPayload {
+  itemId: string;
+  target: string;
+  baseSha: string;
+  candidateSha: string;
+  files: IntegrationConflictFile[];
+  tasks: string[];
+  reason: string;
+}
+
+export interface IntegrationChecksPayload {
+  itemId: string;
+  target: string;
+  candidateCommit: string;
+  passed: boolean;
+  checks: VerificationCheck[];
+  evidenceDir: string;
+}
+
+export interface IntegrationIntegratedPayload {
+  itemId: string;
+  target: string;
+  baseSha: string;
+  previousTargetSha: string;
+  candidateCommit: string;
+  integratedSha: string;
+  candidate: IntegrationCandidate;
+  authorizedBy: string;
+}
+
+export interface IntegrationBlockedPayload {
+  itemId: string;
+  target: string;
+  phase: "prepare" | "checks" | "authorize" | "integrate";
+  reason: string;
+  candidateCommit?: string;
+}
+
+export interface IntegrationRevertedPayload {
+  itemId: string;
+  target: string;
+  revertedSha: string;
+  previousTargetSha: string;
+  newTargetSha: string;
+  reason: string;
+  authorizedBy: string;
+}
+
+export interface IntegrationPushedPayload {
+  itemId: string;
+  target: string;
+  remote: string;
+  sha: string;
+  reason?: string;
+  authorizedBy: string;
+}
+
 export interface TaskEventPayloads {
   "task.created": TaskCreatedPayload;
   "task.admitted": TaskAdmittedPayload;
@@ -314,9 +446,9 @@ export interface TaskEventPayloads {
   "agent.transport": AgentTransportPayload;
 }
 
-export interface TaskEventBase {
+export interface EventBase {
   v: typeof EVENT_SCHEMA_VERSION;
-  /** Monotonic, gapless position in the task's log. */
+  /** Monotonic, gapless position in the task's or item's log. */
   seq: number;
   ts: string;
   project: string;
@@ -332,9 +464,30 @@ export interface TaskEventBase {
   causedBy: number | null;
 }
 
+export interface IntegrationEventPayloads {
+  "integration.queued": IntegrationQueuedPayload;
+  "integration.prepared": IntegrationPreparedPayload;
+  "integration.conflict": IntegrationConflictPayload;
+  "integration.checks": IntegrationChecksPayload;
+  "integration.integrated": IntegrationIntegratedPayload;
+  "integration.blocked": IntegrationBlockedPayload;
+  "integration.reverted": IntegrationRevertedPayload;
+  "integration.pushed": IntegrationPushedPayload;
+}
+
 export type TaskEvent = {
-  [T in TaskEventType]: TaskEventBase & { type: T; payload: TaskEventPayloads[T] };
+  [T in TaskEventType]: EventBase & { type: T; payload: TaskEventPayloads[T] };
 }[TaskEventType];
+
+export type IntegrationEvent = {
+  [T in IntegrationEventType]: EventBase & { type: T; payload: IntegrationEventPayloads[T] };
+}[IntegrationEventType];
+
+/** Every record the store accepts. Task events project; integration events do not. */
+export type AnyEvent = TaskEvent | IntegrationEvent;
+
+/** Backwards-compatible alias: the envelope of a task event. */
+export type TaskEventBase = EventBase;
 
 const EVENT_KEYS: Readonly<Record<string, true>> = {
   v: true,
@@ -358,8 +511,25 @@ export function isTaskEventType(value: unknown): value is TaskEventType {
   return typeof value === "string" && (TASK_EVENT_TYPES as readonly string[]).includes(value);
 }
 
+export function isIntegrationEventType(value: unknown): value is IntegrationEventType {
+  return typeof value === "string" && (INTEGRATION_EVENT_TYPES as readonly string[]).includes(value);
+}
+
+export function isTaskEvent(event: AnyEvent): event is TaskEvent {
+  return isTaskEventType(event.type);
+}
+
+export function isIntegrationEvent(event: AnyEvent): event is IntegrationEvent {
+  return isIntegrationEventType(event.type);
+}
+
 export function taskIdFor(project: string, nodeId: string): string {
   return `${project}/${nodeId}`;
+}
+
+/** Reserved envelope id for a merge-queue item; never a task id. */
+export function integrationTaskId(project: string, itemId: string): string {
+  return `integration:${project}:${itemId}`;
 }
 
 function readActor(value: unknown): EventActor {
@@ -631,6 +801,175 @@ function readManifest(value: unknown): VerificationManifestInput {
   };
 }
 
+function readCandidate(value: unknown, label: string): IntegrationCandidate {
+  const raw = readObject(value, label);
+  return {
+    ref: readString(raw.ref, `${label}.ref`),
+    sha: readString(raw.sha, `${label}.sha`),
+    attempt: readInt(raw.attempt, `${label}.attempt`, 1),
+    tasks: readStringArray(raw.tasks ?? [], `${label}.tasks`),
+  };
+}
+
+function readCheckSpec(value: unknown, label: string): IntegrationCheckSpec {
+  const raw = readObject(value, label);
+  return {
+    name:
+      raw.name === undefined || raw.name === null
+        ? null
+        : readString(raw.name, `${label}.name`),
+    command: readString(raw.command, `${label}.command`),
+  };
+}
+
+function readConflictFile(value: unknown, label: string): IntegrationConflictFile {
+  const raw = readObject(value, label);
+  const stagesRaw = raw.stages;
+  if (!Array.isArray(stagesRaw)) fail("invalid_event", `${label}.stages must be an array`);
+  const stages: ("base" | "ours" | "theirs")[] = [];
+  for (const [index, stage] of stagesRaw.entries()) {
+    const name = readString(stage, `${label}.stages[${index}]`);
+    if (name !== "base" && name !== "ours" && name !== "theirs") {
+      fail("invalid_event", `${label}.stages[${index}] must be base, ours or theirs`);
+    }
+    stages.push(name);
+  }
+  const hunksRaw = raw.hunks;
+  if (!Array.isArray(hunksRaw)) fail("invalid_event", `${label}.hunks must be an array`);
+  const hunks: IntegrationConflictHunk[] = hunksRaw.map((hunk, index) => {
+    const entry = readObject(hunk, `${label}.hunks[${index}]`);
+    return {
+      startLine: readInt(entry.startLine, `${label}.hunks[${index}].startLine`, 1),
+      endLine: readInt(entry.endLine, `${label}.hunks[${index}].endLine`, 1),
+      oursLabel: readString(entry.oursLabel, `${label}.hunks[${index}].oursLabel`),
+      theirsLabel: readString(entry.theirsLabel, `${label}.hunks[${index}].theirsLabel`),
+    };
+  });
+  return { path: readString(raw.path, `${label}.path`), stages, hunks };
+}
+
+function readIntegrationPayload(
+  type: IntegrationEventType,
+  value: unknown,
+): IntegrationEventPayloads[IntegrationEventType] {
+  const raw = readObject(value, `${type} payload`);
+  const itemId = readString(raw.itemId, `${type}.itemId`);
+  switch (type) {
+    case "integration.queued": {
+      const checksRaw = raw.checks;
+      if (!Array.isArray(checksRaw)) fail("invalid_event", `${type}.checks must be an array`);
+      const candidate = readCandidate(raw.candidate, `${type}.candidate`);
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        baseRef: readString(raw.baseRef, `${type}.baseRef`),
+        baseSha: readString(raw.baseSha, `${type}.baseSha`),
+        candidate,
+        checks: checksRaw.map((check, index) => readCheckSpec(check, `${type}.checks[${index}]`)),
+        ...(raw.reason === undefined
+          ? {}
+          : { reason: readString(raw.reason, `${type}.reason`) }),
+      };
+    }
+    case "integration.prepared": {
+      const resolution = readString(raw.resolution, `${type}.resolution`);
+      if (resolution !== "merge" && resolution !== "worktree") {
+        fail("invalid_event", `${type}.resolution must be "merge" or "worktree"`);
+      }
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        baseSha: readString(raw.baseSha, `${type}.baseSha`),
+        candidateCommit: readString(raw.candidateCommit, `${type}.candidateCommit`),
+        integrationBranch: readString(raw.integrationBranch, `${type}.integrationBranch`),
+        worktree: readString(raw.worktree, `${type}.worktree`),
+        candidate: readCandidate(raw.candidate, `${type}.candidate`),
+        resolution,
+      };
+    }
+    case "integration.conflict": {
+      const filesRaw = raw.files;
+      if (!Array.isArray(filesRaw)) fail("invalid_event", `${type}.files must be an array`);
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        baseSha: readString(raw.baseSha, `${type}.baseSha`),
+        candidateSha: readString(raw.candidateSha, `${type}.candidateSha`),
+        files: filesRaw.map((file, index) => readConflictFile(file, `${type}.files[${index}]`)),
+        tasks: readStringArray(raw.tasks ?? [], `${type}.tasks`),
+        reason: readString(raw.reason, `${type}.reason`),
+      };
+    }
+    case "integration.checks": {
+      const checksRaw = raw.checks;
+      if (!Array.isArray(checksRaw)) fail("invalid_event", `${type}.checks must be an array`);
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        candidateCommit: readString(raw.candidateCommit, `${type}.candidateCommit`),
+        passed: readBool(raw.passed, `${type}.passed`),
+        checks: checksRaw.map((check, index) => readCheck(check, `${type}.checks[${index}]`)),
+        evidenceDir: readString(raw.evidenceDir, `${type}.evidenceDir`),
+      };
+    }
+    case "integration.integrated": {
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        baseSha: readString(raw.baseSha, `${type}.baseSha`),
+        previousTargetSha: readString(raw.previousTargetSha, `${type}.previousTargetSha`),
+        candidateCommit: readString(raw.candidateCommit, `${type}.candidateCommit`),
+        integratedSha: readString(raw.integratedSha, `${type}.integratedSha`),
+        candidate: readCandidate(raw.candidate, `${type}.candidate`),
+        authorizedBy: readString(raw.authorizedBy, `${type}.authorizedBy`),
+      };
+    }
+    case "integration.blocked": {
+      const phase = readString(raw.phase, `${type}.phase`);
+      if (phase !== "prepare" && phase !== "checks" && phase !== "authorize" && phase !== "integrate") {
+        fail("invalid_event", `${type}.phase must be prepare, checks, authorize or integrate`);
+      }
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        phase,
+        reason: readString(raw.reason, `${type}.reason`),
+        ...(raw.candidateCommit === undefined
+          ? {}
+          : { candidateCommit: readString(raw.candidateCommit, `${type}.candidateCommit`) }),
+      };
+    }
+    case "integration.reverted": {
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        revertedSha: readString(raw.revertedSha, `${type}.revertedSha`),
+        previousTargetSha: readString(raw.previousTargetSha, `${type}.previousTargetSha`),
+        newTargetSha: readString(raw.newTargetSha, `${type}.newTargetSha`),
+        reason: readString(raw.reason, `${type}.reason`),
+        authorizedBy: readString(raw.authorizedBy, `${type}.authorizedBy`),
+      };
+    }
+    case "integration.pushed": {
+      return {
+        itemId,
+        target: readString(raw.target, `${type}.target`),
+        remote: readString(raw.remote, `${type}.remote`),
+        sha: readString(raw.sha, `${type}.sha`),
+        ...(raw.reason === undefined
+          ? {}
+          : { reason: readString(raw.reason, `${type}.reason`) }),
+        authorizedBy: readString(raw.authorizedBy, `${type}.authorizedBy`),
+      };
+    }
+    default:
+      throw new ProtocolError(
+        "unsupported_event_type",
+        `unsupported event type "${String(type)}"`,
+      );
+  }
+}
+
 function readPayload(type: TaskEventType, project: string, taskId: string, value: unknown): TaskEventPayloads[TaskEventType] {
   const raw = readObject(value, `${type} payload`);
   switch (type) {
@@ -753,11 +1092,22 @@ function readPayload(type: TaskEventType, project: string, taskId: string, value
   }
 }
 
-/**
- * Validate an untrusted event. Unknown schema versions, event types and
- * malformed payloads throw typed errors (RFC §4.5, §5.4 invariant 7).
- */
-export function parseTaskEvent(value: unknown): TaskEvent {
+interface EventEnvelope {
+  type: string;
+  seq: number;
+  ts: string;
+  project: string;
+  taskId: string;
+  attempt: number;
+  leaseEpoch: number;
+  actor: EventActor;
+  reason: string;
+  idempotencyKey: string;
+  causedBy: number | null;
+  raw: Record<string, unknown>;
+}
+
+function readEnvelope(value: unknown): EventEnvelope {
   const raw = readObject(value, "event");
   if (raw.v !== EVENT_SCHEMA_VERSION) {
     throw new UnsupportedVersionError(raw.v, EVENT_SCHEMA_VERSION, "event");
@@ -766,35 +1116,95 @@ export function parseTaskEvent(value: unknown): TaskEvent {
     if (EVENT_KEYS[key] !== true) fail("invalid_event", `event has unknown field "${key}"`);
   }
   const type = raw.type;
-  if (!isTaskEventType(type)) {
-    throw new ProtocolError("unsupported_event_type", `unsupported event type "${String(type)}"`);
-  }
+  if (typeof type !== "string") fail("invalid_event", "event.type must be a string");
   const seq = readInt(raw.seq, "event.seq", 1);
   const causedBy =
-    raw.causedBy === null
-      ? null
-      : readInt(raw.causedBy, "event.causedBy", 1);
+    raw.causedBy === null ? null : readInt(raw.causedBy, "event.causedBy", 1);
   if (causedBy !== null && causedBy >= seq) {
     fail("invalid_event", `event.causedBy ${causedBy} must be lower than seq ${seq}`);
   }
-  const project = readString(raw.project, "event.project");
-  const taskId = readString(raw.taskId, "event.taskId");
-  const event: TaskEvent = {
-    v: EVENT_SCHEMA_VERSION,
+  return {
+    type,
     seq,
     ts: readIsoTimestamp(raw.ts, "event.ts"),
-    type,
-    project,
-    taskId,
+    project: readString(raw.project, "event.project"),
+    taskId: readString(raw.taskId, "event.taskId"),
     attempt: readInt(raw.attempt, "event.attempt", 0),
     leaseEpoch: readInt(raw.leaseEpoch, "event.leaseEpoch", 0),
     actor: readActor(raw.actor),
     reason: raw.reason === undefined ? "" : readStringOrEmpty(raw.reason, "event.reason"),
     idempotencyKey: readString(raw.idempotencyKey, "event.idempotencyKey"),
     causedBy,
-    payload: readPayload(type, project, taskId, raw.payload),
+    raw,
+  };
+}
+
+function envelopeBase(envelope: EventEnvelope): EventBase {
+  return {
+    v: EVENT_SCHEMA_VERSION,
+    seq: envelope.seq,
+    ts: envelope.ts,
+    project: envelope.project,
+    taskId: envelope.taskId,
+    attempt: envelope.attempt,
+    leaseEpoch: envelope.leaseEpoch,
+    actor: envelope.actor,
+    reason: envelope.reason,
+    idempotencyKey: envelope.idempotencyKey,
+    causedBy: envelope.causedBy,
+  };
+}
+
+/**
+ * Validate an untrusted event. Unknown schema versions, event types and
+ * malformed payloads throw typed errors (RFC §4.5, §5.4 invariant 7).
+ */
+export function parseTaskEvent(value: unknown): TaskEvent {
+  const envelope = readEnvelope(value);
+  if (!isTaskEventType(envelope.type)) {
+    throw new ProtocolError(
+      "unsupported_event_type",
+      `unsupported event type "${String(envelope.type)}"`,
+    );
+  }
+  return {
+    ...envelopeBase(envelope),
+    type: envelope.type,
+    payload: readPayload(
+      envelope.type,
+      envelope.project,
+      envelope.taskId,
+      envelope.raw.payload,
+    ),
   } as TaskEvent;
-  return event;
+}
+
+/** Validate a merge-queue event. `taskId` must be the item's reserved id. */
+export function parseIntegrationEvent(value: unknown): IntegrationEvent {
+  const envelope = readEnvelope(value);
+  if (!isIntegrationEventType(envelope.type)) {
+    throw new ProtocolError(
+      "unsupported_event_type",
+      `unsupported event type "${String(envelope.type)}"`,
+    );
+  }
+  const payload = readIntegrationPayload(envelope.type, envelope.raw.payload);
+  const expectedTaskId = integrationTaskId(envelope.project, payload.itemId);
+  if (envelope.taskId !== expectedTaskId) {
+    fail(
+      "invalid_event",
+      `event.taskId "${envelope.taskId}" must equal "${expectedTaskId}" for item "${payload.itemId}"`,
+    );
+  }
+  return { ...envelopeBase(envelope), type: envelope.type, payload } as IntegrationEvent;
+}
+
+/** Validate any record the store accepts, dispatching on its type. */
+export function parseEvent(value: unknown): AnyEvent {
+  if (!isObject(value)) fail("invalid_event", "event must be an object");
+  const type = value.type;
+  if (isIntegrationEventType(type)) return parseIntegrationEvent(value);
+  return parseTaskEvent(value);
 }
 
 function readStringOrEmpty(value: unknown, label: string): string {
@@ -833,6 +1243,21 @@ export function decodeTaskEvent(text: string): TaskEvent {
     throw new ProtocolError("invalid_event_json", `event is not valid JSON: ${message}`);
   }
   return parseTaskEvent(value);
+}
+
+export function encodeEvent(event: AnyEvent): string {
+  return canonicalJson(parseEvent(event));
+}
+
+export function decodeEvent(text: string): AnyEvent {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ProtocolError("invalid_event_json", `event is not valid JSON: ${message}`);
+  }
+  return parseEvent(value);
 }
 
 export function reportLeaseOf(event: TaskEventBase): LeaseRef {

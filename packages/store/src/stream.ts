@@ -9,7 +9,7 @@
  *   when the page is empty. Feeding that cursor back as `after` resumes with
  *   no gap and no duplicate; the log is append-only, so this is stable.
  */
-import type { TaskEvent, TaskEventType } from "../../core/src/index";
+import type { AnyEvent, AnyEventType } from "../../core/src/index";
 import { canonicalJson } from "../../core/src/index";
 import { sha256 } from "./hash";
 import type { EventStore, StoredEvent } from "./store";
@@ -17,7 +17,7 @@ import type { EventStore, StoredEvent } from "./store";
 export interface StreamFilter {
   project?: string;
   taskId?: string;
-  types?: readonly TaskEventType[];
+  types?: readonly AnyEventType[];
 }
 
 export interface ReplayRangeOptions extends StreamFilter {
@@ -103,7 +103,7 @@ export interface EventSubscriptionOptions extends StreamFilter {
   pollMs?: number;
   /** Page size per poll; default 500. */
   pageSize?: number;
-  onEvent(event: TaskEvent, offset: number): void;
+  onEvent(event: AnyEvent, offset: number): void;
 }
 
 /**

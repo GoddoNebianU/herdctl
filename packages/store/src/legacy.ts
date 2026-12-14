@@ -28,6 +28,7 @@ import {
   isTerminalState,
   nodeToJson,
   taskIdFor,
+  type AnyEvent,
   type Plan,
   type PlanNode,
   type PlanStatus,
@@ -573,7 +574,7 @@ function toPlanStatus(projection: TaskProjection): PlanStatus {
   }
 }
 
-function lastEventMessage(event: TaskEvent | null): string | null {
+function lastEventMessage(event: AnyEvent | null): string | null {
   if (event === null) return null;
   switch (event.type) {
     case "task.blocked":
