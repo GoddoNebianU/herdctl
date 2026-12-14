@@ -266,7 +266,9 @@ export function compileCapabilityManifest(input: CompileCapabilityInput): Capabi
   const write = WRITE_ROLES[input.subject]
     ? absRoots(baseDir, input.writeScope ?? [], worktree)
     : [];
-  const actions = ACTIONS_BY_SUBJECT[input.subject];
+  // Per-manifest copy: callers adjust one role's actions for one attempt
+  // (integration turns merge into an approval) without editing the table.
+  const actions: CapabilityActions = { ...ACTIONS_BY_SUBJECT[input.subject] };
   const network: CapabilityMode = input.network === true ? "allow" : "deny";
   const processSpawn = actions.spawn;
   const secrets = [...new Set(input.secrets ?? [])].filter((name) => name.trim().length > 0);

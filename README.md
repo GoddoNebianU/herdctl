@@ -187,6 +187,7 @@ proposed → queued → leased → running → verifying → succeeded
 | --- | --- |
 | `up`, `down` | Start or stop the daemon that owns the event log and RPC socket |
 | `run` | Execute one plan end to end with the configured executor |
+| `instructions` | Bootstrap a fresh orchestrator; `--check` reports contract drift |
 | `plan validate`, `plan graph` | Validate a plan; print levels or a Mermaid graph |
 | `task next`, `list`, `status`, `show` | Readiness, contracts and projected state |
 | `task logs` | Evidence directory, checks, failure text and files for one node |
@@ -201,9 +202,12 @@ proposed → queued → leased → running → verifying → succeeded
 | `ship` | Add LICENSE/README/.gitignore, commit, publish to GitHub |
 | `pages` | Add and deploy the GitHub Pages workflow |
 | `prefs` | Show or edit persisted preferences |
-| `instructions` | Bootstrap a fresh orchestrator session |
 
 Every command takes `--help`.
+
+`run` prints the effective state root and settle budget before dispatching.
+`--settle-minutes` wins over `HERD_SETTLE_MINUTES`, the
+`orchestration.run.settleMinutes` preference, and the 15-minute default.
 
 ### Executors
 
@@ -235,6 +239,7 @@ and the verifier must differ from the attempt's producer.
 | `HERD_OMP_BIN`, `HERD_MODEL` | omp binary and model for the default executor |
 | `HERD_VERIFIER` | Default reviewer identity (`kind:id`) |
 | `HERD_CHECK_TIMEOUT_MS` | Per-check timeout (0 disables) |
+| `HERD_SETTLE_MINUTES` | `run` settle budget in minutes; the preference is the fallback |
 | `HERD_SCRIPTED_DELAY_MS` | Delay for the scripted executor |
 | `HERD_EXECUTOR` | Default `--executor` value |
 
@@ -333,6 +338,8 @@ Defaults are merged under the user file, and `list` reports each value's source
 first use:
 
 ```text
+orchestration.run.settleMinutes = 15
+change.policy = "propose a change, get approval, then delegate the edit; never self-edit"
 games.ui.defaultLanguage = "en"
 games.ui.languageToggle = true
 games.readme.defaultLanguage = "en"
@@ -356,11 +363,22 @@ A new orchestrator can run one command instead of loading the skill first:
 ```bash
 herdctl instructions
 herdctl instructions --json
+herdctl instructions --check
 ```
 
 It prints the delegation and evolution principles, the current merged
-preferences, and the key commands. It is read-only, makes no model calls, and
-never creates the preferences file.
+preferences, the effective execution limits (settle budget, default plan
+budget, supervisor rule, worktree template, check timeout), and the key
+commands. It is read-only, makes no model calls, and never creates the
+preferences file.
+
+`--check` compares `AGENTS.md` and the shipped `skill/herdctl/SKILL.md` with
+those limits and exits 1 with one line per finding: a restated change policy
+instead of `herdctl prefs get change.policy`, a settle or budget number that
+contradicts the limits, or a referenced preference key that does not exist.
+`--agents PATH` and `--skill PATH` override the files; a missing or empty file
+has no findings. `doctor --invariants` also fails when the settle preference is
+not a positive finite number.
 
 ## Orchestration policy
 

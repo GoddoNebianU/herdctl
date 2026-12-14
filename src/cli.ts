@@ -39,7 +39,13 @@ import {
   waitForDaemonStop,
 } from "./daemon";
 import { color, formatAge, renderTable, shortHome } from "./ui";
-import { buildInstructions, formatInstructions } from "./instructions";
+import {
+  buildInstructions,
+  checkSessionContract,
+  defaultSkillPath,
+  formatInstructions,
+  settingsInvariant,
+} from "./instructions";
 import {
   dependentsOf,
   loadPlan,
@@ -51,7 +57,7 @@ import {
   type Plan,
   type PlanStatus,
 } from "./plan";
-import { evidenceDirFor, runPlan, summaryText } from "./run";
+import { evidenceDirFor, resolveSettleMinutes, runPlan, summaryText } from "./run";
 import {
   editPreferences,
   ensurePreferences,
@@ -148,8 +154,8 @@ fall back to SIGTERM by recorded PID. Exit 0 when it is already stopped.`;
 
 const RUN_HELP = `Usage: herdctl run [--file PATH] [--max-parallel N] [--max-queue N]
        [--executor omp|scripted|none] [--verifier KIND:ID]
-       [--check-timeout MS] [--auto-approve] [--dry-run] [--json]
-       [--socket PATH]
+       [--check-timeout MS] [--settle-minutes N] [--auto-approve] [--dry-run]
+       [--json] [--socket PATH]
 
 Executes one plan end to end: an embedded host registers the plan, the scheduler
 leases nodes, each attempt runs in its own worktree through the omp RPC
@@ -163,6 +169,10 @@ Widths are finite positive integers; invalid values are refused, never clamped.
   --verifier    agent:ID or human:ID for gate: reviewer; absent fails closed.
   --auto-approve  Pass omp --auto-approve (or set HERD_AUTO_APPROVE=1). Default
                 fails closed: an unhandled permission request fails the attempt.
+  --settle-minutes N  Wait budget in minutes. Precedence: this flag, then
+                $HERD_SETTLE_MINUTES, then orchestration.run.settleMinutes,
+                then 15. Printed with the state root before dispatch.
+  --check-timeout MS  Per-check timeout; 0 (default) uses the executor default.
 
 A live daemon owns the scheduler; stop it first (\`herdctl down\`) when the
 scheduler must run in-process.
@@ -300,10 +310,23 @@ which is created with the defaults on first use. Unknown keys are preserved.
 Environment: HERDCTL_PREFERENCES_PATH overrides the path.`;
 
 const INSTRUCTIONS_HELP = `Usage: herdctl instructions [--json] [--path PATH]
+       [--check [--agents PATH] [--skill PATH]]
 
 Print a compact bootstrap for a fresh orchestrator: delegation and evolution
-principles, current preferences, and the key herdctl commands. Read-only; no
-model calls and no mutations.`;
+principles, current preferences, the effective execution limits, and the key
+herdctl commands. Read-only; no model calls and no mutations.
+
+  --check       Compare the session contract with the effective limits and
+                exit 1 with one line per finding: a restated change policy
+                instead of \`herdctl prefs get change.policy\`, a settle or
+                budget number that contradicts these limits, or a referenced
+                preference key that does not exist.
+  --agents PATH Default AGENTS.md in the current directory
+  --skill PATH  Default shipped skill/herdctl/SKILL.md
+  --path PATH   Preferences file used for limits and key existence
+
+A missing or empty contract file contributes no findings; a clean check prints
+nothing and exits 0.`;
 
 const PLAN_HELP = `Usage: herdctl plan validate|graph [--file PATH] [--json] [--mermaid]
 
@@ -732,14 +755,33 @@ function cmdInstructions(argv: string[]): void {
   const parsed = parseArgs(argv, {
     json: { type: "bool" },
     path: { type: "value" },
+    check: { type: "bool" },
+    agents: { type: "value" },
+    skill: { type: "value" },
     help: { type: "bool", alias: "h" },
   });
   if (parsed.flags.help) {
     console.log(INSTRUCTIONS_HELP);
     return;
   }
+  const preferencesPathFlag = stringFlag(parsed.flags, "path");
 
-  const report = buildInstructions(stringFlag(parsed.flags, "path"));
+  if (parsed.flags.check) {
+    if (parsed.positionals.length > 0) throw new HerdError("instructions --check takes no arguments");
+    const findings = checkSessionContract({
+      agents: stringFlag(parsed.flags, "agents") ?? resolve("AGENTS.md"),
+      skill: stringFlag(parsed.flags, "skill") ?? defaultSkillPath(),
+      ...(preferencesPathFlag === undefined ? {} : { preferencesPath: preferencesPathFlag }),
+    });
+    if (findings.length > 0) {
+      for (const line of findings) console.log(line);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (parsed.positionals.length > 0) throw new HerdError("instructions takes no arguments");
+
+  const report = buildInstructions(preferencesPathFlag);
   if (parsed.flags.json) {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -1253,7 +1295,10 @@ async function cmdDoctor(argv: string[]): Promise<void> {
 
   if (parsed.flags.invariants) {
     const path = resolve(stringFlag(parsed.flags, "store") ?? storePath());
+    const settingsPath = preferencesPath();
     const report = inspectStore(path);
+    report.invariants.push(settingsInvariant(settingsPath));
+    report.ok = report.invariants.every((entry) => entry.ok);
     if (parsed.flags.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
@@ -1262,7 +1307,7 @@ async function cmdDoctor(argv: string[]): Promise<void> {
     if (!report.ok) {
       const failed = report.invariants.filter((entry) => !entry.ok).map((entry) => entry.name);
       throw new HerdError(
-        `store invariant check failed (${failed.join(", ")}) at ${path}`,
+        `invariant check failed (${failed.join(", ")}); store ${path}; preferences ${settingsPath}`,
         2,
       );
     }
@@ -1478,6 +1523,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     executor: { type: "value" },
     verifier: { type: "value" },
     "check-timeout": { type: "value" },
+    "settle-minutes": { type: "value" },
     "auto-approve": { type: "bool" },
     "dry-run": { type: "bool" },
     socket: { type: "value" },
@@ -1503,9 +1549,18 @@ async function cmdRun(argv: string[]): Promise<void> {
     throw new HerdError("--max-parallel needs a positive integer");
   }
   const executor = managedExecutor(dirname(storePath()), process.cwd(), parsed.flags);
+  const settleFlag = stringFlag(parsed.flags, "settle-minutes");
+  const settleMinutes = resolveSettleMinutes({
+    ...(settleFlag === undefined ? {} : { flag: settleFlag }),
+  });
+  if (!parsed.flags.json) {
+    console.log(`state root: ${dirname(storePath())}`);
+    console.log(`settle budget: ${settleMinutes} minute(s)`);
+  }
   const summary = await runPlan(plan, loaded.path, {
     dryRun: Boolean(parsed.flags["dry-run"]),
     maxParallel,
+    settleMinutes,
     ...(parsed.flags["max-queue"] === undefined
       ? {}
       : { maxQueue: numberFlag(parsed.flags, "max-queue", 1) }),

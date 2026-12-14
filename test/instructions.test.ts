@@ -18,7 +18,7 @@ describe("instructions", () => {
       );
       const report = buildInstructions(path);
 
-      expect(Object.keys(report).sort()).toEqual(["commands", "preferences", "principles"]);
+      expect(Object.keys(report).sort()).toEqual(["commands", "limits", "preferences", "principles"]);
       expect(report.principles.length).toBeGreaterThanOrEqual(5);
       expect(report.principles.length).toBeLessThanOrEqual(12);
       const principles = report.principles.join("\n");
@@ -54,6 +54,9 @@ describe("instructions", () => {
       expect(text).toContain("herdctl instructions");
       expect(text).toContain(`Preferences: ${path}`);
       expect(text).toContain("games.ui.defaultLanguage = fr (file)");
+      expect(text).toContain("Limits:");
+      expect(text).toContain("settle budget");
+      expect(text).toContain("15 minute(s)");
       expect(text).toContain("Commands:");
       expect(text).toContain("herdctl status --porcelain");
     } finally {

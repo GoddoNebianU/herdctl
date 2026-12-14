@@ -15,7 +15,13 @@ export type JsonValue =
 export type Preferences = Record<string, JsonValue>;
 export type PreferenceSource = "default" | "file";
 
+/** Minutes `run` waits for the scheduler to settle; the run timeout budget. */
+export const SETTLE_MINUTES_KEY = "orchestration.run.settleMinutes";
+export const DEFAULT_SETTLE_MINUTES = 15;
+
 export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({
+  [SETTLE_MINUTES_KEY]: DEFAULT_SETTLE_MINUTES,
+  "change.policy": "propose a change, get approval, then delegate the edit; never self-edit",
   "games.ui.defaultLanguage": "en",
   "games.ui.languageToggle": true,
   "games.readme.defaultLanguage": "en",
@@ -24,6 +30,10 @@ export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({
   "games.deploy": "github-pages",
   "games.pages.base": "relative",
 });
+
+export function isValidSettleMinutes(value: JsonValue): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
 
 export interface PreferenceEntry {
   key: string;

@@ -8,6 +8,7 @@
  */
 import { dirname, join } from "node:path";
 import { EmbeddedHost, type TaskView } from "../packages/daemon/src/index";
+import { HerdError } from "./errors";
 import {
   resolveSchedulerConfig,
   SchedulerConfigError,
@@ -17,6 +18,12 @@ import {
 } from "../packages/scheduler/src/index";
 import type { Plan } from "./plan";
 import { storePath } from "./observability";
+import {
+  SETTLE_MINUTES_KEY,
+  getPreference,
+  isValidSettleMinutes,
+  preferencesPath,
+} from "./prefs";
 
 export interface RunPlanOptions {
   /** Validate and report only; create no store and execute nothing. */
@@ -27,8 +34,48 @@ export interface RunPlanOptions {
   maxQueue?: number;
   executor?: AttemptExecutor;
   repoRoot?: string;
-  /** Wall-clock budget for the embedded run; 0 waits indefinitely. */
+  /** Settle budget in minutes; defaults to `orchestration.run.settleMinutes`. */
+  settleMinutes?: number;
+  /** Wall-clock budget for the embedded run; overrides `settleMinutes`. */
   timeoutMs?: number;
+}
+
+export interface SettleMinutesInput {
+  /** `--settle-minutes` value, which wins over every other source. */
+  flag?: string | undefined;
+  env?: NodeJS.ProcessEnv;
+  preferencesPath?: string;
+}
+
+function parseSettleMinutes(raw: string, source: string): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new HerdError(`${source} needs a positive number of minutes, got "${raw}"`);
+  }
+  return value;
+}
+
+/**
+ * Effective settle budget: `--settle-minutes`, then `HERD_SETTLE_MINUTES`,
+ * then the preference, then 15. Invalid values fail closed; they are never
+ * clamped.
+ */
+export function resolveSettleMinutes(input: SettleMinutesInput = {}): number {
+  const env = input.env ?? process.env;
+  if (input.flag !== undefined) return parseSettleMinutes(input.flag, "--settle-minutes");
+  const fromEnv = env.HERD_SETTLE_MINUTES;
+  if (fromEnv !== undefined && fromEnv.trim().length > 0) {
+    return parseSettleMinutes(fromEnv, "HERD_SETTLE_MINUTES");
+  }
+  const preference = getPreference(SETTLE_MINUTES_KEY, input.preferencesPath ?? preferencesPath());
+  if (!isValidSettleMinutes(preference.value)) {
+    throw new HerdError(
+      `${SETTLE_MINUTES_KEY} needs a positive number of minutes, got ${JSON.stringify(
+        preference.value,
+      )} (${preference.source}); run herdctl prefs set ${SETTLE_MINUTES_KEY} 15`,
+    );
+  }
+  return preference.value;
 }
 
 export interface RunAction {
@@ -44,6 +91,8 @@ export interface RunSummary {
   dryRun: boolean;
   project: string;
   planFile: string;
+  stateRoot: string;
+  settleMinutes: number;
   storePath: string;
   actions: RunAction[];
   completed: Array<{ id: string; attempts: number }>;
@@ -69,11 +118,19 @@ export function evidenceDirFor(storePath: string, project: string, nodeId: strin
   return join(dirname(storePath), "evidence", segment(project), segment(nodeId), String(attempt));
 }
 
-function emptySummary(plan: Plan, planFile: string, storePath: string, dryRun: boolean): RunSummary {
+function emptySummary(
+  plan: Plan,
+  planFile: string,
+  storePath: string,
+  dryRun: boolean,
+  settleMinutes: number,
+): RunSummary {
   return {
     dryRun,
     project: plan.project,
     planFile,
+    stateRoot: dirname(storePath),
+    settleMinutes,
     storePath,
     actions: [],
     completed: [],
@@ -133,7 +190,9 @@ export async function runPlan(
 ): Promise<RunSummary> {
   const dbPath = storePath();
   const stateDir = dirname(dbPath);
-  const summary = emptySummary(plan, planFile, dbPath, options.dryRun === true);
+  const settleMinutes = options.settleMinutes ?? resolveSettleMinutes();
+  const timeoutMs = options.timeoutMs ?? settleMinutes * 60_000;
+  const summary = emptySummary(plan, planFile, dbPath, options.dryRun === true, settleMinutes);
   let config: SchedulerConfig;
   try {
     config = resolveSchedulerConfig({
@@ -182,7 +241,7 @@ export async function runPlan(
     await host.call("plan.register", { plan: planDocument(plan), path: planFile });
     summary.actions = plannedActions(plan, dbPath);
     await host.scheduler.start();
-    const settled = await waitForQuiescence(host, options.timeoutMs ?? 15 * 60 * 1000);
+    const settled = await waitForQuiescence(host, timeoutMs);
     const tasks = await host.call<TaskView[]>("task.list", { project: plan.project });
     for (const task of tasks) {
       if (task.state === "succeeded") {
@@ -197,7 +256,7 @@ export async function runPlan(
     }
     const unsettled = tasks.filter((task) => UNSETTLED[task.state] === true);
     if (!settled) {
-      summary.error = `run did not settle within ${options.timeoutMs ?? 15 * 60 * 1000}ms`;
+      summary.error = `run did not settle within ${timeoutMs}ms (${settleMinutes} minute(s))`;
       summary.exitCode = 3;
     } else if (unsettled.length > 0) {
       summary.error = `tasks did not settle: ${unsettled
@@ -236,6 +295,8 @@ export function summaryText(summary: RunSummary): string {
   } else {
     lines.push(`plan "${summary.project}": ${summary.completed.length} node(s) succeeded`);
   }
+  lines.push(`state root: ${summary.stateRoot}`);
+  lines.push(`settle budget: ${summary.settleMinutes} minute(s)`);
   lines.push(`store: ${summary.storePath}`);
   for (const action of summary.actions) {
     lines.push(`  ${action.node} ${action.role} worktree ${action.worktree}`);
