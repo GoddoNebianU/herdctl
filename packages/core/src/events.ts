@@ -14,6 +14,7 @@ import {
   readBool,
   readInt,
   readIsoTimestamp,
+  readNumber,
   readObject,
   readOptionalString,
   readString,
@@ -47,7 +48,30 @@ export const TASK_EVENT_TYPES = [
   "task.reopened",
   "task.canceled",
   "task.skipped",
+  "agent.transport",
 ] as const;
+
+/**
+ * Bounded supervisor-level transport observations (RFC §4.3). Raw protocol
+ * frames and token deltas are not events: they belong to attempt logs. These
+ * records are the audit trail a scheduler can reason about.
+ */
+export const TRANSPORT_EVENT_KINDS = [
+  "spawned",
+  "ready",
+  "prompt",
+  "turn",
+  "steer",
+  "abort",
+  "settle",
+  "exit",
+  "heartbeat",
+  "state",
+  "budget",
+  "protocol_error",
+] as const;
+
+export type TransportEventKind = (typeof TRANSPORT_EVENT_KINDS)[number];
 
 export type TaskEventType = (typeof TASK_EVENT_TYPES)[number];
 
@@ -94,6 +118,20 @@ export interface TaskLeasedPayload {
 
 export interface TaskStartedPayload {
   pid?: number;
+  pgid?: number;
+  /** `/proc/<pid>/stat` start time, to defeat pid reuse on recovery. */
+  pidStart?: number;
+}
+
+export interface AgentTransportPayload {
+  kind: TransportEventKind;
+  summary: string;
+  pid?: number;
+  exitCode?: number;
+  signal?: string;
+  costUsd?: number;
+  tokens?: number;
+  turns?: number;
 }
 
 export interface TaskReportedPayload {
@@ -153,6 +191,7 @@ export interface TaskEventPayloads {
   "task.reopened": TaskReasonPayload;
   "task.canceled": TaskReasonPayload;
   "task.skipped": TaskSkippedPayload;
+  "agent.transport": AgentTransportPayload;
 }
 
 export interface TaskEventBase {
@@ -302,7 +341,40 @@ function readPayload(type: TaskEventType, project: string, taskId: string, value
     case "task.started":
       return {
         ...(raw.pid === undefined ? {} : { pid: readInt(raw.pid, "task.started.pid", 1) }),
+        ...(raw.pgid === undefined ? {} : { pgid: readInt(raw.pgid, "task.started.pgid", 1) }),
+        ...(raw.pidStart === undefined
+          ? {}
+          : { pidStart: readInt(raw.pidStart, "task.started.pidStart", 1) }),
       };
+    case "agent.transport": {
+      const kind = readString(raw.kind, "agent.transport.kind");
+      if (!(TRANSPORT_EVENT_KINDS as readonly string[]).includes(kind)) {
+        fail(
+          "invalid_event",
+          `agent.transport.kind must be one of ${TRANSPORT_EVENT_KINDS.join(", ")}`,
+        );
+      }
+      return {
+        kind: kind as TransportEventKind,
+        summary: readString(raw.summary, "agent.transport.summary"),
+        ...(raw.pid === undefined ? {} : { pid: readInt(raw.pid, "agent.transport.pid", 1) }),
+        ...(raw.exitCode === undefined
+          ? {}
+          : { exitCode: readInt(raw.exitCode, "agent.transport.exitCode", -255) }),
+        ...(raw.signal === undefined
+          ? {}
+          : { signal: readString(raw.signal, "agent.transport.signal") }),
+        ...(raw.costUsd === undefined
+          ? {}
+          : { costUsd: readNumber(raw.costUsd, "agent.transport.costUsd", 0) }),
+        ...(raw.tokens === undefined
+          ? {}
+          : { tokens: readInt(raw.tokens, "agent.transport.tokens", 0) }),
+        ...(raw.turns === undefined
+          ? {}
+          : { turns: readInt(raw.turns, "agent.transport.turns", 0) }),
+      };
+    }
     case "task.reported":
       return { report: parseAgentReport(raw.report) };
     case "task.input_answered":
@@ -337,6 +409,12 @@ function readPayload(type: TaskEventType, project: string, taskId: string, value
     case "task.canceled":
     case "task.skipped":
       return { reason: readString(raw.reason, `${type}.reason`) };
+    default:
+      // Exhaustive over TaskEventType; the compiler flags a missing case.
+      throw new ProtocolError(
+        "unsupported_event_type",
+        `unsupported event type "${String(type)}"`,
+      );
   }
 }
 

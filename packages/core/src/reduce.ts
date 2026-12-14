@@ -360,6 +360,16 @@ export function applyTaskEvent(
       next.state = "skipped";
       return next;
     }
+    case "agent.transport": {
+      // Transport observations advance the log and nothing else. They are
+      // audit evidence, never a state transition.
+      requireState(
+        current,
+        ["leased", "running", "awaiting_input", "verifying"],
+        event,
+      );
+      return applied(current, event);
+    }
     default:
       throw new EventValidationError("unsupported_event_type", "unsupported event type");
   }

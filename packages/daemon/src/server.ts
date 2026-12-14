@@ -57,6 +57,11 @@ export interface StartDaemonOptions {
   maxRequestBytes?: number;
   /** Skip the event-store chain/projection verification (tests only). */
   verifyStore?: boolean;
+  /**
+   * Runs during `stop()` after connections drain and before the store closes.
+   * The daemon host uses it to kill managed agent process groups.
+   */
+  onStop?: () => Promise<void> | void;
 }
 
 type ResolvedStartOptions = StartDaemonOptions & {
@@ -147,6 +152,7 @@ export class Daemon {
   private readonly pendingRequests = new Set<Promise<void>>();
   private readonly stoppedDeferred = Promise.withResolvers<void>();
   private readonly lockPath: string | null;
+  private readonly onStop: (() => Promise<void> | void) | null;
   private connectionSeq = 0;
   private closing = false;
   private stopped = false;
@@ -163,6 +169,7 @@ export class Daemon {
     this.pid = options.pid;
     this.startedAt = options.startedAt;
     this.lockPath = lockPath;
+    this.onStop = options.onStop ?? null;
     const coreOptions: DaemonCoreOptions = {
       store,
       dbPath: options.dbPath,
@@ -215,6 +222,13 @@ export class Daemon {
     this.connections.clear();
     this.bySocket.clear();
     this.listener.stop(true);
+    if (this.onStop !== null) {
+      try {
+        await this.onStop();
+      } catch {
+        // Shutdown proceeds even when an agent refuses to stop cleanly.
+      }
+    }
     this.store.close();
 
     if (options.keepSocket === true) {
