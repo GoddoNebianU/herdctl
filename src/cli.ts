@@ -11,6 +11,8 @@ import {
 import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
+import { compareEngines, engineComparisonText, engineFromEnv } from "./engine";
+import { runPlanV2 } from "./engine-v2";
 import { HerdError } from "./errors";
 import { buildIdleMessage, idleTransitions } from "./notify";
 import { cleanPane, parseFooter } from "./omp";
@@ -208,10 +210,15 @@ killing them would close unrelated agents.
 Ephemeral workers started with \`spawn --ephemeral\` exit on their own after the
 final turn; reap is for older, manual, or non-orchestrated sessions.`;
 
-const DOCTOR_HELP = `Usage: herdctl doctor [--json]
+const DOCTOR_HELP = `Usage: herdctl doctor [--json] [--compare]
 
 Checks tmux/omp/bun availability, the tmux server, and the number of omp panes.
-Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.`;
+Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.
+
+  --compare  Print v1/v2 engine readiness and the active HERD_ENGINE selection
+             without touching state. v1 is the default; v2 is experimental.
+
+Environment: HERD_ENGINE=v1 (default) | v2 (experimental stub).`;
 
 const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
        [--message TEXT] [--dry-run] [--json] [--no-push] [--force]
@@ -1609,6 +1616,7 @@ async function cmdTask(argv: string[]): Promise<void> {
       throw new HerdError("--max-parallel needs a positive integer");
     }
     const stopAfter = numberFlag(parsed.flags, "stop-after", 0);
+    if (engineFromEnv().engine === "v2") await runPlanV2();
     const summary: RunSummary = await runPlan(plan, {
       planFile: loaded.path,
       root,
@@ -1986,10 +1994,21 @@ function commandVersion(command: string): string {
 function cmdDoctor(argv: string[]): void {
   const parsed = parseArgs(argv, {
     json: { type: "bool" },
+    compare: { type: "bool" },
     help: { type: "bool", alias: "h" },
   });
   if (parsed.flags.help) {
     console.log(DOCTOR_HELP);
+    return;
+  }
+
+  if (parsed.flags.compare) {
+    const comparison = compareEngines();
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(comparison, null, 2));
+      return;
+    }
+    console.log(engineComparisonText(comparison));
     return;
   }
 
