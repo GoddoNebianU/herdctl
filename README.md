@@ -171,7 +171,7 @@ A plan is one JSON document: a project, defaults, and nodes.
 | `worktree` / `branch` | Where the attempt runs; one writer per worktree |
 | `artifacts` | Files verified after the attempt (hash and presence) |
 | `checks` | Commands that decide completion; a node with none needs an approval |
-| `budget` | `max_turns`, `max_minutes`, `max_tokens`, `stop_after`; defaults to the limits block (24 turns / 20 minutes) when omitted |
+| `budget` | `max_turns`, `max_minutes`, `max_tokens`, `stop_after`; defaults to the limits block when omitted |
 | `gate` | `auto`, `reviewer` or `human_approve` |
 | `parallel_group` | Admission hint for nodes that may run together |
 | `on_fail` | `block`, `retry` or `skip` for dependents |
@@ -376,6 +376,8 @@ defaults on first use. Keys:
 
 ```text
 orchestration.run.settleMinutes
+orchestration.plan.maxTurns
+orchestration.plan.maxMinutes
 orchestration.roots
 change.policy
 games.ui.defaultLanguage
@@ -390,6 +392,10 @@ games.pages.base
 Read values from `prefs list`, never from a copied example. The change policy
 is authoritative only in the preference: run `herdctl prefs get change.policy`
 and never restate or paraphrase it here.
+
+The default plan budget resolves from `orchestration.plan.maxTurns` and
+`orchestration.plan.maxMinutes`, then the built-in defaults; a plan or node
+`budget` overrides it. Read the effective values from the `limits` block.
 
 `set` parses JSON scalars, arrays, booleans, and objects; bare text is stored as
 a string. `unset` removes the user override and reveals the default again.

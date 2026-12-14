@@ -78,8 +78,8 @@ describe("plan schema", () => {
   test("applies the default plan budget when omitted", () => {
     const plan = valid(makePlan([node("a", { title: "Node a" })]));
     expect(nodeOf(plan, "a").budget).toEqual({
-      maxTurns: 24,
-      maxMinutes: 20,
+      maxTurns: 90,
+      maxMinutes: 30,
       stopAfter: 1,
     });
   });
@@ -358,8 +358,8 @@ describe("warnings and serialization", () => {
     expect(json.write_scope).toEqual(["src/a.ts"]);
     expect(json.parallel_group).toBe("p0");
     expect(json.budget).toEqual({
-      max_turns: 24,
-      max_minutes: 20,
+      max_turns: 90,
+      max_minutes: 30,
       max_tokens: null,
       stop_after: 1,
     });

@@ -25,8 +25,16 @@ export interface PlanBudget {
   stopAfter?: number;
 }
 
+export interface PlanBudgetDefaults {
+  readonly maxTurns: number;
+  readonly maxMinutes: number;
+}
+
 /** Default attempt budget applied when a plan or node does not narrow it. */
-export const DEFAULT_PLAN_BUDGET = Object.freeze({ maxTurns: 24, maxMinutes: 20 });
+export const DEFAULT_PLAN_BUDGET: PlanBudgetDefaults = Object.freeze({
+  maxTurns: 90,
+  maxMinutes: 30,
+});
 
 export interface PlanNode {
   id: string;
@@ -350,15 +358,19 @@ interface ParsedDefaults {
   budget: PlanBudget;
 }
 
-function parseDefaults(raw: unknown, errors: PlanIssue[]): ParsedDefaults {
+function parseDefaults(
+  raw: unknown,
+  errors: PlanIssue[],
+  defaultBudget: PlanBudgetDefaults,
+): ParsedDefaults {
   const fallback: ParsedDefaults = {
     role: null,
     gate: "auto",
     worktree: null,
     onFail: "block",
     budget: {
-      maxTurns: DEFAULT_PLAN_BUDGET.maxTurns,
-      maxMinutes: DEFAULT_PLAN_BUDGET.maxMinutes,
+      maxTurns: defaultBudget.maxTurns,
+      maxMinutes: defaultBudget.maxMinutes,
     },
   };
   if (raw === undefined) return fallback;
@@ -376,8 +388,8 @@ function parseDefaults(raw: unknown, errors: PlanIssue[]): ParsedDefaults {
   const onFail = readEnum(raw, "on_fail", PLAN_ON_FAIL, "plan: defaults", errors) ?? "block";
   const parsedBudget = parseBudget(raw.budget, "plan: defaults", errors);
   const budget: PlanBudget = {
-    maxTurns: parsedBudget.maxTurns ?? DEFAULT_PLAN_BUDGET.maxTurns,
-    maxMinutes: parsedBudget.maxMinutes ?? DEFAULT_PLAN_BUDGET.maxMinutes,
+    maxTurns: parsedBudget.maxTurns ?? defaultBudget.maxTurns,
+    maxMinutes: parsedBudget.maxMinutes ?? defaultBudget.maxMinutes,
     ...(parsedBudget.maxTokens === undefined ? {} : { maxTokens: parsedBudget.maxTokens }),
     ...(parsedBudget.stopAfter === undefined ? {} : { stopAfter: parsedBudget.stopAfter }),
   };
@@ -572,7 +584,10 @@ function findWriteConflict(
   return null;
 }
 
-export function validatePlan(value: unknown): PlanValidation {
+export function validatePlan(
+  value: unknown,
+  defaultBudget: PlanBudgetDefaults = DEFAULT_PLAN_BUDGET,
+): PlanValidation {
   const errors: PlanIssue[] = [];
   const warnings: PlanIssue[] = [];
 
@@ -606,7 +621,7 @@ export function validatePlan(value: unknown): PlanValidation {
     project = projectRaw.trim();
   }
 
-  const defaults = parseDefaults(value.defaults, errors);
+  const defaults = parseDefaults(value.defaults, errors, defaultBudget);
   const nodes: PlanNode[] = [];
   const nodesRaw = value.nodes;
   if (nodesRaw === undefined) {

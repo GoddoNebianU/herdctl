@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { HerdError } from "./errors";
+import { DEFAULT_PLAN_BUDGET } from "../packages/core/src/plan";
 import { shellQuote } from "./shell";
 
 export type JsonValue =
@@ -19,8 +20,14 @@ export type PreferenceSource = "default" | "file";
 export const SETTLE_MINUTES_KEY = "orchestration.run.settleMinutes";
 export const DEFAULT_SETTLE_MINUTES = 15;
 
+/** Default per-node budget applied when a plan or node omits a narrower cap. */
+export const PLAN_MAX_TURNS_KEY = "orchestration.plan.maxTurns";
+export const PLAN_MAX_MINUTES_KEY = "orchestration.plan.maxMinutes";
+
 export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({
   [SETTLE_MINUTES_KEY]: DEFAULT_SETTLE_MINUTES,
+  [PLAN_MAX_TURNS_KEY]: DEFAULT_PLAN_BUDGET.maxTurns,
+  [PLAN_MAX_MINUTES_KEY]: DEFAULT_PLAN_BUDGET.maxMinutes,
   "orchestration.roots": [],
   "change.policy": "propose a change, get approval, then delegate the edit; never self-edit",
   "games.ui.defaultLanguage": "en",
@@ -34,6 +41,27 @@ export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({
 
 export function isValidSettleMinutes(value: JsonValue): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+export function isValidPlanBudgetLimit(value: JsonValue): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+export function planBudgetFromEntries(
+  entries: readonly PreferenceEntry[],
+): { maxTurns: number; maxMinutes: number } {
+  const turns = entries.find((entry) => entry.key === PLAN_MAX_TURNS_KEY);
+  const minutes = entries.find((entry) => entry.key === PLAN_MAX_MINUTES_KEY);
+  return {
+    maxTurns:
+      turns !== undefined && isValidPlanBudgetLimit(turns.value)
+        ? turns.value
+        : DEFAULT_PLAN_BUDGET.maxTurns,
+    maxMinutes:
+      minutes !== undefined && isValidPlanBudgetLimit(minutes.value)
+        ? minutes.value
+        : DEFAULT_PLAN_BUDGET.maxMinutes,
+  };
 }
 
 export interface PreferenceEntry {

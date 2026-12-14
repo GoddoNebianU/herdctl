@@ -138,7 +138,7 @@ herdctl integrate push i1 --remote origin --token "<token>"
 | `worktree` / `branch` | attempt 运行位置；一个 worktree 只有一个写者 |
 | `artifacts` | attempt 之后校验的文件（存在性与哈希） |
 | `checks` | 决定完成的命令；没有 checks 的节点必须靠审批完成 |
-| `budget` | `max_turns`、`max_minutes`、`max_tokens`、`stop_after`；省略时默认使用 limits 块（24 turns / 20 minutes） |
+| `budget` | `max_turns`、`max_minutes`、`max_tokens`、`stop_after`；省略时默认使用 limits 块 |
 | `gate` | `auto`、`reviewer`、`human_approve` |
 | `parallel_group` | 可同时运行的节点提示 |
 | `on_fail` | 依赖方的 `block`、`retry`、`skip` |
@@ -297,16 +297,20 @@ herdctl prefs edit
 默认值合并到用户文件之下，`list` 显示每个值的来源（`default` 或 `file`）与路径。首次使用时以这些默认值创建文件：
 
 ```text
-orchestration.run.settleMinutes = 15
-orchestration.roots = []
-games.ui.defaultLanguage = "en"
-games.ui.languageToggle = true
-games.readme.defaultLanguage = "en"
-games.readme.translations = ["zh-CN"]
-games.readme.chineseFile = "README.zh-CN.md"
-games.deploy = "github-pages"
-games.pages.base = "relative"
+orchestration.run.settleMinutes
+orchestration.plan.maxTurns
+orchestration.plan.maxMinutes
+orchestration.roots
+games.ui.defaultLanguage
+games.ui.languageToggle
+games.readme.defaultLanguage
+games.readme.translations
+games.readme.chineseFile
+games.deploy
+games.pages.base
 ```
+
+默认计划预算的解析顺序是 `orchestration.plan.maxTurns`、`orchestration.plan.maxMinutes`，然后是内置默认值；plan 或节点的 `budget` 可以覆盖它。有效值请从 `limits` 块读取。
 
 `set` 解析 JSON 标量、数组、布尔与对象；纯文本存为字符串。`unset` 移除用户覆盖并重新显示默认值。写入是原子的，父目录会被创建，未知键保留。`--json` 输出机器可读结果，`--path PATH`（或 `HERDCTL_PREFERENCES_PATH`）可覆盖文件路径。`prefs edit` 打开 `$EDITOR`/`$VISUAL`，都没有时打印路径。
 

@@ -8,6 +8,7 @@ import {
   formatPreferenceValue,
   isValidSettleMinutes,
   listPreferences,
+  planBudgetFromEntries,
   preferencesPath,
   type PreferenceEntry,
   type PreferenceList,
@@ -89,7 +90,7 @@ function limitsFromEntries(entries: readonly PreferenceEntry[]): InstructionsLim
       settle !== undefined && isValidSettleMinutes(settle.value)
         ? settle.value
         : DEFAULT_SETTLE_MINUTES,
-    planBudget: { ...DEFAULT_PLAN_BUDGET },
+    planBudget: planBudgetFromEntries(entries),
     supervisor: SUPERVISOR_RULE,
     worktreeTemplate: WORKTREE_TEMPLATE,
     checkTimeoutMs: effectiveCheckTimeout(),

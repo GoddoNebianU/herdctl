@@ -98,7 +98,7 @@ describe("instructions limits", () => {
       const report = buildInstructions(join(dir, "missing.json"));
       expect(report.limits).toEqual({
         settleMinutes: 15,
-        planBudget: { maxTurns: 24, maxMinutes: 20 },
+        planBudget: { maxTurns: 90, maxMinutes: 30 },
         supervisor: "one scheduler per state root",
         worktreeTemplate: "<state>/runs/<project>/<node>/<attempt>/wt",
         checkTimeoutMs: 600000,
@@ -110,6 +110,23 @@ describe("instructions limits", () => {
     withTemp((dir) => {
       const report = buildInstructions(writePreferences(dir, 6));
       expect(report.limits.settleMinutes).toBe(6);
+    });
+  });
+
+  test("reports configured plan budget preferences", () => {
+    withTemp((dir) => {
+      const path = join(dir, "preferences.json");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          "orchestration.plan.maxTurns": 120,
+          "orchestration.plan.maxMinutes": 45,
+        }),
+      );
+      expect(buildInstructions(path).limits.planBudget).toEqual({
+        maxTurns: 120,
+        maxMinutes: 45,
+      });
     });
   });
 });
@@ -137,7 +154,7 @@ describe("session contract drift", () => {
         [
           "# Rules",
           "Change policy: run `herdctl prefs get change.policy`; never restate it here.",
-          "Limits: settle budget 15 minutes; max_turns 24; max_minutes 20.",
+          "Limits: settle budget 15 minutes; max_turns 90; max_minutes 30.",
         ].join("\n"),
       );
       expect(
@@ -185,8 +202,8 @@ describe("session contract drift", () => {
         preferencesPath: join(dir, "preferences.json"),
       });
       expect(findings).toHaveLength(2);
-      expect(findings.join("\n")).toContain("max turns 12 contradicts the effective limit 24");
-      expect(findings.join("\n")).toContain("max minutes 5 contradicts the effective limit 20");
+      expect(findings.join("\n")).toContain("max turns 12 contradicts the effective limit 90");
+      expect(findings.join("\n")).toContain("max minutes 5 contradicts the effective limit 30");
     });
   });
 
@@ -279,7 +296,7 @@ describe("instructions CLI", () => {
         limits: { settleMinutes: number; planBudget: { maxTurns: number; maxMinutes: number } };
       };
       expect(report.limits.settleMinutes).toBe(7);
-      expect(report.limits.planBudget).toEqual({ maxTurns: 24, maxMinutes: 20 });
+      expect(report.limits.planBudget).toEqual({ maxTurns: 90, maxMinutes: 30 });
     });
   });
 
