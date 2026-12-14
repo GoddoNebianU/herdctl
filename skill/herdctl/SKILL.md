@@ -35,6 +35,28 @@ Read commands need the daemon: `herdctl up` first, `herdctl down` when done.
 `herdctl run` is self-contained and does not need it, but the scheduler has one
 owner: `run` refuses with exit 3 while a daemon is live, so stop it first.
 
+## Limits and drift
+
+Execution limits are settings, not prose. Read them before sizing a plan:
+
+```bash
+herdctl instructions --json    # the limits block: settle minutes, plan budget,
+                               # supervisor rule, worktree template, check timeout
+herdctl instructions --check   # drift gate: session contract and this skill
+```
+
+The settle budget resolves in order: `--settle-minutes`, then
+`HERD_SETTLE_MINUTES`, then the `orchestration.run.settleMinutes` preference,
+then the built-in default (`DEFAULT_SETTLE_MINUTES` in `src/prefs.ts`). The
+effective value is the `settleMinutes` field of the `limits` block; never copy
+a limit into a plan, a brief or this skill.
+
+`--check` compares `AGENTS.md` and this skill with those limits and exits 1 with
+one line per finding: a restated change policy instead of
+`herdctl prefs get change.policy`, a settle or budget number that contradicts
+the limits, or a referenced preference key that does not exist. Run it before
+sizing or launching a plan. Red means fix the document, never silence the gate.
+
 ## Write a plan
 
 Work becomes nodes with a contract. Keep the plan on disk; never paste it into
@@ -80,6 +102,18 @@ herdctl run --file plan.json --max-parallel 2             # real attempts
 `omp --mode rpc`, waits for the agent to settle, then runs checks, seals
 evidence and applies the gate. It exits 0 all green, 2 on a failed node, 3 when
 a node is blocked or awaits approval.
+
+A long plan is launched through the `herd-run` wrapper, never in the
+foreground:
+
+```bash
+herd-run <name> <plan.json> [minutes] [parallel]
+```
+
+It owns the tmux session, the timestamped log and the stall guard that stops a
+run whose active task has no child process while tasks are still live. Watch
+progress with `herdctl status`; the guard's log and `tmux capture-pane` show
+progress, never completion.
 
 `--executor scripted` is the deterministic seam for tests; `--executor none`
 reports without running. `--auto-approve` opts into omp's auto-approve; the
@@ -172,6 +206,10 @@ Defaults merge under the user file at
 and unknown keys survive. Preferences are internal plumbing; expose them only
 when asked.
 
+The change policy is authoritative in the preference: run `herdctl prefs get
+change.policy`. Never restate or paraphrase it in a plan, a brief or a
+document.
+
 ## Bootstrap a fresh session
 
 If the skill was not loaded:
@@ -179,9 +217,12 @@ If the skill was not loaded:
 ```bash
 herdctl instructions
 herdctl instructions --json
+herdctl instructions --check
 ```
 
-Read-only: principles, current preferences, key commands.
+Read-only: principles, current preferences, key commands, and the `limits`
+block. That block is the machine truth for execution limits; `--check` fails
+with one line per drift.
 
 ## Power distribution
 
@@ -191,8 +232,8 @@ Read-only: principles, current preferences, key commands.
   synchronous checks. Implementation goes through the plan and the daemon.
 - Fixed repetitive workflows live in the CLI: `prefs`, `ship`, `pages`,
   `instructions`. Do not re-prompt them by hand.
-- Never self-edit herdctl, product source, or this policy. Propose the change,
-  get approval, and put the edit in a node.
+- The change policy is data, not this skill: run `herdctl prefs get
+  change.policy` and follow it. Never restate or paraphrase it.
 - Verify delegated work with its checks; do not redo it.
 - Evolution loop: observe -> reflect -> propose one change -> approval ->
   delegate -> verify -> repeat. Prefer a plan node for the delegated change.
@@ -220,5 +261,9 @@ See `ORCHESTRATION.md` and `docs/ARCHITECTURE.md` in the repository.
 - Never run two writers in one worktree.
 - `--force` exists only on `ship`; the runtime has no force path.
 - Use `prefs` for durable settings instead of rewriting JSON.
+- `herdctl instructions --check` must be green before you size or launch a
+  plan; fix the contract, never silence it.
+- Long runs go through `herd-run`; the stall guard, not a pane, decides when
+  one is stuck.
 - Quote the compact status line and the one failure line when reporting to the
   user, not whole logs.

@@ -42,8 +42,9 @@ change them when another arrangement is cheaper or more effective.
   tiny synchronous checks.** They are not the implementation path.
 - **Fixed repetitive workflows stay in the CLI:** `prefs`, `ship`, `pages`,
   `instructions`. Do not re-prompt them by hand.
-- **The orchestrator never self-edits herdctl, product source, or this policy.**
-  Propose the change, get approval, and put the edit in a node.
+- **The change policy is data, not prose.** Run `herdctl prefs get
+  change.policy` and follow it; never restate or paraphrase it here or in a
+  brief.
 - **Verify delegated work; do not redo it.**
 
 ## One truth
@@ -55,6 +56,32 @@ change them when another arrangement is cheaper or more effective.
 - A lease is a fence, not an appointment. A stale report or a stale epoch is
   rejected, never applied.
 - The merge queue owns target refs. Approvals are single-use and scope-bound.
+
+## Limits
+
+Execution limits are machine settings. Run `herdctl instructions --json` and
+read its `limits` block before sizing a plan. The settle budget resolves from
+`--settle-minutes`, then `HERD_SETTLE_MINUTES`, then the
+`orchestration.run.settleMinutes` preference, then the built-in default. Never
+copy a limit into prose; the block is the truth.
+
+`herdctl instructions --check` is the drift gate: it compares the session
+contract and the shipped skill with the effective limits and exits 1 with one
+line per finding. Run it before sizing or launching a plan, and fix the
+document when it is red.
+
+## Long runs
+
+Every long run is launched through the `herd-run` wrapper:
+
+```bash
+herd-run <name> <plan.json> [minutes] [parallel]
+```
+
+It owns the tmux session, the timestamped log and the stall guard that stops a
+run whose active task has no child process while tasks are still live. Do not
+launch a long plan with `herdctl run` in the foreground; progress from the guard
+log or `tmux capture-pane` is not completion.
 
 ## Evolution loop
 
