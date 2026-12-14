@@ -293,7 +293,7 @@ describe("schema migrations", () => {
 
       const store = openStore(path);
       try {
-        expect(store.stats().schemaVersion).toBe(2);
+        expect(store.stats().schemaVersion).toBe(3);
         expect(store.eventCount()).toBe(2);
         expect(store.verifyChain().ok).toBe(true);
         expect(store.verifyProjection()).toEqual([]);
@@ -310,9 +310,9 @@ describe("schema migrations", () => {
         const versions = raw.query("SELECT version FROM schema_migrations ORDER BY version").all() as {
           version: number;
         }[];
-        expect(versions.map((row) => row.version)).toEqual([1, 2]);
+        expect(versions.map((row) => row.version)).toEqual([1, 2, 3]);
         const userVersion = raw.query("PRAGMA user_version").get() as { user_version: number };
-        expect(userVersion.user_version).toBe(2);
+        expect(userVersion.user_version).toBe(3);
       } finally {
         raw.close();
       }

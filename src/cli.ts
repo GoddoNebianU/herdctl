@@ -12,6 +12,11 @@ import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
 import { callOnce } from "../packages/daemon/src/index";
+import {
+  SchedulerConfigError,
+  schedulerConfigFromEnv,
+  type SchedulerConfig,
+} from "../packages/scheduler/src/index";
 import { compareEngines, engineComparisonText, engineFromEnv } from "./engine";
 import { runPlanV2 } from "./engine-v2";
 import {
@@ -249,7 +254,8 @@ Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.
 
 Environment: HERD_ENGINE=v1 (default) | v2 (daemon + read commands).`;
 
-const UP_HELP = `Usage: herdctl up [--foreground|--detach] [--socket PATH] [--db PATH] [--json]
+const UP_HELP = `Usage: herdctl up [--foreground|--detach] [--socket PATH] [--db PATH]
+       [--max-parallel N] [--max-queue N] [--json]
 
 Start the v2 daemon: one SQLite store and a versioned JSON-RPC 2.0 API over a
 Unix socket. Detached is the default; --foreground keeps this process attached.
@@ -260,6 +266,8 @@ the daemon is already running. Exit 3 when another daemon holds the socket.
                  $XDG_RUNTIME_DIR/herdctl/<state-hash>.sock)
   --db PATH      SQLite store (default: $HERD_DB or <state root>/events.db)
   --json         One machine-readable line instead of prose
+  --max-parallel N  Concurrent leases cap (default 4; finite positive integer)
+  --max-queue N     Waiting-task cap (default 1024)
 
 The socket directory is 0700 and the socket file is 0600; same-UID access is
 the boundary. Signal SIGTERM/SIGINT drains in-flight requests and exits.`;
@@ -269,12 +277,15 @@ const DOWN_HELP = `Usage: herdctl down [--socket PATH] [--json]
 Gracefully stop the v2 daemon: ask it to drain, wait for the socket to close,
 then fall back to SIGTERM by recorded PID. Exit 0 when it is already stopped.`;
 
-const RUN_HELP = `Usage: herdctl run [--file PATH] [--dry-run] [--json]
+const RUN_HELP = `Usage: herdctl run [--file PATH] [--max-parallel N] [--max-queue N]
+       [--dry-run] [--json]
 
-Run the v2 embedded foreground host for one plan, with no socket. WP-3 registers
-the plan in the v2 store and reports that scheduling is not implemented yet
-(exit 3). --dry-run validates and reports without creating or registering
-anything. For the v1 runner, use \`herdctl task run\` with HERD_ENGINE unset.`;
+Run the v2 embedded foreground host for one plan, with no socket. The scheduler
+enforces the width cap, admission and leases; this build has no agent transport
+(WP-4), so a real run refuses with exit 3 and enqueues nothing. --dry-run
+validates and reports without creating or registering anything. Widths are
+finite positive integers; invalid values are refused, never clamped.
+For the v1 runner, use \`herdctl task run\` with HERD_ENGINE unset.`;
 
 const STATS_HELP = `Usage: herdctl stats [--store PATH] [--json] [--apply-caps]
        [--max-log-bytes N]
@@ -1662,6 +1673,7 @@ async function cmdTask(argv: string[]): Promise<void> {
     "stop-after": { type: "value" },
     "dry-run": { type: "bool" },
     "reset-state": { type: "bool" },
+    "max-queue": { type: "value" },
     force: { type: "bool" },
     status: { type: "value" },
     error: { type: "value" },
@@ -1711,6 +1723,10 @@ async function cmdTask(argv: string[]): Promise<void> {
     if (engine === "v2") {
       const v2Summary = await runPlanV2(plan, loaded.path, {
         dryRun: Boolean(parsed.flags["dry-run"]),
+        maxParallel,
+        ...(parsed.flags["max-queue"] === undefined
+          ? {}
+          : { maxQueue: numberFlag(parsed.flags, "max-queue", 1) }),
       });
       if (parsed.flags.json) console.log(JSON.stringify(v2Summary, null, 2));
       else console.log(summaryText(v2Summary));
@@ -2169,6 +2185,8 @@ async function cmdUp(argv: string[]): Promise<void> {
     detach: { type: "bool" },
     socket: { type: "value" },
     db: { type: "value" },
+    "max-parallel": { type: "value" },
+    "max-queue": { type: "value" },
     json: { type: "bool" },
     help: { type: "bool", alias: "h" },
   });
@@ -2185,6 +2203,7 @@ async function cmdUp(argv: string[]): Promise<void> {
   const socketPath = socketFlag ? resolve(socketFlag) : daemonSocketPath();
   const dbPath = dbFlag ? resolve(dbFlag) : daemonDbPath();
   const json = Boolean(parsed.flags.json);
+  const schedulerConfig = upSchedulerConfig(parsed.flags);
 
   if (parsed.flags.foreground) {
     const existing = await daemonPing(socketPath, 500);
@@ -2197,6 +2216,7 @@ async function cmdUp(argv: string[]): Promise<void> {
       dbPath,
       lockPath: `${socketPath}.lock`,
       version: VERSION,
+      schedulerConfig,
     });
     printUp(json, false, socketPath, dbPath, daemon.pid);
     const stop = (signal: string): void => {
@@ -2223,6 +2243,8 @@ async function cmdUp(argv: string[]): Promise<void> {
   }
   if (socketFlag) childEnv.HERD_SOCKET = socketPath;
   if (dbFlag) childEnv.HERD_DB = dbPath;
+  childEnv.HERD_MAX_AGENTS = String(schedulerConfig.maxAgents);
+  childEnv.HERD_MAX_QUEUE = String(schedulerConfig.maxQueue);
   const child = Bun.spawn(cliInvocation(args), {
     cwd: process.cwd(),
     env: childEnv,
@@ -2243,6 +2265,22 @@ async function cmdUp(argv: string[]): Promise<void> {
   }
   const ping = await daemonPing(socketPath, 1000);
   printUp(json, false, socketPath, dbPath, ping?.pid ?? child.pid);
+}
+
+function upSchedulerConfig(flags: Record<string, string | boolean | undefined>): SchedulerConfig {
+  try {
+    return schedulerConfigFromEnv(process.env, {
+      ...(flags["max-parallel"] === undefined
+        ? {}
+        : { maxAgents: numberFlag(flags, "max-parallel", 4) }),
+      ...(flags["max-queue"] === undefined
+        ? {}
+        : { maxQueue: numberFlag(flags, "max-queue", 1024) }),
+    });
+  } catch (error) {
+    if (error instanceof SchedulerConfigError) throw new HerdError(error.message, 1);
+    throw error;
+  }
 }
 
 function printUp(json: boolean, already: boolean, socketPath: string, dbPath: string, pid: number): void {
@@ -2298,6 +2336,8 @@ async function cmdDown(argv: string[]): Promise<void> {
 async function cmdRun(argv: string[]): Promise<void> {
   const parsed = parseArgs(argv, {
     file: { type: "value", alias: "f" },
+    "max-parallel": { type: "value" },
+    "max-queue": { type: "value" },
     "dry-run": { type: "bool" },
     json: { type: "bool" },
     help: { type: "bool", alias: "h" },
@@ -2317,6 +2357,12 @@ async function cmdRun(argv: string[]): Promise<void> {
   const plan = requirePlan(loaded);
   const summary = await runPlanV2(plan, loaded.path, {
     dryRun: Boolean(parsed.flags["dry-run"]),
+    ...(parsed.flags["max-parallel"] === undefined
+      ? {}
+      : { maxParallel: numberFlag(parsed.flags, "max-parallel", 1) }),
+    ...(parsed.flags["max-queue"] === undefined
+      ? {}
+      : { maxQueue: numberFlag(parsed.flags, "max-queue", 1) }),
   });
   if (parsed.flags.json) console.log(JSON.stringify(summary, null, 2));
   else console.log(summaryText(summary));

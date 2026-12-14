@@ -19,6 +19,10 @@ import {
   type TaskView,
 } from "../packages/daemon/src/index";
 import { sha256 } from "../packages/store/src/index";
+import {
+  SupervisorLockError,
+  type SchedulerConfig,
+} from "../packages/scheduler/src/index";
 import { HerdError } from "./errors";
 import { planHash, statePathFor, type NodeState, type RunState } from "./state";
 import { stateRoot, type Plan, type PlanStatus } from "./plan";
@@ -240,6 +244,7 @@ export interface ForegroundStart {
   dbPath: string;
   lockPath: string;
   version: string;
+  schedulerConfig?: Partial<SchedulerConfig>;
 }
 
 export async function startForegroundDaemon(options: ForegroundStart): Promise<Daemon> {
@@ -249,9 +254,10 @@ export async function startForegroundDaemon(options: ForegroundStart): Promise<D
       dbPath: options.dbPath,
       lockPath: options.lockPath,
       version: options.version,
+      ...(options.schedulerConfig === undefined ? {} : { schedulerConfig: options.schedulerConfig }),
     });
   } catch (error) {
-    if (error instanceof DaemonConflictError) {
+    if (error instanceof DaemonConflictError || error instanceof SupervisorLockError) {
       throw new HerdError(error.message, 3);
     }
     throw error;

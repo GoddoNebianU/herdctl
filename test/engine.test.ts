@@ -151,7 +151,19 @@ describe("task run engine selection", () => {
     });
   });
 
-  test("v2 registers the plan and reports the missing scheduler", () => {
+  test("v2 refuses an invalid --max-parallel instead of clamping it", () => {
+    withPlan((dir, file, stateRoot) => {
+      const result = spawnCli(["run", "--file", file, "--max-parallel", "0", "--dry-run"], dir, {
+        HERD_STATE_DIR: stateRoot,
+        HERD_ENGINE: "v2",
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("invalid scheduler config maxAgents");
+      expect(existsSync(join(stateRoot, "events.db"))).toBe(false);
+    });
+  });
+
+  test("v2 refuses a real run without an agent transport and enqueues nothing", () => {
     withPlan((dir, file, stateRoot) => {
       const result = spawnCli(["task", "run", "--file", file], dir, {
         HERD_STATE_DIR: stateRoot,
@@ -160,8 +172,8 @@ describe("task run engine selection", () => {
       expect(result.code).toBe(3);
       expect(result.stdout).toContain('plan "engine test": 0 node(s) processed');
       expect(result.stdout).toContain(join(stateRoot, "events.db"));
-      expect(result.stderr).toContain("scheduler is not implemented yet (WP-5)");
-      expect(existsSync(join(stateRoot, "events.db"))).toBe(true);
+      expect(result.stderr).toContain("no agent transport (WP-4)");
+      expect(existsSync(join(stateRoot, "events.db"))).toBe(false);
     });
   });
 });

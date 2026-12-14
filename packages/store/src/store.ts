@@ -5,6 +5,7 @@ import {
   canonicalJson,
   decodeTaskEvent,
   encodeTaskEvent,
+  isTerminalState,
   parseTaskEvent,
   type EventActor,
   type TaskEvent,
@@ -274,6 +275,108 @@ export interface Head {
   hash: string;
 }
 
+/** A registered plan document. The daemon reloads the DAG from here after a crash. */
+export interface StoredPlanRecord {
+  planId: string;
+  project: string;
+  hash: string;
+  path: string | null;
+  registeredAt: string;
+  /** Validated plan document (JSON), defaults already expanded. */
+  document: string;
+}
+
+/** A live lease row joined with its task projection identity. */
+export interface LeaseRecord {
+  taskId: string;
+  project: string;
+  nodeId: string;
+  epoch: number;
+  owner: string;
+  attempt: number;
+  pid: number | null;
+  pgid: number | null;
+  pidStart: string | null;
+  host: string;
+  bootId: string | null;
+  startedAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+}
+
+export interface AcquireLeaseInput {
+  taskId: string;
+  owner: string;
+  now: string;
+  ttlMs: number;
+  host: string;
+  bootId: string | null;
+  idempotencyKey: string;
+}
+
+export type LeaseRefusalReason =
+  | "task_not_found"
+  | "not_queued"
+  | "lease_held"
+  | "attempt_reused";
+
+export interface AcquireLeaseResult {
+  acquired: boolean;
+  reason: LeaseRefusalReason | null;
+  projection: TaskProjection | null;
+  lease: LeaseRecord | null;
+  duplicate: boolean;
+}
+
+export interface AttemptRecord {
+  taskId: string;
+  attempt: number;
+  state: string;
+  worktree: string | null;
+  branch: string | null;
+  repo: string | null;
+  baseSha: string | null;
+  headSha: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  failure: string | null;
+  quarantined: string | null;
+}
+
+export interface AttemptPatch {
+  state?: string;
+  worktree?: string | null;
+  branch?: string | null;
+  repo?: string | null;
+  baseSha?: string | null;
+  headSha?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  failure?: string | null;
+  quarantined?: string | null;
+}
+
+export interface FailAttemptInput {
+  taskId: string;
+  /** Lease epoch the caller believes it owns; null for a task with no lease row. */
+  epoch: number | null;
+  actor: EventActor;
+  code: string;
+  message: string;
+  retryable: boolean;
+  reason: string;
+  now: string;
+  idempotencyKey: string;
+  /** When set, reopen the next attempt in the same transaction. */
+  retry: { idempotencyKey: string; reason: string } | null;
+}
+
+export interface FailAttemptResult {
+  failed: boolean;
+  reason: "task_not_found" | "stale_lease" | "already_terminal" | "not_running" | null;
+  projection: TaskProjection | null;
+}
+
 const PROJECTION_COLUMNS =
   "task_id, project, node_id, state, attempt, lease_epoch, seq, version, spec_hash, priority, " +
   "worker_id, evidence, approval, failure, last_report, updated_at";
@@ -297,7 +400,15 @@ export class EventStore {
 
   appendEvent<T extends TaskEventType>(input: AppendEventInput<T>): AppendResult {
     this.assertOpen();
-    const run = this.db.transaction((): AppendResult => {
+    return this.db.transaction((): AppendResult => this.appendEventTx(input)).immediate();
+  }
+
+  /**
+   * The body of `appendEvent` without its own transaction, so a scheduling
+   * decision (lease, attempt, retry) commits atomically with its event.
+   */
+  private appendEventTx<T extends TaskEventType>(input: AppendEventInput<T>): AppendResult {
+    {
       const existing = this.db
         .query("SELECT offset, record FROM events WHERE idempotency_key = ?")
         .get(input.idempotencyKey) as { offset: number; record: string | null } | null;
@@ -374,8 +485,7 @@ export class EventStore {
       });
       this.options.faults?.beforeCommit?.(event);
       return { event, duplicate: false };
-    });
-    return run.immediate();
+    }
   }
 
   getProjection(taskId: string): TaskProjection | null {
@@ -437,6 +547,337 @@ export class EventStore {
     this.assertOpen();
     const row = this.db.query("SELECT COUNT(*) AS count FROM events").get() as { count: number };
     return row.count;
+  }
+
+  savePlan(record: StoredPlanRecord): void {
+    this.assertOpen();
+    this.db.transaction((): void => {
+      this.db.query("DELETE FROM plans WHERE project = ?").run(record.project);
+      this.db.query("DELETE FROM plans WHERE plan_id = ?").run(record.planId);
+      this.db
+        .query(
+          "INSERT INTO plans (plan_id, project, hash, path, registered_at, document) " +
+            "VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          record.planId,
+          record.project,
+          record.hash,
+          record.path,
+          record.registeredAt,
+          record.document,
+        );
+    }).immediate();
+  }
+
+  getPlan(planId: string): StoredPlanRecord | null {
+    this.assertOpen();
+    const row = this.db.query("SELECT * FROM plans WHERE plan_id = ?").get(planId) as PlanRow | null;
+    return row === null ? null : planFromRow(row);
+  }
+
+  getPlanByProject(project: string): StoredPlanRecord | null {
+    this.assertOpen();
+    const row = this.db.query("SELECT * FROM plans WHERE project = ?").get(project) as PlanRow | null;
+    return row === null ? null : planFromRow(row);
+  }
+
+  listPlans(): StoredPlanRecord[] {
+    this.assertOpen();
+    const rows = this.db.query("SELECT * FROM plans ORDER BY project").all() as PlanRow[];
+    return rows.map(planFromRow);
+  }
+
+  /**
+   * Acquire the single live lease for a task. The epoch is derived from the
+   * projection and the previous lease, so it strictly increases across retries,
+   * recovery and owner changes. The event, attempt row and lease row commit
+   * together or not at all.
+   */
+  acquireLease(input: AcquireLeaseInput): AcquireLeaseResult {
+    this.assertOpen();
+    return this.db.transaction((): AcquireLeaseResult => {
+      const projection = this.getProjection(input.taskId);
+      if (projection === null) {
+        return { acquired: false, reason: "task_not_found", projection: null, lease: null, duplicate: false };
+      }
+      if (projection.state !== "queued") {
+        return {
+          acquired: false,
+          reason: "not_queued",
+          projection,
+          lease: this.getLease(input.taskId),
+          duplicate: false,
+        };
+      }
+      const held = this.getLease(input.taskId);
+      if (held !== null) {
+        return { acquired: false, reason: "lease_held", projection, lease: held, duplicate: false };
+      }
+      const attempt = this.getAttempt(input.taskId, projection.attempt);
+      if (attempt !== null && !["pending", "leased"].includes(attempt.state)) {
+        return { acquired: false, reason: "attempt_reused", projection, lease: null, duplicate: false };
+      }
+      const epoch = projection.leaseEpoch + 1;
+      const result = this.appendEventTx({
+        type: "task.leased",
+        project: projection.project,
+        taskId: projection.taskId,
+        attempt: projection.attempt,
+        leaseEpoch: epoch,
+        actor: { kind: "daemon", id: input.owner },
+        idempotencyKey: input.idempotencyKey,
+        ts: input.now,
+        payload: {
+          owner: input.owner,
+          epoch,
+          expiresAt: new Date(Date.parse(input.now) + input.ttlMs).toISOString(),
+        },
+      });
+      if (this.getLease(projection.taskId) === null) {
+        const expiresAt = new Date(Date.parse(input.now) + input.ttlMs).toISOString();
+        this.db
+          .query(
+            "INSERT INTO leases (task_id, epoch, owner, attempt, pid, pgid, pid_start, host, boot_id, " +
+              "started_at, heartbeat_at, expires_at) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            projection.taskId,
+            epoch,
+            input.owner,
+            projection.attempt,
+            input.host,
+            input.bootId,
+            input.now,
+            input.now,
+            expiresAt,
+          );
+      }
+      this.db
+        .query(
+          "INSERT INTO attempts (task_id, attempt, state, started_at) VALUES (?, ?, 'leased', ?) " +
+            "ON CONFLICT(task_id, attempt) DO UPDATE SET state = 'leased', " +
+            "started_at = COALESCE(attempts.started_at, excluded.started_at), ended_at = NULL, failure = NULL",
+        )
+        .run(projection.taskId, projection.attempt, input.now);
+      return {
+        acquired: true,
+        reason: null,
+        projection: this.getProjection(input.taskId),
+        lease: this.getLease(input.taskId),
+        duplicate: result.duplicate,
+      };
+    }).immediate();
+  }
+
+  getLease(taskId: string): LeaseRecord | null {
+    this.assertOpen();
+    const row = this.db.query(`${LEASE_SELECT} WHERE l.task_id = ?`).get(taskId) as LeaseRow | null;
+    return row === null ? null : leaseFromRow(row);
+  }
+
+  listLeases(): LeaseRecord[] {
+    this.assertOpen();
+    const rows = this.db.query(`${LEASE_SELECT} ORDER BY l.started_at, l.task_id`).all() as LeaseRow[];
+    return rows.map(leaseFromRow);
+  }
+
+  /** Refresh the heartbeat and expiry of the lease the caller still owns. */
+  heartbeatLease(taskId: string, epoch: number, now: string, ttlMs: number): boolean {
+    this.assertOpen();
+    const expiresAt = new Date(Date.parse(now) + ttlMs).toISOString();
+    const result = this.db
+      .query("UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE task_id = ? AND epoch = ?")
+      .run(now, expiresAt, taskId, epoch);
+    return result.changes > 0;
+  }
+
+  setLeaseProcess(
+    taskId: string,
+    epoch: number,
+    process: { pid: number | null; pgid: number | null; pidStart: string | null },
+  ): boolean {
+    this.assertOpen();
+    const result = this.db
+      .query("UPDATE leases SET pid = ?, pgid = ?, pid_start = ? WHERE task_id = ? AND epoch = ?")
+      .run(process.pid, process.pgid, process.pidStart, taskId, epoch);
+    return result.changes > 0;
+  }
+
+  /** Adopt a lease whose process survived the previous supervisor (legacy transports). */
+  claimLease(taskId: string, epoch: number, owner: string): boolean {
+    this.assertOpen();
+    const result = this.db
+      .query("UPDATE leases SET owner = ? WHERE task_id = ? AND epoch = ?")
+      .run(owner, taskId, epoch);
+    return result.changes > 0;
+  }
+
+  releaseLease(taskId: string, epoch: number): boolean {
+    this.assertOpen();
+    const result = this.db
+      .query("DELETE FROM leases WHERE task_id = ? AND epoch = ?")
+      .run(taskId, epoch);
+    return result.changes > 0;
+  }
+
+  /**
+   * End the attempt that a lease covers: append task.failed, drop the lease and
+   * close the attempt row in one transaction. Optionally reopen the next
+   * attempt, so a crash between "failed" and "retried" is impossible.
+   */
+  failAttempt(input: FailAttemptInput): FailAttemptResult {
+    this.assertOpen();
+    return this.db.transaction((): FailAttemptResult => {
+      const projection = this.getProjection(input.taskId);
+      if (projection === null) {
+        return { failed: false, reason: "task_not_found", projection: null };
+      }
+      const held = this.getLease(input.taskId);
+      if (isTerminalState(projection.state)) {
+        if (held !== null && (input.epoch === null || held.epoch === input.epoch)) {
+          this.db.query("DELETE FROM leases WHERE task_id = ?").run(projection.taskId);
+        }
+        return { failed: false, reason: "already_terminal", projection };
+      }
+      if (!["leased", "running", "awaiting_input", "verifying"].includes(projection.state)) {
+        return { failed: false, reason: "not_running", projection };
+      }
+      if (held !== null && input.epoch !== null && held.epoch !== input.epoch) {
+        return { failed: false, reason: "stale_lease", projection };
+      }
+      this.appendEventTx({
+        type: "task.failed",
+        project: projection.project,
+        taskId: projection.taskId,
+        attempt: projection.attempt,
+        leaseEpoch: projection.leaseEpoch,
+        actor: input.actor,
+        reason: input.reason,
+        idempotencyKey: input.idempotencyKey,
+        ts: input.now,
+        payload: {
+          code: input.code,
+          message: input.message,
+          retryable: input.retryable,
+        },
+      });
+      this.db.query("DELETE FROM leases WHERE task_id = ?").run(projection.taskId);
+      this.db
+        .query(
+          "UPDATE attempts SET state = 'failed', ended_at = ?, failure = ? " +
+            "WHERE task_id = ? AND attempt = ?",
+        )
+        .run(
+          input.now,
+          JSON.stringify({ code: input.code, message: input.message }),
+          projection.taskId,
+          projection.attempt,
+        );
+      let next = this.getProjection(input.taskId);
+      if (input.retry !== null && next !== null) {
+        const attempt = next.attempt + 1;
+        this.appendEventTx({
+          type: "task.reopened",
+          project: next.project,
+          taskId: next.taskId,
+          attempt,
+          leaseEpoch: next.leaseEpoch,
+          actor: input.actor,
+          reason: input.retry.reason,
+          idempotencyKey: input.retry.idempotencyKey,
+          ts: input.now,
+          payload: { reason: input.retry.reason },
+        });
+        this.db
+          .query(
+            "INSERT INTO attempts (task_id, attempt, state) VALUES (?, ?, 'pending') " +
+              "ON CONFLICT(task_id, attempt) DO UPDATE SET state = 'pending'",
+          )
+          .run(projection.taskId, attempt);
+        next = this.getProjection(input.taskId);
+      }
+      return { failed: true, reason: null, projection: next };
+    }).immediate();
+  }
+
+  getAttempt(taskId: string, attempt: number): AttemptRecord | null {
+    this.assertOpen();
+    const row = this.db
+      .query("SELECT * FROM attempts WHERE task_id = ? AND attempt = ?")
+      .get(taskId, attempt) as AttemptRow | null;
+    return row === null ? null : attemptFromRow(row);
+  }
+
+  listAttempts(taskId?: string): AttemptRecord[] {
+    this.assertOpen();
+    const rows =
+      taskId === undefined
+        ? (this.db.query("SELECT * FROM attempts ORDER BY task_id, attempt").all() as AttemptRow[])
+        : (this.db
+            .query("SELECT * FROM attempts WHERE task_id = ? ORDER BY attempt")
+            .all(taskId) as AttemptRow[]);
+    return rows.map(attemptFromRow);
+  }
+
+  updateAttempt(taskId: string, attempt: number, patch: AttemptPatch): void {
+    this.assertOpen();
+    const existing = this.getAttempt(taskId, attempt);
+    if (existing === null) {
+      this.db
+        .query(
+          "INSERT INTO attempts (task_id, attempt, state) VALUES (?, ?, ?)",
+        )
+        .run(taskId, attempt, patch.state ?? "pending");
+    }
+    const columns: string[] = [];
+    const values: (string | number | null)[] = [];
+    const mapping: Array<[keyof AttemptPatch, string]> = [
+      ["state", "state"],
+      ["worktree", "worktree"],
+      ["branch", "branch"],
+      ["repo", "repo"],
+      ["baseSha", "base_sha"],
+      ["headSha", "head_sha"],
+      ["startedAt", "started_at"],
+      ["endedAt", "ended_at"],
+      ["failure", "failure"],
+      ["quarantined", "quarantined"],
+    ];
+    for (const [key, column] of mapping) {
+      const value = patch[key];
+      if (value === undefined) continue;
+      columns.push(`${column} = ?`);
+      values.push(value);
+    }
+    if (columns.length === 0) return;
+    values.push(taskId, attempt);
+    this.db
+      .query(`UPDATE attempts SET ${columns.join(", ")} WHERE task_id = ? AND attempt = ?`)
+      .run(...values);
+  }
+
+  /** Projections in any of the given states; used for queue depth checks. */
+  countTasksInStates(states: readonly string[]): number {
+    this.assertOpen();
+    if (states.length === 0) return 0;
+    const placeholders = states.map(() => "?").join(", ");
+    const row = this.db
+      .query(`SELECT COUNT(*) AS count FROM tasks WHERE state IN (${placeholders})`)
+      .get(...states) as { count: number };
+    return row.count;
+  }
+
+  /** Global append order of each task's creation, for deterministic FIFO aging. */
+  taskCreatedOrder(): Map<string, number> {
+    this.assertOpen();
+    const rows = this.db
+      .query(
+        "SELECT task_id AS taskId, MIN(offset) AS offset FROM events " +
+          "WHERE type = 'task.created' GROUP BY task_id",
+      )
+      .all() as { taskId: string; offset: number }[];
+    return new Map(rows.map((row) => [row.taskId, row.offset]));
   }
 
   /** Events with their offsets; offsets are read in ascending append order. */
@@ -984,6 +1425,99 @@ export class EventStore {
     update.run("chain_head_hash", value.headHash);
     update.run("event_count", String(value.eventCount));
   }
+}
+
+interface PlanRow {
+  plan_id: string;
+  project: string;
+  hash: string;
+  path: string | null;
+  registered_at: string;
+  document: string;
+}
+
+function planFromRow(row: PlanRow): StoredPlanRecord {
+  return {
+    planId: row.plan_id,
+    project: row.project,
+    hash: row.hash,
+    path: row.path,
+    registeredAt: row.registered_at,
+    document: row.document,
+  };
+}
+
+interface LeaseRow {
+  task_id: string;
+  project: string;
+  node_id: string;
+  epoch: number;
+  owner: string;
+  attempt: number;
+  pid: number | null;
+  pgid: number | null;
+  pid_start: string | null;
+  host: string;
+  boot_id: string | null;
+  started_at: string;
+  heartbeat_at: string;
+  expires_at: string;
+}
+
+const LEASE_SELECT =
+  "SELECT l.task_id, t.project, t.node_id, l.epoch, l.owner, l.attempt, l.pid, l.pgid, " +
+  "l.pid_start, l.host, l.boot_id, l.started_at, l.heartbeat_at, l.expires_at " +
+  "FROM leases l JOIN tasks t ON t.task_id = l.task_id";
+
+function leaseFromRow(row: LeaseRow): LeaseRecord {
+  return {
+    taskId: row.task_id,
+    project: row.project,
+    nodeId: row.node_id,
+    epoch: row.epoch,
+    owner: row.owner,
+    attempt: row.attempt,
+    pid: row.pid,
+    pgid: row.pgid,
+    pidStart: row.pid_start,
+    host: row.host,
+    bootId: row.boot_id,
+    startedAt: row.started_at,
+    heartbeatAt: row.heartbeat_at,
+    expiresAt: row.expires_at,
+  };
+}
+
+interface AttemptRow {
+  task_id: string;
+  attempt: number;
+  state: string;
+  worktree: string | null;
+  branch: string | null;
+  repo: string | null;
+  base_sha: string | null;
+  head_sha: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  failure: string | null;
+  quarantined: string | null;
+}
+
+function attemptFromRow(row: AttemptRow): AttemptRecord {
+  return {
+    taskId: row.task_id,
+    attempt: row.attempt,
+    state: row.state,
+    worktree: row.worktree,
+    branch: row.branch,
+    repo: row.repo,
+    baseSha: row.base_sha,
+    headSha: row.head_sha,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    failure: row.failure,
+    quarantined: row.quarantined,
+  };
 }
 
 function columnMismatch(row: EventRow, event: TaskEvent): string | null {

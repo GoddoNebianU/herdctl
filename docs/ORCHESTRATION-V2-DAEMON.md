@@ -1,8 +1,9 @@
 # Orchestration v2 — daemon, RPC and CLI client (WP-3)
 
 Status: implemented on branch `orchestration-v2`. WP-3 serves the event store
-and read commands only. Scheduling, leases, the omp transport, check execution
-and approvals remain WP-4/5/6/7 and are not faked here.
+and read commands; WP-5 adds the scheduler, fenced leases and recovery on top
+(see `ORCHESTRATION-V2-SCHEDULER.md`). The omp transport, check execution and
+approvals remain WP-4/6/7 and are not faked here.
 
 ## Hosts
 
@@ -12,9 +13,10 @@ and approvals remain WP-4/5/6/7 and are not faked here.
 | Embedded | `herdctl run`, `EmbeddedHost` | none | one `EventStore` | one command |
 
 Both hosts construct the same `DaemonCore` request handlers, so a request has
-identical behavior over the socket and in-process. `herdctl run` registers the
-plan and exits 3 with `scheduler is not implemented yet (WP-5)`; it never
-claims that nodes ran.
+identical behavior over the socket and in-process. `herdctl run` drives the
+embedded scheduler, but this build ships no agent transport: a real run refuses
+with exit 3 and enqueues nothing. `schedule.start` over RPC refuses with
+`executor_unavailable` until WP-4 injects an executor.
 
 ## Paths
 
@@ -98,9 +100,9 @@ uses `<key>:created` and `<key>:admitted`; repeating it returns the current
 projection without appending. `cancel` accepts the transition table's allowed
 states; `retry` reopens terminal tasks at `attempt + 1` (`task.reopened`).
 
-Registered plans live in daemon memory. The v2 CLI re-registers on every read,
-so a restart does not make existing tasks unreadable; a direct client that
-submits by `planId` across a restart must register again first.
+Registered plans are persisted in the store (`plans` table) by WP-5, together
+with leases and attempt history. The v2 CLI still re-registers on every read;
+a client may submit by project + node after a restart without re-registering.
 
 ## CLI under `HERD_ENGINE=v2`
 
@@ -110,7 +112,9 @@ submits by `planId` across a restart must register again first.
   `RunState` shape. Rendering stays in `src/cli.ts`, so porcelain/text output
   is byte-identical to v1 for the same plan/state (parity suite).
 - `task verify|report|mark` still write v1 JSON and refuse under v2 until
-  WP-6. `task run` registers the plan and exits 3 (no scheduler).
+  WP-6. `task run` under v2 drives the scheduler, finds no executor in this
+  build and exits 3 without registering anything. `--max-parallel` and
+  `--max-queue` are validated, never clamped.
 - `HERD_ENGINE` unset or `v1` is unchanged and remains the default. `status`
   (tmux agents) is untouched.
 
@@ -122,6 +126,11 @@ disconnect, permissions, lifecycle commands.
 
 `test/daemon-lifecycle.test.ts`: restart preserves tasks, stale socket recovery,
 second daemon refused, graceful shutdown, embedded/daemon handler parity.
+
+`test/scheduler-*.test.ts`: admission and width caps, queue refusal, fencing,
+expiry, worktree quarantine, crash recovery, the 100-kill chaos suite and a
+real daemon SIGKILL/restart smoke at width 2. See
+`ORCHESTRATION-V2-SCHEDULER.md`.
 
 `test/daemon-cli-parity.test.ts`: v1 import into SQLite, then `task list`,
 `status`, `show`, `next`, `logs` (text and JSON) compared byte-for-byte between
