@@ -1,4 +1,6 @@
-import { Database } from "bun:sqlite";
+import { Database, constants as sqliteConstants } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import {
   AUDIT_EVENT_TYPES,
   EVENT_SCHEMA_VERSION,
@@ -1587,6 +1589,56 @@ function checkIntegrity(db: Database): void {
     "chain",
     "SQLite integrity_check failed",
   );
+}
+
+/**
+ * Open an existing store for read-only queries. Never creates, migrates or
+ * writes the database: when no WAL is present the file is opened immutable so
+ * SQLite does not create `-shm`/`-wal` sidecars; while a writer is active its
+ * WAL is read through a read-only connection with a busy timeout.
+ */
+export function openStoreReadOnly(path: string): EventStore {
+  const db = existsSync(`${path}-wal`)
+    ? new Database(path, { create: false, readonly: true })
+    : new Database(
+        `${pathToFileURL(path).href}?immutable=1`,
+        sqliteConstants.SQLITE_OPEN_READONLY | sqliteConstants.SQLITE_OPEN_URI,
+      );
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    const tables = listUserTables(db);
+    if (tables.length === 0) {
+      throw new StoreLayoutError("database has no schema tables");
+    }
+    if (!hasTable(db, "schema_migrations")) {
+      throw new StoreLayoutError(
+        `found tables ${tables.join(", ")} but no schema_migrations; refusing to read it`,
+      );
+    }
+    const storedVersion = readSchemaVersion(db);
+    const userVersionRow = db.query("PRAGMA user_version").get() as { user_version: number } | null;
+    const userVersion = userVersionRow?.user_version ?? 0;
+    if (storedVersion > SCHEMA_VERSION || userVersion > SCHEMA_VERSION) {
+      throw new StoreVersionError(Math.max(storedVersion, userVersion), SCHEMA_VERSION);
+    }
+    if (storedVersion === 0) {
+      throw new StoreLayoutError("schema_migrations exists but records no version");
+    }
+    if (storedVersion !== SCHEMA_VERSION || userVersion !== SCHEMA_VERSION) {
+      throw new StoreLayoutError(
+        `store schema version ${Math.max(storedVersion, userVersion)} needs migration; ` +
+          `start the daemon once to upgrade it to ${SCHEMA_VERSION}`,
+      );
+    }
+    return new EventStore(db, path, { verifyChain: false, verifyProjection: false });
+  } catch (error) {
+    try {
+      db.close();
+    } catch {
+      // the connection may already be unusable
+    }
+    throw error;
+  }
 }
 
 /**

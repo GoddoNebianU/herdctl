@@ -3,7 +3,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { numberFlag, parseArgs, stringFlag } from "./args";
 import {
+  auditQueryView,
   callOnce,
+  listTaskViews,
   type ApprovalDecideResult,
   type ApprovalView,
   type IntegrationItemView,
@@ -16,7 +18,13 @@ import {
   type AttemptExecutor,
   type SchedulerConfig,
 } from "../packages/scheduler/src/index";
-import type { TaskEvent, VerificationCheck } from "../packages/core/src/index";
+import {
+  AUDIT_EVENT_TYPES,
+  isAuditEventType,
+  type AuditEventType,
+  type TaskEvent,
+  type VerificationCheck,
+} from "../packages/core/src/index";
 import { OmpAttemptExecutor } from "./executor";
 import {
   DEFAULT_MAX_LOG_BYTES,
@@ -27,7 +35,12 @@ import {
 } from "./observability";
 import { collectStats, formatStatsReport } from "./stats";
 import { collectGarbage, formatGcReport } from "./gc";
-import { inspectStore, openStore } from "../packages/store/src/index";
+import {
+  inspectStore,
+  openStore,
+  openStoreReadOnly,
+  type EventStore,
+} from "../packages/store/src/index";
 import { HerdError } from "./errors";
 import {
   callDaemon,
@@ -84,7 +97,7 @@ Commands:
   run [--file PATH]       Execute a plan: worktrees, attempts, checks, evidence
   plan validate|graph     Validate a plan or print its dependency graph
   task <action>           Contracts and projected task state; retry, cancel, cleanup
-  status [--project P]    One compact line per task from the daemon
+  status [--project P]    One compact line per task from the event store
   wait [--project P]      Block until every task settles
   approve <task>          Human approval; prints a single-use token
   integrate <action>      Merge queue over the daemon: enqueue, prepare, status,
@@ -99,7 +112,8 @@ Commands:
   instructions            Bootstrap a fresh orchestrator session
 
 A task is addressed by node id (the plan's id) or by its task id.
-Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked or no daemon.
+Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked, awaiting
+approval or daemon unavailable.
 
 Global: --help, --version
 Docs: https://github.com/GoddoNebianU/herdctl`;
@@ -107,7 +121,7 @@ Docs: https://github.com/GoddoNebianU/herdctl`;
 const STATUS_HELP = `Usage: herdctl status [--project NAME] [--json|--porcelain]
 
 Prints PROJECT NODE STATE ATTEMPT UPDATED for every task in the event store.
-One daemon request; no plan file is read.
+Reads SQLite directly in read-only mode; no daemon or plan file is required.
 
   --project NAME  Only tasks of one project
   --json          Full machine-readable array
@@ -117,8 +131,9 @@ const WAIT_HELP = `Usage: herdctl wait [--project NAME] [--timeout SECONDS] [--i
        [--json]
 
 Blocks until no task is proposed, queued, leased, running, awaiting input or
-verifying. Exit 0 when everything settled, 2 on timeout or a failed task, 3 when
-a task is blocked or awaiting approval.`;
+verifying. Reads SQLite directly in read-only mode; no daemon is required.
+Exit 0 when everything settled, 2 on timeout or a failed task, 3 when a task is
+blocked or awaiting approval.`;
 
 const DOCTOR_HELP = `Usage: herdctl doctor [--json] [--invariants [--store PATH]]
 
@@ -268,12 +283,13 @@ const INTEGRATE_ACTIONS = [
 ] as const;
 
 const AUDIT_HELP = `Usage: herdctl audit [--task ID] [--project NAME] [--type TYPE]
-       [--after N] [--through N] [--limit N] [--socket PATH] [--json]
+       [--after N] [--through N] [--limit N] [--json]
 
 Prints security events from the event store in append order: capability
 grants and denials, approval request/grant/reject/use/expiry, guard blocks,
-scope violations, sandbox assessments and secret access. The events are part
-of the hash-chained log; editing one breaks \`herdctl doctor --invariants\`.
+scope violations, sandbox assessments and secret access. Reads SQLite
+directly in read-only mode; no daemon is required. The events are part of the
+hash-chained log; editing one breaks \`herdctl doctor --invariants\`.
 
   --type TYPE  Comma-separated filter, e.g. guard.blocked,approval.used
   --limit N    Maximum events (default 100, maximum 10000)`;
@@ -359,27 +375,41 @@ runs a node. Exit 0 means valid; exit 1 means invalid or a usage error.`;
 
 const TASK_HELP = `Usage: herdctl task <action> [id] [options]
 
-Reads:
+Reads (SQLite in read-only mode; no daemon required):
   next              Nodes with no task yet whose dependencies all succeeded
   list              Node contracts with their projected state
   show <id>         One node: contract, state, attempts, evidence, last error
   status            Table of every node: state, attempt, checks, last error
   logs <id>         Evidence directory, check results, failure text, files
 
-Operator actions:
+Operator actions (daemon-backed):
   retry <id>        Requeue a failed or canceled node for another attempt
   cancel <id>       Cancel a proposed, queued, leased or running node
   cleanup <id>      Remove a finished attempt worktree (--attempt N, default latest)
 
-Reads go to the daemon started by \`herdctl up\`; --socket PATH selects a
-different socket. The plan defaults to
+Operator actions go to the daemon started by \`herdctl up\`; --socket PATH
+selects a different socket. Reads never open the daemon socket. The plan
+defaults to
 \${HERD_STATE_DIR:-\${XDG_DATA_HOME:-\$HOME/.local/share}/herdctl/orchestration}/plans/default.json;
 --file PATH and HERD_PLAN override it. The projected state, not the plan file,
 decides readiness and completion.
-Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked or no daemon.`;
+Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked/awaiting
+approval or daemon unavailable.`;
 
 function printHelp(): void {
   console.log(HELP);
+}
+
+/** Run a query against the SQLite store without creating, migrating or writing it. */
+function withReadStore<T>(fallback: T, read: (store: EventStore) => T): T {
+  const path = storePath();
+  if (!existsSync(path)) return fallback;
+  const store = openStoreReadOnly(path);
+  try {
+    return read(store);
+  } finally {
+    store.close();
+  }
 }
 
 
@@ -393,16 +423,8 @@ const UNSETTLED_STATES: Readonly<Record<string, true>> = {
   verifying: true,
 };
 
-async function listTasks(params: {
-  socket: string | undefined;
-  project: string | undefined;
-}): Promise<TaskView[]> {
-  const socketPath = params.socket ?? daemonSocketPath();
-  return callDaemon<TaskView[]>(
-    socketPath,
-    "task.list",
-    params.project === undefined ? {} : { project: params.project },
-  );
+async function listTasks(params: { project: string | undefined }): Promise<TaskView[]> {
+  return withReadStore<TaskView[]>([], (store) => listTaskViews(store, params.project));
 }
 
 async function cmdStatus(argv: string[]): Promise<void> {
@@ -420,12 +442,9 @@ async function cmdStatus(argv: string[]): Promise<void> {
   if (parsed.positionals.length > 0) {
     throw new HerdError("status takes no arguments; use --project NAME");
   }
-  const tasks = (
-    await listTasks({
-      socket: stringFlag(parsed.flags, "socket"),
-      project: stringFlag(parsed.flags, "project"),
-    })
-  ).sort((a, b) => a.project.localeCompare(b.project) || a.nodeId.localeCompare(b.nodeId));
+  const tasks = (await listTasks({ project: stringFlag(parsed.flags, "project") })).sort(
+    (a, b) => a.project.localeCompare(b.project) || a.nodeId.localeCompare(b.nodeId),
+  );
 
   if (parsed.flags.json) {
     console.log(JSON.stringify(tasks, null, 2));
@@ -472,12 +491,11 @@ async function cmdWait(argv: string[]): Promise<void> {
   if (parsed.positionals.length > 0) {
     throw new HerdError("wait takes no arguments; use --project NAME");
   }
-  const socket = stringFlag(parsed.flags, "socket");
   const project = stringFlag(parsed.flags, "project");
   const timeoutSeconds = numberFlag(parsed.flags, "timeout", 900);
   const intervalMs = Math.max(1, numberFlag(parsed.flags, "interval", 2)) * 1000;
   const deadline = Date.now() + timeoutSeconds * 1000;
-  let tasks = await listTasks({ socket, project });
+  let tasks = await listTasks({ project });
   for (;;) {
     const unsettled = tasks.filter((task) => UNSETTLED_STATES[task.state] === true);
     if (unsettled.length === 0) break;
@@ -493,7 +511,7 @@ async function cmdWait(argv: string[]): Promise<void> {
       return;
     }
     await Bun.sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
-    tasks = await listTasks({ socket, project });
+    tasks = await listTasks({ project });
   }
 
   const failed = tasks.filter((task) => task.state === "failed" || task.state === "canceled");
@@ -989,25 +1007,35 @@ function formatChecks(checks: readonly VerificationCheck[]): string {
 }
 
 interface TaskLookup {
-  socket: string | undefined;
   plan: Plan;
   tasks: TaskView[];
   byNode: Map<string, TaskView>;
 }
 
-async function lookupTasks(
-  plan: Plan,
-  options: { socket: string | undefined },
-): Promise<TaskLookup> {
-  const tasks = (await listTasks({ socket: options.socket, project: plan.project })).filter(
-    (task) => task.project === plan.project,
-  );
+function buildLookup(plan: Plan, tasks: TaskView[]): TaskLookup {
+  const scoped = tasks.filter((task) => task.project === plan.project);
   return {
-    ...options,
     plan,
-    tasks,
-    byNode: new Map(tasks.map((task) => [task.nodeId, task])),
+    tasks: scoped,
+    byNode: new Map(scoped.map((task) => [task.nodeId, task])),
   };
+}
+
+async function lookupTasksRead(plan: Plan): Promise<TaskLookup> {
+  return buildLookup(plan, await listTasks({ project: plan.project }));
+}
+
+async function lookupTasksDaemon(
+  plan: Plan,
+  socket: string | undefined,
+): Promise<TaskLookup> {
+  const socketPath = socket ?? daemonSocketPath();
+  const tasks = await callDaemon<TaskView[]>(
+    socketPath,
+    "task.list",
+    { project: plan.project },
+  );
+  return buildLookup(plan, tasks);
 }
 
 /** Resolve a CLI id: a node id in this plan, or an exact `project/node` task id. */
@@ -1053,16 +1081,18 @@ async function cmdTask(argv: string[]): Promise<void> {
     throw new HerdError(`unknown task action "${action}"; use ${known.join(", ")}`);
   }
   const loaded = loadPlan(resolvePlanPath(stringFlag(parsed.flags, "file")));
-  const plan = requirePlan(loaded);
-  const lookup = await lookupTasks(plan, { socket: stringFlag(parsed.flags, "socket") });
+  const socket = stringFlag(parsed.flags, "socket");
+  const mutation = action === "retry" || action === "cancel" || action === "cleanup";
 
-  if (action === "retry" || action === "cancel" || action === "cleanup") {
+  if (mutation) {
+    const plan = requirePlan(loaded);
+    const lookup = await lookupTasksDaemon(plan, socket);
     const id = parsed.positionals[1];
     if (!id || parsed.positionals.length > 2) {
       throw new HerdError(`task ${action} needs exactly one node id`);
     }
     const task = resolveTaskId(lookup, id);
-    const socketPath = lookup.socket ?? daemonSocketPath();
+    const socketPath = socket ?? daemonSocketPath();
     const attempt =
       action === "cleanup" ? numberFlag(parsed.flags, "attempt", task.attempt) : undefined;
     const result = await callDaemon<Record<string, unknown>>(
@@ -1094,6 +1124,30 @@ async function cmdTask(argv: string[]): Promise<void> {
     console.log(`${action} ${task.taskId}: ${String(result.state ?? "requested")}`);
     return;
   }
+
+  if (loaded.validation.plan === null) {
+    const tasks = await listTasks({ project: undefined });
+    if (tasks.length === 0) {
+      if (action === "next") {
+        console.log(parsed.flags.json ? "[]" : "no ready nodes (0/0 succeeded)");
+        return;
+      }
+      if (action === "list" || action === "status") {
+        if (parsed.flags.json) {
+          console.log(JSON.stringify({ project: null, file: loaded.path, nodes: [] }, null, 2));
+          return;
+        }
+        const header =
+          action === "list"
+            ? ["ID", "STATE", "ATTEMPT", "ROLE", "GATE", "NEEDS", "WORKTREE", "TITLE"]
+            : ["ID", "STATE", "ATTEMPT", "CHECKS", "LAST ERROR"];
+        console.log(renderTable([header]));
+        return;
+      }
+    }
+  }
+  const plan = requirePlan(loaded);
+  const lookup = await lookupTasksRead(plan);
 
   const nodeSummary = lookup.plan.nodes.map((node) => {
     const task = lookup.byNode.get(node.id);
@@ -1674,7 +1728,7 @@ function cmdStats(argv: string[]): void {
   const maxLogBytes = numberFlag(parsed.flags, "max-log-bytes", DEFAULT_MAX_LOG_BYTES);
   const logDirs = defaultLogDirs();
 
-  const store = openStore(path, { verifyChain: false, verifyProjection: false });
+  const store = openStoreReadOnly(path);
   try {
     const capReport = parsed.flags["apply-caps"]
       ? enforceLogCaps({ dirs: logDirs, maxBytes: maxLogBytes })
@@ -2165,7 +2219,6 @@ async function cmdAudit(argv: string[]): Promise<void> {
     console.log(AUDIT_HELP);
     return;
   }
-  const socketPath = stringFlag(parsed.flags, "socket") ?? daemonSocketPath();
   const task = stringFlag(parsed.flags, "task");
   const project = stringFlag(parsed.flags, "project");
   const typeFlag = stringFlag(parsed.flags, "type");
@@ -2193,34 +2246,44 @@ async function cmdAudit(argv: string[]): Promise<void> {
     throw new HerdError("--limit needs an integer between 0 and 10000");
   }
 
-  try {
-    const result = await callOnce<{
-      count: number;
-      events: { offset: number; event: TaskEvent }[];
-    }>(socketPath, "audit.query", {
+  const auditTypes =
+    types === undefined
+      ? undefined
+      : types.map((type) => {
+          if (!isAuditEventType(type)) {
+            throw new HerdError(`params.types contains unknown audit type "${type}"`);
+          }
+          return type as AuditEventType;
+        });
+  const empty = {
+    schema: "herd.audit" as const,
+    count: 0,
+    types: AUDIT_EVENT_TYPES,
+    events: [] as { offset: number; event: TaskEvent }[],
+  };
+  const result = withReadStore(empty, (store) =>
+    auditQueryView(store, {
       ...(task === undefined ? {} : { taskId: task }),
       ...(project === undefined ? {} : { project }),
-      ...(types === undefined ? {} : { types }),
+      ...(auditTypes === undefined ? {} : { types: auditTypes }),
       ...(after === undefined ? {} : { afterOffset: after }),
-      ...(through === undefined ? {} : { throughOffset: through }),
+      ...(through === undefined || through === 0 ? {} : { throughOffset: through }),
       limit,
-    });
-    if (parsed.flags.json) {
-      console.log(JSON.stringify(result, null, 2));
-      return;
-    }
-    for (const entry of result.events) {
-      const event = entry.event;
-      const detail = auditEventDetail(event);
-      console.log(
-        `#${entry.offset} ${event.ts} ${event.type} ${event.taskId} ` +
-          `${event.actor.kind}:${event.actor.id}${detail.length > 0 ? ` ${detail}` : ""}`,
-      );
-    }
-    if (result.events.length === 0) console.log("no security events");
-  } catch (error) {
-    throw rpcHerdError(socketPath, error);
+    }),
+  );
+  if (parsed.flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
   }
+  for (const entry of result.events) {
+    const event = entry.event;
+    const detail = auditEventDetail(event);
+    console.log(
+      `#${entry.offset} ${event.ts} ${event.type} ${event.taskId} ` +
+        `${event.actor.kind}:${event.actor.id}${detail.length > 0 ? ` ${detail}` : ""}`,
+    );
+  }
+  if (result.events.length === 0) console.log("no security events");
 }
 
 async function main(argv: string[]): Promise<void> {

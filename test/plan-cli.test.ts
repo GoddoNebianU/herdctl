@@ -190,7 +190,14 @@ describe("task command", () => {
 
   async function withDaemon(
     raw: Raw,
-    run: (context: { file: string; dir: string; socket: string }) => Promise<void>,
+    run: (
+      context: {
+        file: string;
+        dir: string;
+        socket: string;
+        env: Record<string, string>;
+      },
+    ) => Promise<void>,
   ): Promise<void> {
     const dir = mkdtempSync(join(tmpdir(), "herdctl-task-cli-"));
     dirs.push(dir);
@@ -198,36 +205,46 @@ describe("task command", () => {
     writeFileSync(file, JSON.stringify(raw));
     const socket = join(dir, "daemon.sock");
     sockets.push(socket);
+    const env = {
+      HERD_STATE_DIR: join(dir, "state"),
+      HERD_DB: join(dir, "events.db"),
+    };
     const up = await runCliAsync(
       ["up", "--json", "--socket", socket, "--db", join(dir, "events.db")],
       dir,
+      env,
     );
     expect(up.code).toBe(0);
-    await run({ file, dir, socket });
+    await run({ file, dir, socket, env });
   }
 
-  test("requires a running daemon", () => {
+  test("reads the store with no daemon running", () => {
     withTempPlan(diamond(), (file, dir) => {
-      const next = runCli(["task", "next", "--file", file], dir);
-      expect(next.code).toBe(3);
-      expect(next.stderr).toContain("herdctl up");
+      const next = runCli(["task", "next", "--file", file, "--json"], dir);
+      expect({ code: next.code, stderr: next.stderr }).toEqual({ code: 0, stderr: "" });
+      const ready = JSON.parse(next.stdout) as Array<{ id: string }>;
+      expect(ready.map((entry) => entry.id)).toEqual(["a"]);
     });
   });
 
   test("reports readiness and contract state from the projection", async () => {
-    await withDaemon(diamond(), async ({ file, dir, socket }) => {
-      const next = await runCliAsync(["task", "next", "--file", file, "--socket", socket, "--json"], dir);
+    await withDaemon(diamond(), async ({ file, dir, socket, env }) => {
+      const next = await runCliAsync(
+        ["task", "next", "--file", file, "--socket", socket, "--json"],
+        dir,
+        env,
+      );
       expect(next.code).toBe(0);
       const ready = JSON.parse(next.stdout) as Array<{ id: string; state: string }>;
       expect(ready.map((entry) => entry.id)).toEqual(["a"]);
       expect(ready[0]?.state).toBe("not started");
 
-      const list = await runCliAsync(["task", "list", "--file", file, "--socket", socket], dir);
+      const list = await runCliAsync(["task", "list", "--file", file, "--socket", socket], dir, env);
       expect(list.code).toBe(0);
       expect(list.stdout).toContain("STATE");
       expect(list.stdout).toContain("not started");
 
-      const show = await runCliAsync(["task", "show", "b", "--file", file, "--socket", socket], dir);
+      const show = await runCliAsync(["task", "show", "b", "--file", file, "--socket", socket], dir, env);
       expect(show.code).toBe(0);
       expect(show.stdout).toContain("id: b");
       expect(show.stdout).toContain("state: not started");
@@ -236,6 +253,7 @@ describe("task command", () => {
       const json = await runCliAsync(
         ["task", "show", "c", "--file", file, "--socket", socket, "--json"],
         dir,
+        env,
       );
       expect(json.code).toBe(0);
       const payload = JSON.parse(json.stdout) as {
@@ -247,27 +265,27 @@ describe("task command", () => {
       expect(payload.write_scope).toEqual(["src/a.ts"]);
       expect(payload.state).toBe("not started");
 
-      const status = await runCliAsync(["task", "status", "--file", file, "--socket", socket], dir);
+      const status = await runCliAsync(["task", "status", "--file", file, "--socket", socket], dir, env);
       expect(status.code).toBe(0);
       expect(status.stdout).toContain("CHECKS");
     });
   });
 
   test("rejects unknown ids, short shows and states without a task", async () => {
-    await withDaemon(diamond(), async ({ file, dir, socket }) => {
-      const unknown = await runCliAsync(["task", "show", "ghost", "--file", file, "--socket", socket], dir);
+    await withDaemon(diamond(), async ({ file, dir, socket, env }) => {
+      const unknown = await runCliAsync(["task", "show", "ghost", "--file", file, "--socket", socket], dir, env);
       expect(unknown.code).toBe(1);
       expect(unknown.stderr).toContain('unknown node "ghost"');
 
-      const short = await runCliAsync(["task", "show", "--file", file, "--socket", socket], dir);
+      const short = await runCliAsync(["task", "show", "--file", file, "--socket", socket], dir, env);
       expect(short.code).toBe(1);
       expect(short.stderr).toContain("exactly one node id");
 
-      const mark = await runCliAsync(["task", "mark", "a", "--file", file, "--socket", socket], dir);
+      const mark = await runCliAsync(["task", "mark", "a", "--file", file, "--socket", socket], dir, env);
       expect(mark.code).toBe(1);
       expect(mark.stderr).toContain("unknown task action");
 
-      const retry = await runCliAsync(["task", "retry", "a", "--file", file, "--socket", socket], dir);
+      const retry = await runCliAsync(["task", "retry", "a", "--file", file, "--socket", socket], dir, env);
       expect(retry.code).toBe(3);
       expect(retry.stderr).toContain("has no task yet");
     });

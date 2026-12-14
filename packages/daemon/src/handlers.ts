@@ -9,7 +9,6 @@
 import { dirname, join, resolve } from "node:path";
 import {
   ACTOR_KINDS,
-  AUDIT_EVENT_TYPES,
   AUDIT_QUERY_MAX_LIMIT,
   capabilityDecision,
   capabilitySummary,
@@ -25,6 +24,7 @@ import {
   taskIdFor,
   validatePlan,
   CoreError,
+  type AuditEventType,
   type CapabilityManifest,
   type EventActor,
   type PlanGate,
@@ -34,7 +34,6 @@ import {
   type SandboxMode,
   type TaskEvent,
   type TaskProjection,
-  type TaskState,
 } from "../../core/src/index";
 import {
   ArtifactStore,
@@ -63,6 +62,7 @@ import {
   type IntegrationItemStatus,
 } from "../../integration/src/index";
 import { probeSandbox } from "./sandbox";
+import { auditQueryView, getTaskView, listTaskViews, type TaskView } from "./reads";
 import {
   Scheduler,
   SchedulerError,
@@ -105,27 +105,6 @@ export interface IntegrationItemView extends IntegrationItem {
     revert: IntegrationApprovalOffer | null;
     push: IntegrationApprovalOffer | null;
   };
-}
-
-export interface TaskView {
-  schema: "herd.task";
-  taskId: string;
-  project: string;
-  nodeId: string;
-  state: TaskState;
-  attempt: number;
-  leaseEpoch: number;
-  seq: number;
-  version: number;
-  specHash: string;
-  priority: number;
-  workerId: string | null;
-  evidence: TaskProjection["evidence"];
-  approval: TaskProjection["approval"];
-  failure: TaskProjection["failure"];
-  updatedAt: string;
-  /** Last sandbox assessment for the task, or null when none was recorded. */
-  sandbox: SandboxMode | null;
 }
 
 export interface DaemonCoreOptions {
@@ -774,53 +753,10 @@ export class DaemonCore {
     };
   }
 
-  private taskView(
-    projection: TaskProjection,
-    updatedAt: string,
-    sandbox: SandboxMode | null,
-  ): TaskView {
-    return {
-      schema: "herd.task",
-      taskId: projection.taskId,
-      project: projection.project,
-      nodeId: projection.nodeId,
-      state: projection.state,
-      attempt: projection.attempt,
-      leaseEpoch: projection.leaseEpoch,
-      seq: projection.seq,
-      version: projection.version,
-      specHash: projection.specHash,
-      priority: projection.priority,
-      workerId: projection.workerId,
-      evidence: projection.evidence,
-      approval: projection.approval,
-      failure: projection.failure,
-      updatedAt,
-      sandbox,
-    };
-  }
-
   private listTasks(params: unknown): TaskView[] {
     const record = readRecord(params, "params");
     const project = readStringField(record, "project", "params", true);
-    const entries = this.options.store
-      .listProjectionEntries()
-      .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId));
-    const sandbox = new Map<string, SandboxMode>();
-    for (const stored of this.options.store.readStoredEvents({ types: ["sandbox.assessed"] })) {
-      if (stored.event.type === "sandbox.assessed") {
-        sandbox.set(stored.event.taskId, stored.event.payload.mode);
-      }
-    }
-    return entries
-      .filter((entry) => project === undefined || entry.projection.project === project)
-      .map((entry) =>
-        this.taskView(
-          entry.projection,
-          entry.updatedAt,
-          sandbox.get(entry.projection.taskId) ?? null,
-        ),
-      );
+    return listTaskViews(this.options.store, project);
   }
 
   private getTask(params: unknown): TaskView {
@@ -829,18 +765,11 @@ export class DaemonCore {
     if (taskId === undefined) {
       throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
     }
-    const entry = this.options.store.getProjectionEntry(taskId);
-    if (entry === null) {
+    const view = getTaskView(this.options.store, taskId);
+    if (view === null) {
       throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown task "${taskId}"`, { taskId });
     }
-    let sandbox: SandboxMode | null = null;
-    for (const stored of this.options.store.readStoredEvents({
-      taskId,
-      types: ["sandbox.assessed"],
-    })) {
-      if (stored.event.type === "sandbox.assessed") sandbox = stored.event.payload.mode;
-    }
-    return this.taskView(entry.projection, entry.updatedAt, sandbox);
+    return view;
   }
 
   private submitTask(params: unknown): unknown {
@@ -1913,20 +1842,14 @@ export class DaemonCore {
         `params.limit must be between 0 and ${AUDIT_QUERY_MAX_LIMIT}`,
       );
     }
-    const events = this.policy.audit({
+    return auditQueryView(this.options.store, {
       ...(taskId === undefined ? {} : { taskId }),
       ...(project === undefined ? {} : { project }),
-      ...(types === undefined ? {} : { types }),
+      ...(types === undefined ? {} : { types: types as AuditEventType[] }),
       afterOffset,
       ...(throughOffset === 0 ? {} : { throughOffset }),
       limit,
     });
-    return {
-      schema: "herd.audit",
-      count: events.length,
-      types: AUDIT_EVENT_TYPES,
-      events: events.map((stored) => ({ offset: stored.offset, event: stored.event })),
-    };
   }
 
   private sandboxStatus(params: unknown): unknown {
