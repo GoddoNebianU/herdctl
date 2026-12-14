@@ -247,7 +247,6 @@ export async function runVerification(
     ),
   );
   const before = await snapshotAttempt(options.worktree);
-  const snapshot = { ...before, envHash, capturedAt: startedAt };
 
   const checks = await runChecks({
     cwd: options.worktree,
@@ -260,6 +259,9 @@ export async function runVerification(
     now,
     identity,
   });
+  const after = await snapshotAttempt(options.worktree);
+  const changedPaths = [...new Set([...before.changedPaths, ...after.changedPaths])].sort();
+  const snapshot = { ...after, changedPaths, envHash, capturedAt: startedAt };
   const artifacts = normalizeArtifacts(
     options.worktree,
     options.artifacts,

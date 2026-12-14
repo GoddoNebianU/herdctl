@@ -65,6 +65,7 @@ import {
 import { probeSandbox } from "./sandbox";
 import {
   Scheduler,
+  SchedulerError,
   nodeSpecHash,
   type AttemptExecutor,
   type RegisteredPlan as SchedulerRegisteredPlan,
@@ -502,6 +503,15 @@ export class DaemonCore {
     if (error instanceof StoreError) {
       return new RpcFailure(RPC_ERROR_CODES.domain, error.message, { code: error.code });
     }
+    if (error instanceof SchedulerError) {
+      const invalidState =
+        error.code === "attempt_live" || error.code === "attempt_not_terminal";
+      return new RpcFailure(
+        invalidState ? RPC_ERROR_CODES.invalidState : RPC_ERROR_CODES.domain,
+        error.message,
+        { code: error.code },
+      );
+    }
     if (error instanceof IntegrationError) {
       const invalid =
         error.code === "invalid_input" ||
@@ -550,6 +560,7 @@ export class DaemonCore {
     this.handlers.set("task.submit", (params) => this.submitTask(params));
     this.handlers.set("task.cancel", (params) => this.cancelTask(params));
     this.handlers.set("task.retry", (params) => this.retryTask(params));
+    this.handlers.set("task.cleanup", (params) => this.cleanupTask(params));
     this.handlers.set("task.verify", (params) => this.verifyTask(params));
     this.handlers.set("task.report", (params) => this.taskReport(params));
     this.handlers.set("scheduler.status", () => this.scheduler.status());
@@ -1043,6 +1054,21 @@ export class DaemonCore {
       payload: { reason },
     });
     return { taskId, state: "queued", attempt, duplicate: false };
+  }
+
+  private cleanupTask(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const taskId = readStringField(record, "taskId", "params");
+    if (taskId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
+    }
+    const projection = this.requireProjection(taskId);
+    const attempt = readIntField(record, "attempt", "params", projection.attempt);
+    if (attempt < 0) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.attempt must be >= 0");
+    }
+    const removed = this.scheduler.cleanupWorktree(taskId, attempt);
+    return { taskId, attempt, removed };
   }
 
   private async verifyTask(params: unknown): Promise<unknown> {

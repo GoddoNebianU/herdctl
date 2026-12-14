@@ -109,6 +109,44 @@ export class Git {
     return { clean: paths.length === 0, paths };
   }
 
+  async listWorktrees(
+    cwd: string,
+  ): Promise<Array<{ path: string; branch: string | null; head: string | null }>> {
+    const result = await this.run(["worktree", "list", "--porcelain"], cwd);
+    if (!result.ok) {
+      throw new IntegrationError(
+        "git_worktree_list_failed",
+        `cannot list worktrees in "${cwd}"`,
+        result.stderr.trim(),
+      );
+    }
+    const entries: Array<{ path: string; branch: string | null; head: string | null }> = [];
+    let current: { path: string; branch: string | null; head: string | null } | null = null;
+    const flush = (): void => {
+      if (current !== null) entries.push(current);
+      current = null;
+    };
+    for (const line of result.stdout.split("\n")) {
+      if (line.length === 0) {
+        flush();
+        continue;
+      }
+      const separator = line.indexOf(" ");
+      const key = separator === -1 ? line : line.slice(0, separator);
+      const value = separator === -1 ? "" : line.slice(separator + 1);
+      if (key === "worktree") {
+        flush();
+        current = { path: value, branch: null, head: null };
+      } else if (key === "branch" && current !== null) {
+        current.branch = value.startsWith("refs/heads/") ? value.slice("refs/heads/".length) : value;
+      } else if (key === "HEAD" && current !== null) {
+        current.head = value;
+      }
+    }
+    flush();
+    return entries;
+  }
+
   async parentCount(cwd: string, commit: string): Promise<number> {
     const result = await this.run(["rev-list", "--parents", "-n", "1", commit], cwd);
     if (!result.ok) return 0;

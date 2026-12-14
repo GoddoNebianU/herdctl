@@ -34,7 +34,7 @@ herdctl          verify   queued     0        12s
 git clone https://github.com/GoddoNebianU/herdctl.git
 cd herdctl
 bun install
-bun link          # 把 herdctl 放进 PATH
+bun link          # 把 herdctl 与 herd-run 放进 PATH
 herdctl doctor
 ```
 
@@ -68,6 +68,9 @@ herdctl down
 
 `herdctl run` 自包含：启动内嵌 host、注册计划、排空调度器后关闭。`herdctl up` 把同一个 host 作为守护进程运行，读取、审批与集成就不依赖 runner 进程。调度器只有一个所有者：守护进程运行时 `run` 以 3 退出。
 
+长计划通过随包发布的 `herd-run` 启动（`herd-run <name> <plan.json> [minutes]
+[parallel]`）：它持有 tmux 会话、带时间戳的日志，以及在同一计划项目仍有活跃任务而 run 约三分钟没有子进程时停止的 stall guard。它需要 `tmux` 与 Bun；省略 `minutes`（或传 `-`）使用配置的 settle 上限。包装脚本不会自动加 `--auto-approve`：需要显式设置 `HERD_AUTO_APPROVE=1`。不要在 foreground 用 `herdctl run` 跑长计划。
+
 ### 审批
 
 `gate: human_approve` 的节点停在 `awaiting_approval`。人工用绑定任务、attempt、动作、范围与身份的单一用途令牌决定：
@@ -94,6 +97,8 @@ herdctl integrate push i1 --remote origin --token "<token>"
 ```
 
 `integrate status` 会显示冲突候选的清单（文件、stage、hunk）以及审批将携带的范围。`integrate revert` 在回退令牌下把目标移回记录的合并前提交。任何命令都没有强制标志。
+
+如果目标分支在干净的 worktree 中被检出，合并队列会把该 worktree 同步到新 tip；已检出但脏的目标会被阻塞（`target_checked_out_dirty`），不会被覆盖。
 
 ## 计划
 
@@ -133,7 +138,7 @@ herdctl integrate push i1 --remote origin --token "<token>"
 | `worktree` / `branch` | attempt 运行位置；一个 worktree 只有一个写者 |
 | `artifacts` | attempt 之后校验的文件（存在性与哈希） |
 | `checks` | 决定完成的命令；没有 checks 的节点必须靠审批完成 |
-| `budget` | `max_turns`、`max_minutes`、`max_tokens`、`stop_after` |
+| `budget` | `max_turns`、`max_minutes`、`max_tokens`、`stop_after`；省略时默认使用 limits 块（24 turns / 20 minutes） |
 | `gate` | `auto`、`reviewer`、`human_approve` |
 | `parallel_group` | 可同时运行的节点提示 |
 | `on_fail` | 依赖方的 `block`、`retry`、`skip` |
@@ -166,12 +171,14 @@ proposed → queued → leased → running → verifying → succeeded
 | `task next`、`list`、`status`、`show` | 就绪集合、契约与投影状态 |
 | `task logs` | 某节点的证据目录、checks、失败信息与文件 |
 | `task retry`、`task cancel` | 重新打开终结任务；停止活跃 attempt |
+| `task cleanup` | 删除某个已结束的 attempt worktree |
 | `status` | 每个任务一行，直接来自守护进程 |
 | `wait` | 阻塞到没有未结算任务 |
 | `approve` | 人工决定；打印单一用途令牌 |
 | `integrate` | 合并队列：enqueue、prepare、status、list、approve、apply、revert、push、resolve |
 | `audit` | 安全事件：capability、approval、guard、scope、sandbox、secret |
 | `stats` | 事件计数、追加速率、库与日志大小、保留策略、偏差 |
+| `gc` | 删除过期的终结 worktree 与证据；清理 git worktree 元数据 |
 | `doctor` | 主机、守护进程与存储检查；`--invariants` 失败即退出 2 |
 | `ship` | 补 LICENSE/README/.gitignore，提交并发布到 GitHub |
 | `pages` | 添加并部署 GitHub Pages workflow |
@@ -194,6 +201,10 @@ proposed → queued → leased → running → verifying → succeeded
 
 `gate: reviewer` 节点在未配置校验者时失败关闭：`--verifier agent:reviewer` 或 `--verifier human:alice`（或 `HERD_VERIFIER`），且校验者必须不同于产生者。
 
+### 隔离与威胁模型
+
+`herdctl` 用 git worktree、计划写范围、capability manifest、启发式命令 guard 与封存证据约束工作，但**当前不实施 OS 隔离**：bwrap 探测仅供参考，agent 与 checks 都不会在 bwrap 内运行。Checks 使用白名单环境变量，但保留 `HOME`/`PATH`，并以守护进程用户身份拥有完整文件系统权限。请把计划和 agent 当作可信本地代码；需要硬隔离时使用独立用户或 OS 沙箱。范围校验会在 checks 前后各做一次快照，因此 checks 写入的文件同样受 write_scope 约束。
+
 ## 配置
 
 | 变量 | 含义 |
@@ -206,7 +217,7 @@ proposed → queued → leased → running → verifying → succeeded
 | `HERD_MAX_QUEUE` | 等待任务上限；超出即拒绝提交 |
 | `HERD_OMP_BIN`、`HERD_MODEL` | 默认执行器的 omp 二进制与模型 |
 | `HERD_VERIFIER` | 默认校验者身份（`kind:id`） |
-| `HERD_CHECK_TIMEOUT_MS` | 单个 check 超时（0 关闭） |
+| `HERD_CHECK_TIMEOUT_MS` | 单个 check 超时毫秒数（默认 600000；正整数） |
 | `HERD_SCRIPTED_DELAY_MS` | scripted 执行器延迟 |
 | `HERD_EXECUTOR` | 默认 `--executor` |
 
@@ -225,6 +236,8 @@ Checks 还会收到 `HERD_WORKTREE`、`HERD_TASK_ID`、`HERD_ATTEMPT`、`HERD_CH
 ```
 
 socket 目录是 `0700`，socket 文件是 `0600`；同 UID 访问就是边界。事件日志是唯一真相：`doctor --invariants` 校验 schema、SQLite 完整性、哈希链、head 与每任务序列一致性、重放投影、幂等键与孤立引用。
+
+保留策略：事件永久保留，产物在被引用期间保留。`herdctl gc [--dry-run]` 删除超过 30 天的终结 worktree（脏 worktree 跳过）与超过 90 天的证据；可用 `--worktree-days` 与 `--log-days` 覆盖窗口。attempt 分支保留给合并队列作为候选。`task cleanup <node>` 显式删除某个已结束 attempt 的 worktree。
 
 ## 退出码
 
@@ -284,6 +297,8 @@ herdctl prefs edit
 默认值合并到用户文件之下，`list` 显示每个值的来源（`default` 或 `file`）与路径。首次使用时以这些默认值创建文件：
 
 ```text
+orchestration.run.settleMinutes = 15
+orchestration.roots = []
 games.ui.defaultLanguage = "en"
 games.ui.languageToggle = true
 games.readme.defaultLanguage = "en"

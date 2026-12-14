@@ -21,6 +21,7 @@ export const DEFAULT_SETTLE_MINUTES = 15;
 
 export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({
   [SETTLE_MINUTES_KEY]: DEFAULT_SETTLE_MINUTES,
+  "orchestration.roots": [],
   "change.policy": "propose a change, get approval, then delegate the edit; never self-edit",
   "games.ui.defaultLanguage": "en",
   "games.ui.languageToggle": true,

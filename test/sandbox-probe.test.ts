@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sandboxSummary } from "../packages/core/src/index";
 import { probeSandbox } from "../packages/daemon/src/index";
 
 const dirs: string[] = [];
@@ -43,6 +44,8 @@ describe("sandbox probe", () => {
     expect(assessment.available).toBe(true);
     expect(assessment.isolation).toBe("os");
     expect(assessment.bwrapPath).toBe(bwrap);
+    expect(sandboxSummary(assessment)).toContain("unsandboxed");
+    expect(sandboxSummary(assessment)).toContain("do not run under it");
   });
 
   test("a bwrap that cannot create a namespace is reported as absent", () => {

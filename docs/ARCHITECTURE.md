@@ -124,7 +124,8 @@ When the agent settles, the attempt moves to `verifying` and verification runs:
    in the evidence directory.
 2. **Artifacts**: declared files are hashed, stored by content in the artifact
    store, and verified after the checks.
-3. **Scope**: changed paths are compared with the node's write scope.
+3. **Scope**: changed paths from snapshots before and after checks are compared
+   with the node's write scope, so check-time writes are covered too.
 4. **Manifest**: a canonical JSON manifest is sealed with its hash and anchored
    by a `verification.completed` event.
 5. **Gate**: `auto` succeeds on green; `reviewer` needs a distinct verifier
@@ -147,14 +148,17 @@ Items are their own event subject. `prepare` merges the candidate into a
 detached worktree, runs the post-merge checks and records a conflict manifest
 when the merge fails. `apply` requires a token bound to project, target, item,
 candidate commit and `merge`; the target ref then advances by ref update, never
-by force. `revert` records the pre-merge commit and needs its own token. `push`
-needs a `push` token. Every transition is an event.
+by force. A clean worktree that has the target checked out is reset to the new
+tip after the CAS; a dirty checked-out target blocks the item. `revert` records
+the pre-merge commit and needs its own token. `push` needs a `push` token.
+Every transition is an event.
 
 ## Failure modes
 
 | Symptom | Where to look |
 | --- | --- |
 | A task stuck in `verifying` | `task logs`, scheduler status, `doctor --invariants` |
+| Disk growth from old attempts | `herdctl gc --dry-run`, then `herdctl gc` |
 | `no daemon` on reads | `herdctl up`; check `HERD_SOCKET` |
 | `store invariant check failed` | `doctor --invariants --json` prints the failing invariant |
 | A rejected report | `diagnostics` row; `audit --type task.reported` |

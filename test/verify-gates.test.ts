@@ -286,6 +286,20 @@ describe("verification gates", () => {
     expect(run.failure?.code).toBe("artifact_hash_mismatch");
   });
 
+  test("files written by checks count toward the write scope", async () => {
+    const fix = fixture();
+    const run = await runVerification(
+      attempt(fix, {
+        gate: "auto",
+        checks: [{ name: "writes", command: "printf x > sneaked.txt" }],
+        writeScope: ["a.txt"],
+      }),
+    );
+    expect(run.status).toBe("failed");
+    expect(run.failure?.code).toBe("scope_violation");
+    expect(run.manifest.scope.violations).toContain("sneaked.txt");
+  });
+
   test("a write-scope violation fails the attempt", async () => {
     const fix = fixture();
     writeFileSync(join(fix.repo, "a.txt"), "changed\n");

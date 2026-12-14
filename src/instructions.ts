@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { DEFAULT_PLAN_BUDGET } from "../packages/core/src/plan";
+import { DEFAULT_CHECK_TIMEOUT_MS } from "../packages/verify/src/check";
 import {
   DEFAULT_SETTLE_MINUTES,
   SETTLE_MINUTES_KEY,
@@ -41,11 +43,11 @@ export const INSTRUCTION_COMMANDS: readonly InstructionCommand[] = [
   { command: "herdctl ship <dir> --repo <name> [--dry-run]", purpose: "publish repository chores" },
   { command: "herdctl pages <dir> --repo <name> [--dry-run]", purpose: "add the Pages deployment workflow" },
   { command: "herdctl prefs list", purpose: "view durable preferences" },
+  { command: "herdctl gc --dry-run", purpose: "preview expired worktree and evidence cleanup" },
   { command: "herdctl instructions --check", purpose: "find drift between the session contract and these settings" },
 ];
 
-/** Default plan budget advertised to a fresh session; nodes may narrow it. */
-export const DEFAULT_PLAN_BUDGET = Object.freeze({ maxTurns: 24, maxMinutes: 20 });
+export { DEFAULT_PLAN_BUDGET };
 
 /** One supervisor per state root; a daemon and `run` never share the scheduler. */
 export const SUPERVISOR_RULE = "one scheduler per state root";
@@ -71,6 +73,15 @@ export interface InstructionsReport {
   commands: InstructionCommand[];
 }
 
+function effectiveCheckTimeout(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.HERD_CHECK_TIMEOUT_MS;
+  if (raw !== undefined && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_CHECK_TIMEOUT_MS;
+}
+
 function limitsFromEntries(entries: readonly PreferenceEntry[]): InstructionsLimits {
   const settle = entries.find((entry) => entry.key === SETTLE_MINUTES_KEY);
   return {
@@ -81,7 +92,7 @@ function limitsFromEntries(entries: readonly PreferenceEntry[]): InstructionsLim
     planBudget: { ...DEFAULT_PLAN_BUDGET },
     supervisor: SUPERVISOR_RULE,
     worktreeTemplate: WORKTREE_TEMPLATE,
-    checkTimeoutMs: 0,
+    checkTimeoutMs: effectiveCheckTimeout(),
   };
 }
 
@@ -297,7 +308,10 @@ export function formatInstructions(report: InstructionsReport): string {
   );
   lines.push(`  supervisor               ${report.limits.supervisor}`);
   lines.push(`  worktree                 ${report.limits.worktreeTemplate}`);
-  lines.push(`  check timeout            ${report.limits.checkTimeoutMs} ms (executor default)`);
+  lines.push(
+    `  check timeout            ${report.limits.checkTimeoutMs} ms ` +
+      "(default; override with --check-timeout or HERD_CHECK_TIMEOUT_MS)",
+  );
   lines.push("", "Commands:");
   for (const entry of report.commands) {
     lines.push(`  ${entry.command.padEnd(52)} ${entry.purpose}`);

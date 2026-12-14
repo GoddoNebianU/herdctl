@@ -46,7 +46,7 @@ Bun 1.2+ and git are required. `omp` is required only for the default executor.
 git clone https://github.com/GoddoNebianU/herdctl.git
 cd herdctl
 bun install
-bun link          # puts herdctl on PATH
+bun link          # puts herdctl and herd-run on PATH
 herdctl doctor
 ```
 
@@ -83,10 +83,13 @@ drains the scheduler and closes. `herdctl up` runs the same host as a daemon so
 reads, approvals and integrations do not need the runner process. The scheduler
 has one owner: `run` refuses with exit 3 while a daemon is live.
 
-A long plan is launched through the `herd-run` wrapper (`herd-run <name>
+A long plan is launched through the shipped `herd-run` wrapper (`herd-run <name>
 <plan.json> [minutes] [parallel]`): it owns the tmux session, the timestamped
-log and the stall guard that stops a run whose active task has no child process
-while tasks are still live. Do not launch a long plan with `herdctl run` in the
+log and the stall guard that stops a run whose plan project still has active
+tasks while the run has no descendant process for about three minutes. It
+requires `tmux` and Bun; omit `minutes` (or pass `-`) to use the configured
+settle limit. The wrapper never adds `--auto-approve`: set `HERD_AUTO_APPROVE=1`
+explicitly to opt in. Do not launch a long plan with `herdctl run` in the
 foreground.
 
 ### Approvals
@@ -122,7 +125,10 @@ herdctl integrate push i1 --remote origin --token "<token>"
 `integrate status` shows the conflict manifest for a conflicting candidate
 (files, stages, hunks) and the scopes an approval would carry. `integrate
 revert` moves the target back to the recorded pre-merge commit under a revert
-token. No command takes a force flag.
+token. When the target branch is checked out in a clean worktree, the queue
+keeps that worktree in sync with the new tip; a dirty checked-out target is
+blocked (`target_checked_out_dirty`) instead of overwritten. No command takes
+a force flag.
 
 ## Plans
 
@@ -162,7 +168,7 @@ A plan is one JSON document: a project, defaults, and nodes.
 | `worktree` / `branch` | Where the attempt runs; one writer per worktree |
 | `artifacts` | Files verified after the attempt (hash and presence) |
 | `checks` | Commands that decide completion; a node with none needs an approval |
-| `budget` | `max_turns`, `max_minutes`, `max_tokens`, `stop_after` |
+| `budget` | `max_turns`, `max_minutes`, `max_tokens`, `stop_after`; defaults to the limits block (24 turns / 20 minutes) when omitted |
 | `gate` | `auto`, `reviewer` or `human_approve` |
 | `parallel_group` | Admission hint for nodes that may run together |
 | `on_fail` | `block`, `retry` or `skip` for dependents |
@@ -198,12 +204,14 @@ proposed → queued → leased → running → verifying → succeeded
 | `task next`, `list`, `status`, `show` | Readiness, contracts and projected state |
 | `task logs` | Evidence directory, checks, failure text and files for one node |
 | `task retry`, `task cancel` | Reopen a terminal task; stop a live attempt |
+| `task cleanup` | Remove a finished attempt worktree |
 | `status` | One compact line per task, straight from the daemon |
 | `wait` | Block until no task is unsettled |
 | `approve` | Human decision; prints a single-use token |
 | `integrate` | Merge queue: enqueue, prepare, status, list, approve, apply, revert, push, resolve |
 | `audit` | Security events: capability, approval, guard, scope, sandbox, secret |
 | `stats` | Event counts, append rate, database and log sizes, retention, drift |
+| `gc` | Remove expired terminal worktrees and evidence; prune git worktree metadata |
 | `doctor` | Host, daemon and store check; `--invariants` fails closed |
 | `ship` | Add LICENSE/README/.gitignore, commit, publish to GitHub |
 | `pages` | Add and deploy the GitHub Pages workflow |
@@ -234,6 +242,17 @@ A `gate: reviewer` node fails closed unless a verifier is configured:
 `--verifier agent:reviewer` or `--verifier human:alice` (or `HERD_VERIFIER`),
 and the verifier must differ from the attempt's producer.
 
+### Isolation and threat model
+
+`herdctl` bounds work with git worktrees, plan write scopes, capability
+manifests, a heuristic command guard and sealed evidence. It does **not**
+currently apply OS isolation: the bwrap probe is advisory, and neither agents
+nor checks run inside bwrap. Checks get an allowlisted environment but keep
+`HOME`/`PATH` and run as the daemon user with normal filesystem access. Treat
+plans and agents as trusted local code; use a separate user or OS sandbox if
+you need a hard boundary. Scope verification snapshots the worktree before and
+after checks, so files written by checks count toward the write scope too.
+
 ## Configuration
 
 | Variable | Meaning |
@@ -246,7 +265,7 @@ and the verifier must differ from the attempt's producer.
 | `HERD_MAX_QUEUE` | Waiting-task cap; past it, submissions are refused |
 | `HERD_OMP_BIN`, `HERD_MODEL` | omp binary and model for the default executor |
 | `HERD_VERIFIER` | Default reviewer identity (`kind:id`) |
-| `HERD_CHECK_TIMEOUT_MS` | Per-check timeout (0 disables) |
+| `HERD_CHECK_TIMEOUT_MS` | Per-check timeout in ms (default 600000; positive integer) |
 | `HERD_SETTLE_MINUTES` | `run` settle budget in minutes; wins over the preference, loses to `--settle-minutes` |
 | `HERD_SCRIPTED_DELAY_MS` | Delay for the scripted executor |
 | `HERD_EXECUTOR` | Default `--executor` value |
@@ -270,6 +289,13 @@ The socket directory is `0700` and the socket file `0600`; same-UID access is
 the boundary. The event log is authoritative: `doctor --invariants` verifies the
 schema, SQLite integrity, the hash chain, head and per-task sequence agreement,
 the replay projection, idempotency keys and orphaned references.
+
+Retention: events are kept forever and artifacts while referenced.
+`herdctl gc [--dry-run]` removes terminal worktrees older than 30 days
+(skipping dirty worktrees) and evidence older than 90 days; override the
+windows with `--worktree-days` and `--log-days`. Attempt branches are retained
+as merge-queue candidates. `task cleanup <node>` removes one finished attempt
+worktree explicitly.
 
 ## Exit codes
 
@@ -347,6 +373,7 @@ defaults on first use. Keys:
 
 ```text
 orchestration.run.settleMinutes
+orchestration.roots
 change.policy
 games.ui.defaultLanguage
 games.ui.languageToggle

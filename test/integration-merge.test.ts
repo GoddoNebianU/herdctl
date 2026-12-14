@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { IntegrationScope } from "../packages/integration/src/index";
 import {
@@ -635,6 +635,49 @@ describe("merge queue", () => {
     expect(pushCall).toBeDefined();
     expect(pushCall).not.toContain("--force");
     expect(pushCall).not.toContain("-f");
+  });
+
+  test("a checked-out target worktree is synced, while a dirty target blocks", async () => {
+    const f = fixture();
+    commitFiles(f.repo, "cand-main", f.seed, { "main.txt": "m\n" }, "main work");
+    commitFiles(f.repo, "cand-dirty", f.seed, { "dirty-cand.txt": "d\n" }, "dirty candidate");
+    git(f.repo, ["checkout", "main"]);
+    const manager = new IntegrationManager({
+      store: f.store,
+      stateDir: f.stateDir,
+      repoRoot: f.repo,
+      actor,
+      approval: allowAll,
+    });
+
+    await manager.enqueue({
+      project: "sync",
+      target: "main",
+      itemId: "main-1",
+      candidate: "cand-main",
+      checks: [{ name: "has", command: "test -f main.txt" }],
+    });
+    const integrated = await manager.integrate("main-1");
+    expect(integrated.status).toBe("integrated");
+    expect(git(f.repo, ["rev-parse", "main"])).toBe(integrated.integrated?.integratedSha ?? "");
+    expect(fileAt(f.repo, "main", "main.txt")).toBe("m\n");
+    expect(readFileSync(join(f.repo, "main.txt"), "utf8")).toBe("m\n");
+    expect(git(f.repo, ["status", "--porcelain=v1"])).toBe("");
+
+    await manager.enqueue({
+      project: "sync",
+      target: "main",
+      itemId: "main-dirty",
+      candidate: "cand-dirty",
+      checks: [{ name: "noop", command: "true" }],
+    });
+    const mainSha = git(f.repo, ["rev-parse", "main"]);
+    writeFileSync(join(f.repo, "shared.txt"), "local dirty\n");
+    const blocked = await manager.integrate("main-dirty");
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.blockReason).toBe("target_checked_out_dirty");
+    expect(git(f.repo, ["rev-parse", "main"])).toBe(mainSha);
+    expect(readFileSync(join(f.repo, "shared.txt"), "utf8")).toBe("local dirty\n");
   });
 
   test("smoke: two real branches, clean integrates, conflicting blocks, revert restores", async () => {

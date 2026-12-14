@@ -79,9 +79,11 @@ herd-run <name> <plan.json> [minutes] [parallel]
 ```
 
 It owns the tmux session, the timestamped log and the stall guard that stops a
-run whose active task has no child process while tasks are still live. Do not
-launch a long plan with `herdctl run` in the foreground; progress from the guard
-log or `tmux capture-pane` is not completion.
+run whose plan project still has active tasks while the run has no descendant
+process. `herd-run` ships with the package (`bun link` installs it), needs tmux
+and Bun, and never adds `--auto-approve` by itself. Do not launch a long plan
+with `herdctl run` in the foreground; progress from the guard log or
+`tmux capture-pane` is not completion.
 
 ## Evolution loop
 

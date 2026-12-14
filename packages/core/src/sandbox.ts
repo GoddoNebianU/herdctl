@@ -45,7 +45,7 @@ export function noSandboxAssessment(reason: string, checkedAt: string): SandboxA
 /** One line for status output; never implies isolation for `none`. */
 export function sandboxSummary(assessment: SandboxAssessment): string {
   if (assessment.mode === "bwrap" && assessment.available) {
-    return `bwrap (${assessment.bwrapPath ?? "bwrap"}); best-effort, not a hard boundary`;
+    return `unsandboxed: bwrap is available (${assessment.bwrapPath ?? "bwrap"}) but attempts and checks do not run under it`;
   }
   return `unsandboxed: ${assessment.reasons[0] ?? "no OS sandbox available"}`;
 }

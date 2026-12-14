@@ -101,7 +101,7 @@ describe("instructions limits", () => {
         planBudget: { maxTurns: 24, maxMinutes: 20 },
         supervisor: "one scheduler per state root",
         worktreeTemplate: "<state>/runs/<project>/<node>/<attempt>/wt",
-        checkTimeoutMs: 0,
+        checkTimeoutMs: 600000,
       });
     });
   });

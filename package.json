@@ -4,10 +4,12 @@
   "description": "Plan-driven orchestration for omp agents",
   "type": "module",
   "bin": {
-    "herdctl": "./src/cli.ts"
+    "herdctl": "./src/cli.ts",
+    "herd-run": "./bin/herd-run"
   },
   "files": [
     "src",
+    "bin",
     "packages",
     "skill",
     "README.md",

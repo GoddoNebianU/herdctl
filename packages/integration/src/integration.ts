@@ -456,6 +456,14 @@ export class IntegrationManager {
       this.block(item, attempt, "integrate", "stale_scope", { candidateCommit });
       return cloneItem(item);
     }
+    const dirtyTargets = await this.dirtyTargetWorktrees(item.target);
+    if (dirtyTargets.length > 0) {
+      this.block(item, attempt, "integrate", "target_checked_out_dirty", {
+        candidateCommit,
+        detail: dirtyTargets.join("; "),
+      });
+      return cloneItem(item);
+    }
     const updated = await this.git.compareAndSwap(
       this.repoRoot,
       `refs/heads/${item.target}`,
@@ -473,6 +481,7 @@ export class IntegrationManager {
       );
       return cloneItem(item);
     }
+    await this.syncTargetWorktrees(item.target, candidateCommit);
     this.append(
       item,
       "integration.integrated",
@@ -664,6 +673,14 @@ export class IntegrationManager {
       if (after !== targetSha) {
         throw new IntegrationError("stale_scope", `target "${item.target}" moved during revert`);
       }
+      const dirtyTargets = await this.dirtyTargetWorktrees(item.target);
+      if (dirtyTargets.length > 0) {
+        this.block(item, attempt, "integrate", "target_checked_out_dirty", {
+          candidateCommit: revertSha,
+          detail: dirtyTargets.join("; "),
+        });
+        return cloneItem(item);
+      }
       const updated = await this.git.compareAndSwap(
         this.repoRoot,
         `refs/heads/${item.target}`,
@@ -673,6 +690,7 @@ export class IntegrationManager {
       if (!updated.ok) {
         throw new IntegrationError("stale_scope", `target "${item.target}" moved during revert`);
       }
+      await this.syncTargetWorktrees(item.target, revertSha);
       this.append(
         item,
         "integration.reverted",
@@ -868,6 +886,34 @@ export class IntegrationManager {
       throw new IntegrationError("target_not_found", `target branch "${target}" does not exist`);
     }
     return sha;
+  }
+
+  /** Dirty worktrees that currently have the target branch checked out. */
+  private async dirtyTargetWorktrees(target: string): Promise<string[]> {
+    const worktrees = await this.git.listWorktrees(this.repoRoot);
+    const dirty: string[] = [];
+    for (const entry of worktrees) {
+      if (entry.branch !== target) continue;
+      const status = await this.git.status(entry.path);
+      if (!status.clean) dirty.push(`${entry.path} (${status.paths.join(", ")})`);
+    }
+    return dirty;
+  }
+
+  /** Move checked-out target worktrees to the new tip after the CAS update. */
+  private async syncTargetWorktrees(target: string, sha: string): Promise<void> {
+    const worktrees = await this.git.listWorktrees(this.repoRoot);
+    for (const entry of worktrees) {
+      if (entry.branch !== target) continue;
+      const reset = await this.git.run(["reset", "--hard", sha], entry.path);
+      if (!reset.ok) {
+        throw new IntegrationError(
+          "worktree_sync_failed",
+          `target "${target}" moved but worktree "${entry.path}" could not be synced`,
+          reset.stderr.trim() || `exit ${reset.code}`,
+        );
+      }
+    }
   }
 
   private async resolveCandidate(

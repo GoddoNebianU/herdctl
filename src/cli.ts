@@ -26,6 +26,7 @@ import {
   storePath,
 } from "./observability";
 import { collectStats, formatStatsReport } from "./stats";
+import { collectGarbage, formatGcReport } from "./gc";
 import { inspectStore, openStore } from "../packages/store/src/index";
 import { HerdError } from "./errors";
 import {
@@ -82,7 +83,7 @@ Commands:
   up, down                Start or stop the daemon that owns the event log
   run [--file PATH]       Execute a plan: worktrees, attempts, checks, evidence
   plan validate|graph     Validate a plan or print its dependency graph
-  task <action>           Contracts and projected task state; retry and cancel
+  task <action>           Contracts and projected task state; retry, cancel, cleanup
   status [--project P]    One compact line per task from the daemon
   wait [--project P]      Block until every task settles
   approve <task>          Human approval; prints a single-use token
@@ -90,6 +91,7 @@ Commands:
                           list, approve, apply, revert, push, resolve
   audit                   Security events: capability, approval, guard, sandbox
   stats                   Event counts, append rate, database/log sizes, drift
+  gc                      Remove expired terminal worktrees and evidence
   doctor                  Host, daemon and store checks; --invariants fails closed
   ship [dir]              Add LICENSE/README/.gitignore, commit, publish to GitHub
   pages [dir]             Add and deploy the GitHub Pages workflow
@@ -195,7 +197,23 @@ log sizes; retention policy; and whether the stored projection matches replay.
   --max-log-bytes N   Per-file cap (default: 10485760).
 
 Retention: events forever; logs 90 days; worktrees 30 days; artifacts while
-referenced. Caps are size-only and always keep the tail of a log.`;
+referenced. Caps are size-only and always keep the tail of a log. Run
+\`herdctl gc\` to apply the retention policy.`;
+
+const GC_HELP = `Usage: herdctl gc [--store PATH] [--dry-run] [--json]
+       [--worktree-days N] [--log-days N]
+
+Deletes expired attempt worktrees and evidence directories under the state
+root. Only terminal attempts without a live lease are eligible; worktrees with
+uncommitted or untracked changes are skipped instead of deleted. Events are
+never deleted and artifacts are kept. Attempt branches are retained for the
+merge queue. Git worktree metadata is pruned.
+
+  --store PATH        Store file (default: $HERD_DB or <state root>/events.db)
+  --dry-run           Report what would be removed without changing anything
+  --worktree-days N   Worktree retention window (default: 30)
+  --log-days N        Evidence retention window (default: 90)
+  --json              Machine-readable report`;
 
 const APPROVE_HELP = `Usage: herdctl approve <task> --yes|--no [--action ACTION]
        [--attempt N] [--identity ID] [--by ID] [--reason TEXT] [--scope a,b]
@@ -351,6 +369,7 @@ Reads:
 Operator actions:
   retry <id>        Requeue a failed or canceled node for another attempt
   cancel <id>       Cancel a proposed, queued, leased or running node
+  cleanup <id>      Remove a finished attempt worktree (--attempt N, default latest)
 
 Reads go to the daemon started by \`herdctl up\`; --socket PATH selects a
 different socket. The plan defaults to
@@ -1029,7 +1048,7 @@ async function cmdTask(argv: string[]): Promise<void> {
   }
 
   const action = parsed.positionals[0]!;
-  const known = ["next", "list", "show", "status", "logs", "retry", "cancel"];
+  const known = ["next", "list", "show", "status", "logs", "retry", "cancel", "cleanup"];
   if (!known.includes(action)) {
     throw new HerdError(`unknown task action "${action}"; use ${known.join(", ")}`);
   }
@@ -1037,25 +1056,39 @@ async function cmdTask(argv: string[]): Promise<void> {
   const plan = requirePlan(loaded);
   const lookup = await lookupTasks(plan, { socket: stringFlag(parsed.flags, "socket") });
 
-  if (action === "retry" || action === "cancel") {
+  if (action === "retry" || action === "cancel" || action === "cleanup") {
     const id = parsed.positionals[1];
     if (!id || parsed.positionals.length > 2) {
       throw new HerdError(`task ${action} needs exactly one node id`);
     }
     const task = resolveTaskId(lookup, id);
     const socketPath = lookup.socket ?? daemonSocketPath();
+    const attempt =
+      action === "cleanup" ? numberFlag(parsed.flags, "attempt", task.attempt) : undefined;
     const result = await callDaemon<Record<string, unknown>>(
       socketPath,
-      action === "retry" ? "task.retry" : "task.cancel",
+      action === "retry"
+        ? "task.retry"
+        : action === "cancel"
+          ? "task.cancel"
+          : "task.cleanup",
       {
         taskId: task.taskId,
         ...(action === "retry"
           ? { reason: stringFlag(parsed.flags, "reason") ?? "retry requested from the CLI" }
           : {}),
+        ...(attempt === undefined ? {} : { attempt }),
       },
     );
     if (parsed.flags.json) {
       console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    if (action === "cleanup") {
+      console.log(
+        `cleanup ${task.taskId} attempt ${String(result.attempt ?? attempt)}: ` +
+          `${result.removed === true ? "removed" : "nothing to remove"}`,
+      );
       return;
     }
     console.log(`${action} ${task.taskId}: ${String(result.state ?? "requested")}`);
@@ -1277,6 +1310,55 @@ function commandVersion(command: string): string {
   const result = Bun.spawnSync([command, "--version"], { stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) return "unavailable";
   return result.stdout.toString().trim().split("\n")[0] ?? "unavailable";
+}
+
+function cmdGc(argv: string[]): void {
+  const parsed = parseArgs(argv, {
+    json: { type: "bool" },
+    "dry-run": { type: "bool" },
+    store: { type: "value" },
+    "worktree-days": { type: "value" },
+    "log-days": { type: "value" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(GC_HELP);
+    return;
+  }
+  if (parsed.positionals.length > 0) throw new HerdError("gc takes no arguments");
+
+  const path = resolve(stringFlag(parsed.flags, "store") ?? storePath());
+  if (!existsSync(path)) {
+    throw new HerdError(`no event store at ${path}; pass --store PATH`, 2);
+  }
+  const rawWorktrees = stringFlag(parsed.flags, "worktree-days");
+  const rawLogs = stringFlag(parsed.flags, "log-days");
+  const worktreeDays = rawWorktrees === undefined ? undefined : Number(rawWorktrees);
+  const logDays = rawLogs === undefined ? undefined : Number(rawLogs);
+  if (worktreeDays !== undefined && (!Number.isFinite(worktreeDays) || worktreeDays < 0)) {
+    throw new HerdError("--worktree-days needs a non-negative number");
+  }
+  if (logDays !== undefined && (!Number.isFinite(logDays) || logDays < 0)) {
+    throw new HerdError("--log-days needs a non-negative number");
+  }
+
+  const store = openStore(path);
+  try {
+    const report = collectGarbage({
+      store,
+      storePath: path,
+      dryRun: parsed.flags["dry-run"] === true,
+      ...(worktreeDays === undefined ? {} : { worktreeDays }),
+      ...(logDays === undefined ? {} : { logDays }),
+    });
+    if (parsed.flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(formatGcReport(report));
+  } finally {
+    store.close();
+  }
 }
 
 async function cmdDoctor(argv: string[]): Promise<void> {
@@ -2194,6 +2276,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "stats":
       cmdStats(rest);
+      return;
+    case "gc":
+      cmdGc(rest);
       return;
     case "approve":
       await cmdApprove(rest);

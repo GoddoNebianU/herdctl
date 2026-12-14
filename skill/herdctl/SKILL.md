@@ -111,7 +111,9 @@ herd-run <name> <plan.json> [minutes] [parallel]
 ```
 
 It owns the tmux session, the timestamped log and the stall guard that stops a
-run whose active task has no child process while tasks are still live. Watch
+run whose plan project still has active tasks while the run has no descendant
+process for about three minutes. `herd-run` ships with the package; it needs
+tmux and Bun, and it never adds `--auto-approve` on its own. Watch
 progress with `herdctl status`; the guard's log and `tmux capture-pane` show
 progress, never completion.
 
@@ -138,6 +140,7 @@ the last error instead of re-polling.
 herdctl task show build
 herdctl task logs build
 herdctl audit --task <task-id> --limit 50
+herdctl gc --dry-run
 ```
 
 `task logs` prints the evidence directory, per-check exit codes, check log
@@ -147,6 +150,7 @@ names and the recorded failure. Evidence lives at
 
 `task retry <node>` reopens a terminal task at the next attempt.
 `task cancel <node>` stops a live attempt.
+`task cleanup <node>` removes a finished attempt worktree.
 
 ## Approvals
 
@@ -175,7 +179,8 @@ The target ref moves only after green post-merge checks and an approval bound to
 item, target, candidate commit and action. A conflict is reported with its file
 manifest; resolve it with `integrate resolve`, never by hand-editing the target.
 A landed item can be reverted under a revert token. No command takes a force
-flag.
+flag. A checked-out clean target worktree is synced to the new tip; a dirty
+checked-out target is blocked instead of overwritten.
 
 ## Publish and deploy
 
@@ -260,6 +265,10 @@ See `ORCHESTRATION.md` and `docs/ARCHITECTURE.md` in the repository.
 - Never move a target ref outside the merge queue.
 - Never run two writers in one worktree.
 - `--force` exists only on `ship`; the runtime has no force path.
+- No OS sandbox is applied: the bwrap probe is advisory, and checks run with the
+  daemon user's HOME/PATH and filesystem access. Treat plans as trusted code.
+- `herdctl gc` applies the retention windows; it skips dirty worktrees and
+  never deletes events or referenced artifacts.
 - Use `prefs` for durable settings instead of rewriting JSON.
 - `herdctl instructions --check` must be green before you size or launch a
   plan; fix the contract, never silence it.

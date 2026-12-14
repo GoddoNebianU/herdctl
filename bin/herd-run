@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# herd-run: launch a herdctl plan inside tmux with a stall guard.
+#
+#   herd-run <name> <plan.json> [minutes] [parallel]
+#
+# tmux session "herd-<name>" runs the plan; a second window shows live node
+# state for the plan's project. The guard stops a run whose plan project still
+# has active tasks while the herdctl process has no descendant processes for
+# about three minutes (the transport lost the agent but never settled).
+#
+# The wrapper never adds --auto-approve on its own. Set HERD_AUTO_APPROVE=1
+# explicitly to opt into omp auto-approve; the default stays fail-closed.
+set -uo pipefail
+
+SELF=$(readlink -f "$0")
+STATE_ROOT=${HERD_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/herdctl/orchestration}
+DB_PATH=${HERD_DB:-$STATE_ROOT/events.db}
+LOG_DIR=${HERD_RUN_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herd-runs}
+STALL_TICKS=${HERD_GUARD_STALL_TICKS:-9}
+TICK=${HERD_GUARD_TICK:-20}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: herd-run <name> <plan.json> [minutes] [parallel]
+  runs the plan in tmux session herd-<name> with a stall guard
+  minutes   optional settle budget; omit or pass "-" to use herdctl's configured limit
+  parallel  concurrent attempts (default 1)
+  env: HERD_STATE_DIR, HERD_DB, HERD_RUN_LOG_DIR, HERD_GUARD_STALL_TICKS,
+       HERD_GUARD_TICK, HERD_AUTO_APPROVE=1 (opt into omp auto-approve)
+EOF
+  exit 1
+}
+
+require_bun() {
+  command -v bun >/dev/null || { echo "herd-run: bun missing (needed to read the plan and task table)" >&2; exit 1; }
+}
+
+plan_project() {
+  bun -e '
+    const fs = require("node:fs");
+    try {
+      const plan = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      process.stdout.write(typeof plan.project === "string" ? plan.project : "");
+    } catch {
+      process.stdout.write("");
+    }
+  ' "$1" 2>/dev/null
+}
+
+query_active() {
+  local db=$1 project=$2
+  [[ -f $db ]] || { echo 0; return 0; }
+  bun -e '
+    const { Database } = require("bun:sqlite");
+    const states = "('\''running'\'', '\''queued'\'', '\''leased'\'', '\''proposed'\'')";
+    try {
+      const db = new Database(process.argv[1], { readonly: true });
+      const project = process.argv[2];
+      const row = project.length > 0
+        ? db.query(`select count(*) as n from tasks where project = ? and state in ${states}`).get(project)
+        : db.query(`select count(*) as n from tasks where state in ${states}`).get();
+      process.stdout.write(String(row?.n ?? 0));
+    } catch {
+      process.stdout.write("0");
+    }
+  ' "$db" "$project" 2>/dev/null || echo 0
+}
+
+descendant_count() {
+  local root=$1
+  ps -eo pid=,ppid= 2>/dev/null | awk -v root="$root" '
+    { parent[$1] = $2 }
+    END {
+      seen[root] = 1
+      changed = 1
+      count = 0
+      while (changed) {
+        changed = 0
+        for (pid in parent) {
+          if (!(pid in seen) && (parent[pid] in seen)) {
+            seen[pid] = 1
+            count++
+            changed = 1
+          }
+        }
+      }
+      print count
+    }
+  ' 2>/dev/null || echo 0
+}
+
+watch_status() {
+  local db=$1 project=$2
+  while :; do
+    printf '\n[%s] ' "$(date +%H:%M:%S)"
+    printf '%s' "$(query_active "$db" "$project")"
+    printf ' active task(s)\n'
+    if [[ -f $db ]]; then
+      bun -e '
+        const { Database } = require("bun:sqlite");
+        try {
+          const db = new Database(process.argv[1], { readonly: true });
+          const project = process.argv[2];
+          const rows = project.length > 0
+            ? db.query("select node_id, state from tasks where project = ? order by node_id").all(project)
+            : db.query("select project, node_id, state from tasks order by project, node_id").all();
+          for (const row of rows) {
+            process.stdout.write(`${row.project ? row.project + "/" : ""}${row.node_id} ${row.state}\n`);
+          }
+        } catch {
+          process.stdout.write("(no task table yet)\n");
+        }
+      ' "$db" "$project" 2>/dev/null
+    fi
+    sleep 15
+  done
+}
+
+kill_children() {
+  local root=$1 sig=$2
+  local pids
+  pids=$(ps -eo pid=,ppid= 2>/dev/null | awk -v root="$root" '
+    { parent[$1] = $2 }
+    END {
+      seen[root] = 1
+      changed = 1
+      while (changed) {
+        changed = 0
+        for (pid in parent) {
+          if (!(pid in seen) && (parent[pid] in seen)) {
+            seen[pid] = 1
+            changed = 1
+          }
+        }
+      }
+      for (pid in seen) if (pid != root) print pid
+    }
+  ' 2>/dev/null)
+  for pid in $pids; do kill "-$sig" "$pid" 2>/dev/null || true; done
+  kill "-$sig" "$root" 2>/dev/null || true
+}
+
+inner() {
+  local plan=$1 minutes=$2 parallel=$3 db=$4 project=$5
+  local -a cmd
+  if [[ -n ${HERD_GUARD_CMD:-} ]]; then
+    # shellcheck disable=SC2206
+    cmd=(${HERD_GUARD_CMD})
+  else
+    cmd=(herdctl run --file "$plan" --max-parallel "$parallel")
+    if [[ -n $minutes && $minutes != "-" ]]; then
+      cmd+=(--settle-minutes "$minutes")
+    fi
+  fi
+  local started
+  started=$(date +%s)
+  "${cmd[@]}" &
+  local run_pid=$!
+  local idle=0
+  while kill -0 "$run_pid" 2>/dev/null; do
+    local active kids
+    active=$(query_active "$db" "$project")
+    kids=$(descendant_count "$run_pid")
+    if ((active > 0 && kids == 0)); then
+      idle=$((idle + 1))
+    else
+      idle=0
+    fi
+    if ((idle >= STALL_TICKS)); then
+      echo "[guard] stalled: ${active} active task(s) for this project, no child process for $((idle * TICK))s; stopping"
+      kill_children "$run_pid" TERM
+      for _ in 1 2 3 4 5; do
+        kill -0 "$run_pid" 2>/dev/null || break
+        sleep 1
+      done
+      if kill -0 "$run_pid" 2>/dev/null; then
+        kill_children "$run_pid" KILL
+      fi
+      wait "$run_pid" 2>/dev/null
+      echo "[guard] exit=3 (stalled after $(( $(date +%s) - started ))s)"
+      return 3
+    fi
+    sleep "$TICK"
+  done
+  wait "$run_pid"
+  local rc=$?
+  echo "[guard] exit=$rc after $(( $(date +%s) - started ))s"
+  return "$rc"
+}
+
+if [[ ${1:-} == --inner ]]; then
+  shift
+  [[ $# -ge 4 ]] || usage
+  inner "$@"
+  exit $?
+fi
+if [[ ${1:-} == --watch ]]; then
+  shift
+  [[ $# -ge 2 ]] || usage
+  watch_status "$1" "$2"
+  exit $?
+fi
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+  usage
+fi
+
+[[ $# -ge 2 ]] || usage
+name=$1 plan=$2 minutes=${3:-} parallel=${4:-1}
+[[ -f $plan ]] || { echo "herd-run: no plan at $plan" >&2; exit 1; }
+plan=$(readlink -f "$plan")
+require_bun
+command -v tmux >/dev/null || { echo "herd-run: tmux missing" >&2; exit 1; }
+command -v herdctl >/dev/null || { echo "herd-run: herdctl missing (run bun link in the herdctl checkout)" >&2; exit 1; }
+project=$(plan_project "$plan")
+session="herd-$name"
+if tmux has-session -t "$session" 2>/dev/null; then
+  echo "herd-run: session $session already exists; stop it or pick another name" >&2
+  exit 1
+fi
+mkdir -p "$LOG_DIR"
+log="$LOG_DIR/$name-$(date +%Y%m%d-%H%M%S).log"
+cwd=$(pwd)
+
+env_prefix="HERD_STATE_DIR=$(printf %q "$STATE_ROOT")"
+for var in HERD_AUTO_APPROVE HERD_SETTLE_MINUTES HERD_MODEL HERD_OMP_BIN HERD_EXECUTOR \
+  HERD_VERIFIER HERD_CHECK_TIMEOUT_MS HERD_GUARD_STALL_TICKS HERD_GUARD_TICK HERD_RUN_LOG_DIR; do
+  if [[ -n ${!var+x} ]]; then
+    env_prefix+=" $var=$(printf %q "${!var}")"
+  fi
+done
+
+tmux new-session -d -s "$session" \
+  "cd $(printf %q "$cwd") && $env_prefix bash $(printf %q "$SELF") --inner $(printf %q "$plan") $(printf %q "$minutes") $(printf %q "$parallel") $(printf %q "$DB_PATH") $(printf %q "$project") 2>&1 | tee -a $(printf %q "$log"); exec bash"
+tmux new-window -t "$session" -n status \
+  "bash $(printf %q "$SELF") --watch $(printf %q "$DB_PATH") $(printf %q "$project")"
+echo "session: $session"
+echo "log: $log"

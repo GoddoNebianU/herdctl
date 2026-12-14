@@ -25,6 +25,9 @@ export interface PlanBudget {
   stopAfter?: number;
 }
 
+/** Default attempt budget applied when a plan or node does not narrow it. */
+export const DEFAULT_PLAN_BUDGET = Object.freeze({ maxTurns: 24, maxMinutes: 20 });
+
 export interface PlanNode {
   id: string;
   title: string;
@@ -353,7 +356,10 @@ function parseDefaults(raw: unknown, errors: PlanIssue[]): ParsedDefaults {
     gate: "auto",
     worktree: null,
     onFail: "block",
-    budget: {},
+    budget: {
+      maxTurns: DEFAULT_PLAN_BUDGET.maxTurns,
+      maxMinutes: DEFAULT_PLAN_BUDGET.maxMinutes,
+    },
   };
   if (raw === undefined) return fallback;
   if (!isObject(raw)) {
@@ -368,7 +374,13 @@ function parseDefaults(raw: unknown, errors: PlanIssue[]): ParsedDefaults {
   const gate = readEnum(raw, "gate", PLAN_GATES, "plan: defaults", errors) ?? "auto";
   const worktreeRaw = optionalString(raw, "worktree", "plan: defaults", errors);
   const onFail = readEnum(raw, "on_fail", PLAN_ON_FAIL, "plan: defaults", errors) ?? "block";
-  const budget = parseBudget(raw.budget, "plan: defaults", errors);
+  const parsedBudget = parseBudget(raw.budget, "plan: defaults", errors);
+  const budget: PlanBudget = {
+    maxTurns: parsedBudget.maxTurns ?? DEFAULT_PLAN_BUDGET.maxTurns,
+    maxMinutes: parsedBudget.maxMinutes ?? DEFAULT_PLAN_BUDGET.maxMinutes,
+    ...(parsedBudget.maxTokens === undefined ? {} : { maxTokens: parsedBudget.maxTokens }),
+    ...(parsedBudget.stopAfter === undefined ? {} : { stopAfter: parsedBudget.stopAfter }),
+  };
   return {
     role,
     gate,
