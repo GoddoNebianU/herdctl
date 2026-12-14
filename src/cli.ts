@@ -11,9 +11,20 @@ import {
 import { basename, join, resolve } from "node:path";
 import { collectAgents, type AgentStatus } from "./agents";
 import { numberFlag, parseArgs, stringFlag } from "./args";
+import { callOnce } from "../packages/daemon/src/index";
 import { compareEngines, engineComparisonText, engineFromEnv } from "./engine";
 import { runPlanV2 } from "./engine-v2";
 import { HerdError } from "./errors";
+import {
+  cliInvocation,
+  daemonDbPath,
+  daemonPing,
+  daemonSocketPath,
+  loadRuntimeStateV2,
+  startForegroundDaemon,
+  waitForDaemon,
+  waitForDaemonStop,
+} from "./v2";
 import { buildIdleMessage, idleTransitions } from "./notify";
 import { cleanPane, parseFooter } from "./omp";
 import {
@@ -114,6 +125,9 @@ Commands:
   reflect [agent...]      Read-only cost/hook/shipping report with suggestions
   prefs [action]          Show or edit persisted preferences
   instructions            Bootstrap a fresh orchestrator session
+  up [--foreground]       Start the v2 daemon (JSON-RPC over a Unix socket)
+  down                    Stop the v2 daemon and wait for it to drain
+  run [--file PATH]       v2 embedded host for one plan (no socket)
   plan validate|graph     Validate a task plan or print its dependency graph
   task next|run|...       Dispatch readiness and the P1 plan runner
   doctor                  Check tmux/omp/bun and count agents
@@ -218,7 +232,34 @@ Reports idle sessions and suggests \`herdctl reap --dry-run\` when any remain.
   --compare  Print v1/v2 engine readiness and the active HERD_ENGINE selection
              without touching state. v1 is the default; v2 is experimental.
 
-Environment: HERD_ENGINE=v1 (default) | v2 (experimental stub).`;
+Environment: HERD_ENGINE=v1 (default) | v2 (daemon + read commands).`;
+
+const UP_HELP = `Usage: herdctl up [--foreground|--detach] [--socket PATH] [--db PATH] [--json]
+
+Start the v2 daemon: one SQLite store and a versioned JSON-RPC 2.0 API over a
+Unix socket. Detached is the default; --foreground keeps this process attached.
+Refuses to replace a live daemon, recovers a stale socket file, and exits 0 when
+the daemon is already running. Exit 3 when another daemon holds the socket.
+
+  --socket PATH  Socket path (default: $HERD_SOCKET or
+                 $XDG_RUNTIME_DIR/herdctl/<state-hash>.sock)
+  --db PATH      SQLite store (default: $HERD_DB or <state root>/events.db)
+  --json         One machine-readable line instead of prose
+
+The socket directory is 0700 and the socket file is 0600; same-UID access is
+the boundary. Signal SIGTERM/SIGINT drains in-flight requests and exits.`;
+
+const DOWN_HELP = `Usage: herdctl down [--socket PATH] [--json]
+
+Gracefully stop the v2 daemon: ask it to drain, wait for the socket to close,
+then fall back to SIGTERM by recorded PID. Exit 0 when it is already stopped.`;
+
+const RUN_HELP = `Usage: herdctl run [--file PATH] [--dry-run] [--json]
+
+Run the v2 embedded foreground host for one plan, with no socket. WP-3 registers
+the plan in the v2 store and reports that scheduling is not implemented yet
+(exit 3). --dry-run validates and reports without creating or registering
+anything. For the v1 runner, use \`herdctl task run\` with HERD_ENGINE unset.`;
 
 const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
        [--message TEXT] [--dry-run] [--json] [--no-push] [--force]
@@ -323,7 +364,11 @@ Runtime (writes state under the orchestration state root):
 
 The default plan is plans/default.json under the herdctl orchestration state
 root (see \`herdctl plan --help\`); --file PATH and HERD_PLAN override it.
-Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked/lock.`;
+Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked/lock.
+
+Under HERD_ENGINE=v2, next/list/show/status/logs read task projections from the
+daemon started by \`herdctl up\`; --socket PATH selects that socket. v1 remains
+the default and is behaviorally unchanged.`;
 
 function printHelp(): void {
   console.log(HELP);
@@ -1591,6 +1636,7 @@ async function cmdTask(argv: string[]): Promise<void> {
     error: { type: "value" },
     "mark-done": { type: "bool" },
     attempt: { type: "value" },
+    socket: { type: "value" },
     help: { type: "bool", alias: "h" },
   });
   if (parsed.flags.help || parsed.positionals.length === 0) {
@@ -1607,7 +1653,22 @@ async function cmdTask(argv: string[]): Promise<void> {
   const loaded = loadPlan(path);
   const plan = requirePlan(loaded);
   const root = stateRoot();
-  const runtime = loadRuntimeState(plan);
+  const engine = engineFromEnv().engine;
+  let runtime = loadRuntimeState(plan);
+  if (engine === "v2") {
+    if (["verify", "report", "mark"].includes(action)) {
+      throw new HerdError(
+        `task ${action} writes v1 state; it is not available under HERD_ENGINE=v2 yet (WP-6). ` +
+          "Unset HERD_ENGINE to use the v1 runner.",
+      );
+    }
+    if (["list", "status", "show", "next", "logs"].includes(action)) {
+      runtime = await loadRuntimeStateV2(plan, loaded.path, {
+        root,
+        socketPath: stringFlag(parsed.flags, "socket"),
+      });
+    }
+  }
 
   if (action === "run") {
     if (parsed.positionals.length > 1) throw new HerdError("task run takes no arguments");
@@ -1616,7 +1677,16 @@ async function cmdTask(argv: string[]): Promise<void> {
       throw new HerdError("--max-parallel needs a positive integer");
     }
     const stopAfter = numberFlag(parsed.flags, "stop-after", 0);
-    if (engineFromEnv().engine === "v2") await runPlanV2();
+    if (engine === "v2") {
+      const v2Summary = await runPlanV2(plan, loaded.path, {
+        dryRun: Boolean(parsed.flags["dry-run"]),
+      });
+      if (parsed.flags.json) console.log(JSON.stringify(v2Summary, null, 2));
+      else console.log(summaryText(v2Summary));
+      if (v2Summary.error) console.error(`error: ${v2Summary.error}`);
+      process.exitCode = v2Summary.exitCode;
+      return;
+    }
     const summary: RunSummary = await runPlan(plan, {
       planFile: loaded.path,
       root,
@@ -2042,6 +2112,167 @@ function cmdDoctor(argv: string[]): void {
   }
 }
 
+async function cmdUp(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    foreground: { type: "bool" },
+    detach: { type: "bool" },
+    socket: { type: "value" },
+    db: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(UP_HELP);
+    return;
+  }
+  if (parsed.positionals.length > 0) throw new HerdError("up takes no arguments");
+  if (parsed.flags.foreground && parsed.flags.detach) {
+    throw new HerdError("--foreground and --detach are mutually exclusive");
+  }
+  const socketFlag = stringFlag(parsed.flags, "socket");
+  const dbFlag = stringFlag(parsed.flags, "db");
+  const socketPath = socketFlag ? resolve(socketFlag) : daemonSocketPath();
+  const dbPath = dbFlag ? resolve(dbFlag) : daemonDbPath();
+  const json = Boolean(parsed.flags.json);
+
+  if (parsed.flags.foreground) {
+    const existing = await daemonPing(socketPath, 500);
+    if (existing !== null) {
+      printUp(json, true, socketPath, dbPath, existing.pid);
+      return;
+    }
+    const daemon = await startForegroundDaemon({
+      socketPath,
+      dbPath,
+      lockPath: `${socketPath}.lock`,
+      version: VERSION,
+    });
+    printUp(json, false, socketPath, dbPath, daemon.pid);
+    const stop = (signal: string): void => {
+      console.error(`herdctl daemon: ${signal}, draining`);
+      void daemon.stop();
+    };
+    process.once("SIGTERM", () => stop("SIGTERM"));
+    process.once("SIGINT", () => stop("SIGINT"));
+    await daemon.waitStopped();
+    return;
+  }
+
+  const existing = await daemonPing(socketPath, 500);
+  if (existing !== null) {
+    printUp(json, true, socketPath, dbPath, existing.pid);
+    return;
+  }
+  const args = ["up", "--foreground"];
+  if (socketFlag) args.push("--socket", socketPath);
+  if (dbFlag) args.push("--db", dbPath);
+  const childEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) childEnv[key] = value;
+  }
+  if (socketFlag) childEnv.HERD_SOCKET = socketPath;
+  if (dbFlag) childEnv.HERD_DB = dbPath;
+  const child = Bun.spawn(cliInvocation(args), {
+    cwd: process.cwd(),
+    env: childEnv,
+    stdio: ["ignore", "ignore", "ignore"],
+    detached: true,
+  });
+  child.unref();
+  if (!(await waitForDaemon(socketPath, 5000))) {
+    try {
+      child.kill();
+    } catch {
+      // already exited
+    }
+    throw new HerdError(
+      `daemon did not become ready at ${socketPath} within 5s; run \`herdctl up --foreground\` to see the error`,
+      3,
+    );
+  }
+  const ping = await daemonPing(socketPath, 1000);
+  printUp(json, false, socketPath, dbPath, ping?.pid ?? child.pid);
+}
+
+function printUp(json: boolean, already: boolean, socketPath: string, dbPath: string, pid: number): void {
+  if (json) {
+    console.log(JSON.stringify({ running: true, already, socket: socketPath, db: dbPath, pid }));
+    return;
+  }
+  console.log(`herdctl daemon ${already ? "already running" : "listening"}`);
+  console.log(`  socket ${socketPath}`);
+  console.log(`  db     ${dbPath}`);
+  console.log(`  pid    ${pid}`);
+}
+
+async function cmdDown(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    socket: { type: "value" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(DOWN_HELP);
+    return;
+  }
+  if (parsed.positionals.length > 0) throw new HerdError("down takes no arguments");
+  const socketFlag = stringFlag(parsed.flags, "socket");
+  const socketPath = socketFlag ? resolve(socketFlag) : daemonSocketPath();
+  const json = Boolean(parsed.flags.json);
+  const ping = await daemonPing(socketPath, 500);
+  if (ping === null) {
+    if (json) console.log(JSON.stringify({ running: false, stopped: false, socket: socketPath }));
+    else console.log(`herdctl daemon is not running (${socketPath})`);
+    return;
+  }
+  try {
+    await callOnce(socketPath, "daemon.shutdown");
+  } catch {
+    // The daemon may close the socket before replying; the wait below decides.
+  }
+  let stopped = await waitForDaemonStop(socketPath, 3000);
+  if (!stopped) {
+    try {
+      process.kill(ping.pid, "SIGTERM");
+    } catch {
+      // already gone
+    }
+    stopped = await waitForDaemonStop(socketPath, 2000);
+  }
+  if (!stopped) throw new HerdError(`daemon at ${socketPath} did not stop`, 3);
+  if (json) console.log(JSON.stringify({ running: false, stopped: true, socket: socketPath }));
+  else console.log(`herdctl daemon stopped (${socketPath})`);
+}
+
+async function cmdRun(argv: string[]): Promise<void> {
+  const parsed = parseArgs(argv, {
+    file: { type: "value", alias: "f" },
+    "dry-run": { type: "bool" },
+    json: { type: "bool" },
+    help: { type: "bool", alias: "h" },
+  });
+  if (parsed.flags.help) {
+    console.log(RUN_HELP);
+    return;
+  }
+  if (parsed.positionals.length > 0) throw new HerdError("run takes no arguments");
+  if (engineFromEnv().engine !== "v2") {
+    throw new HerdError(
+      "herdctl run is the v2 embedded host; use `herdctl task run` for v1 or set HERD_ENGINE=v2",
+    );
+  }
+  const path = resolvePlanPath(stringFlag(parsed.flags, "file"));
+  const loaded = loadPlan(path);
+  const plan = requirePlan(loaded);
+  const summary = await runPlanV2(plan, loaded.path, {
+    dryRun: Boolean(parsed.flags["dry-run"]),
+  });
+  if (parsed.flags.json) console.log(JSON.stringify(summary, null, 2));
+  else console.log(summaryText(summary));
+  if (summary.error) console.error(`error: ${summary.error}`);
+  process.exitCode = summary.exitCode;
+}
+
 async function main(argv: string[]): Promise<void> {
   const command = argv[0];
   const rest = argv.slice(1);
@@ -2101,6 +2332,15 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "instructions":
       cmdInstructions(rest);
+      return;
+    case "up":
+      await cmdUp(rest);
+      return;
+    case "down":
+      await cmdDown(rest);
+      return;
+    case "run":
+      await cmdRun(rest);
       return;
     case "plan":
       cmdPlan(rest);

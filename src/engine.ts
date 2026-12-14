@@ -3,7 +3,8 @@
  *
  * HERD_ENGINE selects which execution core `herdctl task run` uses:
  *   v1 (default) - the existing runner and JSON state store, unchanged.
- *   v2           - experimental; only the flag wiring exists so far.
+ *   v2           - experimental daemon/JSON-RPC host with read-only task
+ *                  projections; scheduling and agents land in later WPs.
  *
  * Unknown values fall back to v1 and are reported by `doctor --compare`
  * instead of changing any existing command's behavior.
@@ -46,7 +47,7 @@ const READINESS: Record<Engine, EngineReadiness> = {
   v2: {
     status: "experimental",
     implemented: false,
-    detail: "flag wiring only; task run reports the stub and exits",
+    detail: "daemon, JSON-RPC and read commands (WP-3); scheduler, agents and checks are not included",
   },
 };
 

@@ -203,7 +203,14 @@ relying on someone remembering to run `reap`.
 | `instructions` | Read-only fresh-session bootstrap: principles, preferences, key commands. |
 | `plan` | Validate a task plan or print its dependency graph. |
 | `task` | Plan readiness plus `run`, `verify`, `report`, `mark`, `logs`, `status`. |
+| `up`, `down` | Start/stop the experimental v2 daemon (Unix-socket JSON-RPC). |
+| `run` | Experimental v2 embedded host for one plan; no socket. |
 | `doctor` | Check tmux/omp/bun, count live agents and idle sessions, and point at `reap`. |
+
+`HERD_ENGINE=v2` makes `task list`, `status`, `show`, `next` and `logs` read
+task projections from the daemon started by `herdctl up`. v1 remains the
+default and its output is unchanged. WP-3 has no scheduler, agents or checks
+yet; see `docs/ORCHESTRATION-V2-DAEMON.md`.
 
 ### Task plans
 

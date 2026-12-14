@@ -1,0 +1,739 @@
+/**
+ * Request handlers shared by the daemon and the embedded foreground host.
+ *
+ * WP-3 serves the event store and read commands. Scheduling, leases, agent
+ * transports and check execution are deliberately absent; those handlers land
+ * with WP-4/5/6 and must not be faked here.
+ */
+import {
+  ACTOR_KINDS,
+  canonicalJson,
+  canTransition,
+  isTerminalState,
+  nodeToJson,
+  taskIdFor,
+  validatePlan,
+  CoreError,
+  type EventActor,
+  type Plan,
+  type PlanNode,
+  type TaskEvent,
+  type TaskProjection,
+  type TaskState,
+} from "../../core/src/index";
+import {
+  StoreError,
+  sha256,
+  type EventStore,
+  type LegacyNodeRow,
+} from "../../store/src/index";
+import {
+  DAEMON_API_VERSION,
+  RPC_ERROR_CODES,
+  RpcFailure,
+} from "./protocol";
+
+export const DAEMON_NAME = "herdcored";
+
+export interface RegisteredPlan {
+  planId: string;
+  hash: string;
+  project: string;
+  path: string | null;
+  registeredAt: string;
+  nodes: PlanNode[];
+}
+
+export interface LegacyCheckView {
+  name: string | null;
+  run: string;
+  exitCode: number;
+  startedAt: string;
+  durationMs: number;
+  log: string | null;
+}
+
+export interface LegacyTaskView {
+  status: string;
+  attempts: number;
+  startedAt: string | null;
+  endedAt: string | null;
+  evidenceDir: string | null;
+  lastError: string | null;
+  worktree: string | null;
+  branch: string | null;
+  commit: string | null;
+  session: string | null;
+  checks: LegacyCheckView[];
+}
+
+export interface TaskView {
+  schema: "herd.v2.task";
+  taskId: string;
+  project: string;
+  nodeId: string;
+  state: TaskState;
+  attempt: number;
+  leaseEpoch: number;
+  seq: number;
+  version: number;
+  specHash: string;
+  priority: number;
+  workerId: string | null;
+  evidence: TaskProjection["evidence"];
+  approval: TaskProjection["approval"];
+  failure: TaskProjection["failure"];
+  updatedAt: string;
+  /** Present only when a v1 import recorded a task with the same id. */
+  legacy?: LegacyTaskView;
+}
+
+export interface DaemonCoreOptions {
+  store: EventStore;
+  dbPath: string;
+  socketPath: string | null;
+  lockPath: string | null;
+  version: string;
+  pid: number;
+  startedAt: string;
+  now?: () => string;
+  /** Called after a successful `daemon.shutdown` response is queued. */
+  onShutdown?: () => void;
+}
+
+export interface HandlerContext {
+  connectionId: string;
+}
+
+export type Handler = (params: unknown, ctx: HandlerContext) => unknown | Promise<unknown>;
+
+export interface DaemonStatus {
+  name: string;
+  version: string;
+  apiVersion: number;
+  pid: number;
+  startedAt: string;
+  uptimeMs: number;
+  socket: string | null;
+  dbPath: string;
+  lock: { path: string; pid: number } | null;
+  tasks: { total: number; byState: Record<string, number> };
+  agents: unknown[];
+  queue: { pending: number; running: number; terminal: number };
+  budgets: { wallMs: number; costUsd: number; tokens: number };
+  store: {
+    schemaVersion: number;
+    events: number;
+    tasks: number;
+    bytes: number;
+    headOffset: number;
+    headHash: string;
+  };
+}
+
+function readRecord(value: unknown, label: string): Record<string, unknown> {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  throw new RpcFailure(RPC_ERROR_CODES.invalidParams, `${label} must be an object`);
+}
+
+function readStringField(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+  optional = false,
+): string | undefined {
+  const value = record[key];
+  if (value === undefined || value === null) {
+    if (optional) return undefined;
+    throw new RpcFailure(RPC_ERROR_CODES.invalidParams, `${label}.${key} is required`);
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      `${label}.${key} must be a non-empty string`,
+    );
+  }
+  return value;
+}
+
+function readIntField(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+  fallback?: number,
+): number {
+  const value = record[key];
+  if (value === undefined || value === null) {
+    if (fallback !== undefined) return fallback;
+    throw new RpcFailure(RPC_ERROR_CODES.invalidParams, `${label}.${key} is required`);
+  }
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new RpcFailure(RPC_ERROR_CODES.invalidParams, `${label}.${key} must be an integer`);
+  }
+  return value;
+}
+
+function readActor(record: Record<string, unknown>, label: string, fallback: EventActor): EventActor {
+  const raw = record.actor;
+  if (raw === undefined) return fallback;
+  const actor = readRecord(raw, `${label}.actor`);
+  const kind = readStringField(actor, "kind", `${label}.actor`);
+  if (kind === undefined || !(ACTOR_KINDS as readonly string[]).includes(kind)) {
+    throw new RpcFailure(
+      RPC_ERROR_CODES.invalidParams,
+      `${label}.actor.kind must be one of ${ACTOR_KINDS.join(", ")}`,
+    );
+  }
+  const id = readStringField(actor, "id", `${label}.actor`);
+  if (id === undefined) {
+    throw new RpcFailure(RPC_ERROR_CODES.invalidParams, `${label}.actor.id is required`);
+  }
+  return { kind: kind as EventActor["kind"], id };
+}
+
+function planHash(plan: Plan): string {
+  return sha256(
+    canonicalJson({
+      version: plan.version,
+      project: plan.project,
+      nodes: plan.nodes.map((node) => nodeToJson(node)),
+    }),
+  );
+}
+
+function nodeSpecHash(node: PlanNode): string {
+  return sha256(canonicalJson(nodeToJson(node)));
+}
+
+function parseLegacyChecks(raw: string): LegacyCheckView[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const checks: LegacyCheckView[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const run = typeof record.run === "string" ? record.run : null;
+    const exitCode = typeof record.exitCode === "number" ? record.exitCode : null;
+    if (run === null || exitCode === null) continue;
+    checks.push({
+      name: typeof record.name === "string" ? record.name : null,
+      run,
+      exitCode,
+      startedAt: typeof record.startedAt === "string" ? record.startedAt : "",
+      durationMs: typeof record.durationMs === "number" ? record.durationMs : 0,
+      log: typeof record.log === "string" ? record.log : null,
+    });
+  }
+  return checks;
+}
+
+function legacyView(row: LegacyNodeRow): LegacyTaskView {
+  return {
+    status: row.status,
+    attempts: row.attempts,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    evidenceDir: row.evidence_dir,
+    lastError: row.last_error,
+    worktree: row.worktree,
+    branch: row.branch,
+    commit: row.commit_sha,
+    session: row.session,
+    checks: parseLegacyChecks(row.checks),
+  };
+}
+
+export class DaemonCore {
+  private readonly handlers = new Map<string, Handler>();
+  private readonly plans = new Map<string, RegisteredPlan>();
+  private readonly now: () => string;
+
+  constructor(private readonly options: DaemonCoreOptions) {
+    this.now = options.now ?? (() => new Date().toISOString());
+    this.registerMethods();
+  }
+
+  get store(): EventStore {
+    return this.options.store;
+  }
+
+  methodNames(): string[] {
+    return [...this.handlers.keys()].sort();
+  }
+
+  async call(method: string, params: unknown, ctx: HandlerContext = { connectionId: "embedded" }): Promise<unknown> {
+    const handler = this.handlers.get(method);
+    if (handler === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.methodNotFound, `unknown method "${method}"`);
+    }
+    try {
+      return await handler(params ?? {}, ctx);
+    } catch (error) {
+      throw this.mapError(error);
+    }
+  }
+
+  private mapError(error: unknown): RpcFailure {
+    if (error instanceof RpcFailure) return error;
+    if (error instanceof CoreError) {
+      const code =
+        error.code === "illegal_transition" || error.code === "terminal_state"
+          ? RPC_ERROR_CODES.invalidState
+          : RPC_ERROR_CODES.domain;
+      return new RpcFailure(code, error.message, { code: error.code });
+    }
+    if (error instanceof StoreError) {
+      return new RpcFailure(RPC_ERROR_CODES.domain, error.message, { code: error.code });
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return new RpcFailure(RPC_ERROR_CODES.internalError, message);
+  }
+
+  private registerMethods(): void {
+    this.handlers.set("daemon.ping", () => this.ping());
+    this.handlers.set("daemon.status", () => this.status());
+    this.handlers.set("daemon.shutdown", () => this.shutdown());
+    this.handlers.set("plan.register", (params) => this.registerPlan(params));
+    this.handlers.set("plan.validate", (params) => this.validatePlanParams(params));
+    this.handlers.set("task.list", (params) => this.listTasks(params));
+    this.handlers.set("task.get", (params) => this.getTask(params));
+    this.handlers.set("task.submit", (params) => this.submitTask(params));
+    this.handlers.set("task.cancel", (params) => this.cancelTask(params));
+    this.handlers.set("task.retry", (params) => this.retryTask(params));
+    this.handlers.set("event.replay", (params) => this.replayEvents(params));
+    this.handlers.set("doctor.run", () => this.doctor());
+    this.handlers.set("stats.query", () => this.stats());
+  }
+
+  private ping(): unknown {
+    return {
+      name: DAEMON_NAME,
+      version: this.options.version,
+      apiVersion: DAEMON_API_VERSION,
+      pid: this.options.pid,
+      startedAt: this.options.startedAt,
+      socket: this.options.socketPath,
+      db: this.options.dbPath,
+      lock:
+        this.options.lockPath === null
+          ? null
+          : { path: this.options.lockPath, pid: this.options.pid },
+    };
+  }
+
+  private status(): DaemonStatus {
+    const entries = this.options.store.listProjectionEntries();
+    const byState: Record<string, number> = {};
+    let pending = 0;
+    let running = 0;
+    let terminal = 0;
+    for (const entry of entries) {
+      const state = entry.projection.state;
+      byState[state] = (byState[state] ?? 0) + 1;
+      if (state === "running" || state === "awaiting_input" || state === "verifying" || state === "awaiting_approval") {
+        running += 1;
+      } else if (isTerminalState(state)) {
+        terminal += 1;
+      } else {
+        pending += 1;
+      }
+    }
+    const storeStats = this.options.store.stats();
+    return {
+      name: DAEMON_NAME,
+      version: this.options.version,
+      apiVersion: DAEMON_API_VERSION,
+      pid: this.options.pid,
+      startedAt: this.options.startedAt,
+      uptimeMs: Math.max(0, Date.parse(this.now()) - Date.parse(this.options.startedAt)),
+      socket: this.options.socketPath,
+      dbPath: this.options.dbPath,
+      lock:
+        this.options.lockPath === null
+          ? null
+          : { path: this.options.lockPath, pid: this.options.pid },
+      tasks: { total: entries.length, byState },
+      agents: [],
+      queue: { pending, running, terminal },
+      budgets: { wallMs: 0, costUsd: 0, tokens: 0 },
+      store: {
+        schemaVersion: storeStats.schemaVersion,
+        events: storeStats.events,
+        tasks: storeStats.tasks,
+        bytes: storeStats.bytes,
+        headOffset: storeStats.headOffset,
+        headHash: storeStats.headHash,
+      },
+    };
+  }
+
+  private shutdown(): unknown {
+    if (this.options.onShutdown === undefined) {
+      return { stopping: false, embedded: true };
+    }
+    this.options.onShutdown();
+    return { stopping: true, embedded: false };
+  }
+
+  private validatePlanParams(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const planRaw = record.plan;
+    if (planRaw === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.plan is required");
+    }
+    const validation = validatePlan(planRaw);
+    if (validation.errors.length > 0 || validation.plan === null) {
+      return { ok: false, errors: validation.errors, warnings: validation.warnings };
+    }
+    return {
+      ok: true,
+      project: validation.plan.project,
+      nodes: validation.plan.nodes.map((node) => node.id),
+      warnings: validation.warnings,
+    };
+  }
+
+  private registerPlan(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const planRaw = record.plan;
+    if (planRaw === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.plan is required");
+    }
+    const validation = validatePlan(planRaw);
+    if (validation.plan === null || validation.errors.length > 0) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        `plan is invalid: ${validation.errors.map((issue) => issue.message).join("; ")}`,
+        { errors: validation.errors },
+      );
+    }
+    const plan = validation.plan;
+    const planId = planHash(plan);
+    const registered: RegisteredPlan = {
+      planId,
+      hash: planId,
+      project: plan.project,
+      path: readStringField(record, "path", "params", true) ?? null,
+      registeredAt: this.now(),
+      nodes: plan.nodes,
+    };
+    this.plans.set(plan.project, registered);
+    return {
+      planId,
+      hash: planId,
+      project: plan.project,
+      nodes: plan.nodes.map((node) => node.id),
+      registeredAt: registered.registeredAt,
+      warnings: validation.warnings,
+    };
+  }
+
+  private taskView(projection: TaskProjection, updatedAt: string, legacy: LegacyNodeRow | null): TaskView {
+    const view: TaskView = {
+      schema: "herd.v2.task",
+      taskId: projection.taskId,
+      project: projection.project,
+      nodeId: projection.nodeId,
+      state: projection.state,
+      attempt: projection.attempt,
+      leaseEpoch: projection.leaseEpoch,
+      seq: projection.seq,
+      version: projection.version,
+      specHash: projection.specHash,
+      priority: projection.priority,
+      workerId: projection.workerId,
+      evidence: projection.evidence,
+      approval: projection.approval,
+      failure: projection.failure,
+      updatedAt,
+    };
+    if (legacy !== null) view.legacy = legacyView(legacy);
+    return view;
+  }
+
+  private listTasks(params: unknown): TaskView[] {
+    const record = readRecord(params, "params");
+    const project = readStringField(record, "project", "params", true);
+    const entries = this.options.store.listProjectionEntries();
+    const legacy = new Map<string, LegacyNodeRow>();
+    const projects =
+      project === undefined
+        ? new Set(entries.map((entry) => entry.projection.project))
+        : new Set([project]);
+    for (const name of projects) {
+      for (const row of this.options.store.listLegacyNodes(name)) {
+        legacy.set(row.task_id, row);
+      }
+    }
+    return entries
+      .filter((entry) => project === undefined || entry.projection.project === project)
+      .map((entry) => this.taskView(entry.projection, entry.updatedAt, legacy.get(entry.projection.taskId) ?? null));
+  }
+
+  private getTask(params: unknown): TaskView {
+    const record = readRecord(params, "params");
+    const taskId = readStringField(record, "taskId", "params");
+    if (taskId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
+    }
+    const entry = this.options.store.getProjectionEntry(taskId);
+    if (entry === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown task "${taskId}"`, { taskId });
+    }
+    const legacy = this.options.store
+      .listLegacyNodes(entry.projection.project)
+      .find((row) => row.task_id === taskId) ?? null;
+    return this.taskView(entry.projection, entry.updatedAt, legacy);
+  }
+
+  private submitTask(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const actor = readActor(record, "params", { kind: "human", id: "daemon" });
+    const planId = readStringField(record, "planId", "params", true);
+    const nodeIdParam = readStringField(record, "nodeId", "params", true);
+    const projectParam = readStringField(record, "project", "params", true);
+
+    let plan: RegisteredPlan | null = null;
+    if (planId !== undefined) {
+      plan = [...this.plans.values()].find((candidate) => candidate.planId === planId) ?? null;
+      if (plan === null) {
+        throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown plan "${planId}"`, { planId });
+      }
+    } else if (projectParam !== undefined) {
+      plan = this.plans.get(projectParam) ?? null;
+    }
+
+    const node =
+      plan === null || nodeIdParam === undefined
+        ? null
+        : plan.nodes.find((candidate) => candidate.id === nodeIdParam) ?? null;
+    if (nodeIdParam !== undefined && plan !== null && node === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown node "${nodeIdParam}"`, {
+        project: plan.project,
+      });
+    }
+
+    if (plan !== null && projectParam !== undefined && projectParam !== plan.project) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        `params.project "${projectParam}" does not match registered plan "${plan.project}"`,
+      );
+    }
+    const project = projectParam ?? plan?.project;
+    const nodeId = nodeIdParam ?? node?.id;
+    if (project === undefined || nodeId === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "task.submit needs a registered planId or project + nodeId",
+      );
+    }
+    const taskId = taskIdFor(project, nodeId);
+    const specHash =
+      readStringField(record, "specHash", "params", true) ??
+      (node === null ? undefined : nodeSpecHash(node));
+    if (specHash === undefined) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidParams,
+        "task.submit needs specHash when the plan is not registered in this daemon",
+      );
+    }
+    const priority = readIntField(record, "priority", "params", 0);
+
+    const submitKey = this.idempotencyKey(record, `submit:${taskId}`);
+    const existing = this.options.store.getProjection(taskId);
+    if (existing !== null) {
+      if (existing.state === "proposed") {
+        this.options.store.appendEvent({
+          type: "task.admitted",
+          project,
+          taskId,
+          actor,
+          idempotencyKey: `${submitKey}:admitted`,
+          payload: {},
+        });
+      }
+      const updated = this.options.store.getProjection(taskId);
+      return {
+        taskId,
+        state: updated?.state ?? existing.state,
+        attempt: updated?.attempt ?? existing.attempt,
+        duplicate: true,
+      };
+    }
+
+    this.options.store.appendEvent({
+      type: "task.created",
+      project,
+      taskId,
+      actor,
+      idempotencyKey: `${submitKey}:created`,
+      payload: { nodeId, specHash, priority },
+    });
+    this.options.store.appendEvent({
+      type: "task.admitted",
+      project,
+      taskId,
+      actor,
+      idempotencyKey: `${submitKey}:admitted`,
+      payload: {},
+    });
+    const projection = this.options.store.getProjection(taskId);
+    return {
+      taskId,
+      state: projection?.state ?? "queued",
+      attempt: projection?.attempt ?? 0,
+      duplicate: false,
+    };
+  }
+
+  private idempotencyKey(record: Record<string, unknown>, fallback: string): string {
+    const explicit = readStringField(record, "idempotencyKey", "params", true);
+    return explicit ?? fallback;
+  }
+
+  private requireProjection(taskId: string): TaskProjection {
+    const projection = this.options.store.getProjection(taskId);
+    if (projection === null) {
+      throw new RpcFailure(RPC_ERROR_CODES.notFound, `unknown task "${taskId}"`, { taskId });
+    }
+    return projection;
+  }
+
+  private cancelTask(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const taskId = readStringField(record, "taskId", "params");
+    if (taskId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
+    }
+    const actor = readActor(record, "params", { kind: "human", id: "daemon" });
+    const reason = readStringField(record, "reason", "params", true) ?? "canceled by client";
+    const projection = this.requireProjection(taskId);
+    if (projection.state === "canceled") {
+      return { taskId, state: projection.state, duplicate: true };
+    }
+    if (!isTerminalState(projection.state) && !canTransition(projection.state, "canceled")) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidState,
+        `task ${taskId} is ${projection.state} and cannot be canceled`,
+        { state: projection.state },
+      );
+    }
+    if (isTerminalState(projection.state)) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidState,
+        `task ${taskId} is already ${projection.state}`,
+        { state: projection.state },
+      );
+    }
+    this.store.appendEvent({
+      type: "task.canceled",
+      project: projection.project,
+      taskId,
+      attempt: projection.attempt,
+      leaseEpoch: projection.leaseEpoch,
+      actor,
+      reason,
+      idempotencyKey: this.idempotencyKey(record, `cancel:${taskId}:${projection.attempt}`),
+      payload: { reason },
+    });
+    return { taskId, state: this.store.getProjection(taskId)?.state ?? "canceled", duplicate: false };
+  }
+
+  private retryTask(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const taskId = readStringField(record, "taskId", "params");
+    if (taskId === undefined) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
+    }
+    const actor = readActor(record, "params", { kind: "human", id: "daemon" });
+    const reason = readStringField(record, "reason", "params", true) ?? "retry requested";
+    const projection = this.requireProjection(taskId);
+    const last = this.store.lastEventOf(taskId);
+    if (
+      projection.state === "queued" &&
+      last?.type === "task.reopened" &&
+      last.attempt === projection.attempt
+    ) {
+      return { taskId, state: projection.state, attempt: projection.attempt, duplicate: true };
+    }
+    if (!isTerminalState(projection.state)) {
+      throw new RpcFailure(
+        RPC_ERROR_CODES.invalidState,
+        `task ${taskId} is ${projection.state}; only terminal tasks can be retried`,
+        { state: projection.state },
+      );
+    }
+    const attempt = projection.attempt + 1;
+    this.store.appendEvent({
+      type: "task.reopened",
+      project: projection.project,
+      taskId,
+      attempt,
+      leaseEpoch: projection.leaseEpoch,
+      actor,
+      reason,
+      idempotencyKey: this.idempotencyKey(record, `retry:${taskId}:${attempt}`),
+      payload: { reason },
+    });
+    return { taskId, state: "queued", attempt, duplicate: false };
+  }
+
+  private replayEvents(params: unknown): unknown {
+    const record = readRecord(params, "params");
+    const afterOffset = readIntField(record, "afterOffset", "params", 0);
+    if (afterOffset < 0) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.afterOffset must be >= 0");
+    }
+    const limit = readIntField(record, "limit", "params", 1000);
+    if (limit < 0 || limit > 10000) {
+      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.limit must be between 0 and 10000");
+    }
+    const taskId = readStringField(record, "taskId", "params", true);
+    const project = readStringField(record, "project", "params", true);
+    const events: TaskEvent[] = this.store.readEvents({
+      afterOffset,
+      limit,
+      ...(taskId === undefined ? {} : { taskId }),
+      ...(project === undefined ? {} : { project }),
+    });
+    return { from: afterOffset, count: events.length, events };
+  }
+
+  private doctor(): unknown {
+    const chain = this.options.store.verifyChain();
+    const projection = this.options.store.verifyProjection();
+    const stats = this.options.store.stats();
+    return {
+      ok: chain.ok && projection.length === 0,
+      checks: [
+        { name: "chain", ok: chain.ok, eventCount: chain.eventCount, diagnosis: chain.diagnosis },
+        { name: "projection", ok: projection.length === 0, diagnosis: projection },
+      ],
+      stats,
+    };
+  }
+
+  private stats(): unknown {
+    const stats = this.options.store.stats();
+    const attempts = this.options.store
+      .listProjectionEntries()
+      .reduce((total, entry) => total + entry.projection.attempt, 0);
+    return {
+      events: stats.events,
+      tasks: stats.tasks,
+      attempts,
+      cost: 0,
+      tokens: 0,
+      wallMs: Math.max(0, Date.parse(this.now()) - Date.parse(this.options.startedAt)),
+      budgetsEnforced: false,
+    };
+  }
+}
+

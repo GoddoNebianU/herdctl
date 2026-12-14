@@ -151,16 +151,17 @@ describe("task run engine selection", () => {
     });
   });
 
-  test("v2 refuses to run and names itself experimental", () => {
+  test("v2 registers the plan and reports the missing scheduler", () => {
     withPlan((dir, file, stateRoot) => {
-      const result = spawnCli(["task", "run", "--file", file, "--dry-run"], dir, {
+      const result = spawnCli(["task", "run", "--file", file], dir, {
         HERD_STATE_DIR: stateRoot,
         HERD_ENGINE: "v2",
       });
-      expect(result.code).toBe(1);
-      expect(result.stdout).toBe("");
-      expect(result.stderr).toContain("HERD_ENGINE=v2 is experimental");
-      expect(existsSync(stateRoot)).toBe(false);
+      expect(result.code).toBe(3);
+      expect(result.stdout).toContain('plan "engine test": 0 node(s) processed');
+      expect(result.stdout).toContain(join(stateRoot, "events.db"));
+      expect(result.stderr).toContain("scheduler is not implemented yet (WP-5)");
+      expect(existsSync(join(stateRoot, "events.db"))).toBe(true);
     });
   });
 });
