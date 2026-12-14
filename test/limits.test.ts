@@ -203,6 +203,36 @@ describe("session contract drift", () => {
     });
   });
 
+  test("flags a bare preference key that does not exist", () => {
+    withTemp((dir) => {
+      const agents = join(dir, "AGENTS.md");
+      writeFileSync(agents, "Set orchestration.run.nope to 5.\n");
+      const findings = checkSessionContract({
+        agents,
+        preferencesPath: join(dir, "preferences.json"),
+      });
+      expect(findings).toHaveLength(1);
+      expect(findings[0]).toContain('preference "orchestration.run.nope" does not exist');
+    });
+  });
+
+  test("accepts bare known preference keys and file-like dotted names", () => {
+    withTemp((dir) => {
+      const agents = join(dir, "AGENTS.md");
+      writeFileSync(
+        agents,
+        [
+          "The settle key is orchestration.run.settleMinutes.",
+          "The language key is games.ui.defaultLanguage.",
+          "Read plan.json and manifest.json before running.",
+        ].join("\n"),
+      );
+      expect(
+        checkSessionContract({ agents, preferencesPath: join(dir, "preferences.json") }),
+      ).toEqual([]);
+    });
+  });
+
   test("accepts the pointer's change.policy preference as existing", () => {
     withTemp((dir) => {
       const agents = join(dir, "AGENTS.md");
@@ -287,6 +317,22 @@ describe("instructions CLI", () => {
       expect(lines.join("\n")).toContain("settle budget in minutes 10 contradicts");
       expect(lines.join("\n")).toContain('preference "games.nope" does not exist');
       expect(result.stderr).toBe("");
+    });
+  });
+
+  test("--check prints the paths it actually read in every finding", () => {
+    withTemp((dir) => {
+      const agents = join(dir, "custom-agents.md");
+      const skill = join(dir, "custom-skill.md");
+      writeFileSync(agents, "Run `herdctl prefs get games.nope`.\n");
+      writeFileSync(skill, "Limits: settle budget 10 minutes.\n");
+      const result = runCli(["instructions", "--check", "--agents", agents, "--skill", skill], dir);
+      expect(result.code).toBe(1);
+      const output = result.stdout.trim().split("\n");
+      expect(output).toHaveLength(2);
+      expect(output.join("\n")).toContain(agents);
+      expect(output.join("\n")).toContain(skill);
+      expect(output.join("\n")).not.toContain("skill/SKILL.md");
     });
   });
 

@@ -158,6 +158,8 @@ export function settingsInvariant(path = preferencesPath()): DoctorSettingsInvar
 const CHANGE_POLICY_POINTER = "herdctl prefs get change.policy";
 
 const PREFERENCE_REFERENCE = /\bherdctl\s+prefs\s+(?:get|set|unset)\s+([A-Za-z0-9][A-Za-z0-9._-]*)/g;
+/** A bare dotted key, e.g. a preference written without the prefs command. */
+const BARE_PREFERENCE = /(?<![A-Za-z0-9_.-])([a-z][a-z0-9]*(?:\.[A-Za-z0-9_-]+)+)/g;
 const MAX_TURNS = /\bmax[_-]?turns?\b\s*[:=]?\s*(\d+)/i;
 const MAX_MINUTES = /\bmax[_-]?minutes?\b\s*[:=]?\s*(\d+)/i;
 const PROSE_TURNS = /\b(\d+)\s*turns?\b/i;
@@ -230,14 +232,23 @@ function numberFindings(
   return findings;
 }
 
-function preferenceFindings(text: string, label: string, known: Set<string>): string[] {
+function preferenceFindings(
+  text: string,
+  label: string,
+  known: Set<string>,
+  namespaces: Set<string>,
+): string[] {
   const findings: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(PREFERENCE_REFERENCE)) {
-    const key = match[1]!;
-    if (known.has(key) || seen.has(key)) continue;
+  const unknown = (key: string): void => {
+    if (known.has(key) || seen.has(key)) return;
     seen.add(key);
     findings.push(`${label}: preference "${key}" does not exist; run herdctl prefs list`);
+  };
+  for (const match of text.matchAll(PREFERENCE_REFERENCE)) unknown(match[1]!);
+  for (const match of text.matchAll(BARE_PREFERENCE)) {
+    const key = match[1]!;
+    if (namespaces.has(key.slice(0, key.indexOf(".")))) unknown(key);
   }
   return findings;
 }
@@ -251,12 +262,13 @@ export function checkSessionContract(options: SessionContractOptions = {}): stri
   const preferences = listPreferences(options.preferencesPath ?? preferencesPath());
   const limits = limitsFromEntries(preferences.entries);
   const known = new Set(preferences.entries.map((entry) => entry.key));
+  const namespaces = new Set([...known].map((key) => key.slice(0, key.indexOf("."))));
   const findings: string[] = [];
   const documents: Array<[string, string]> = [];
   const agents = readContract(options.agents);
-  if (agents !== null) documents.push(["AGENTS.md", agents]);
+  if (agents !== null && options.agents) documents.push([options.agents, agents]);
   const skill = readContract(options.skill);
-  if (skill !== null) documents.push(["skill/SKILL.md", skill]);
+  if (skill !== null && options.skill) documents.push([options.skill, skill]);
 
   for (const [label, text] of documents) {
     if (/change[\s_-]?policy/i.test(text) && !text.includes(CHANGE_POLICY_POINTER)) {
@@ -265,7 +277,7 @@ export function checkSessionContract(options: SessionContractOptions = {}): stri
       );
     }
     findings.push(...numberFindings(text, label, limits));
-    findings.push(...preferenceFindings(text, label, known));
+    findings.push(...preferenceFindings(text, label, known, namespaces));
   }
   return findings;
 }
