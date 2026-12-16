@@ -113,7 +113,7 @@ Commands:
   ship [dir]              Add LICENSE/README/.gitignore, commit, publish to GitHub
   pages [dir]             Add and deploy the GitHub Pages workflow
   prefs [action]          Show or edit persisted preferences
-  instructions            Bootstrap a fresh orchestrator session
+  instructions            Print effective preferences/limits; drift-check with --check
 
 A task is addressed by node id (the plan's id) or by its task id.
 Exit codes: 0 success, 1 usage/validation, 2 node failed, 3 blocked, awaiting
@@ -348,9 +348,10 @@ Environment: HERDCTL_PREFERENCES_PATH overrides the path.`;
 const INSTRUCTIONS_HELP = `Usage: herdctl instructions [--json] [--path PATH]
        [--check [--agents PATH] [--skill PATH]]
 
-Print a compact bootstrap for a fresh orchestrator: delegation and evolution
-principles, current preferences, the effective execution limits, and the key
-herdctl commands. Read-only; no model calls and no mutations.
+Print the merged preferences and the effective execution limits block
+(settle budget, plan budget, supervisor rule, worktree template, check
+timeout). Read-only; no model calls and no mutations. \`--check\` is the drift
+gate for the session contract and shipped skill.
 
   --check       Compare the session contract with the effective limits and
                 exit 1 with one line per finding: a restated change policy

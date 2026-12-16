@@ -75,8 +75,8 @@ leaves the database unchanged. The baseline schema is frozen for tests.
 
 Event types cover the task lifecycle (`task.created` … `task.succeeded`),
 verification (`verification.completed`), approvals
-(`approval.requested|granted|rejected|used|expired`), write-scope enforcement
-(`scope.violation`), transport observation (`agent.transport`), and the merge
+(`approval.requested|granted|rejected|used|expired`), transport observation
+(`agent.transport`), and the merge
 queue (`integration.queued|prepared|conflict|checks|integrated|blocked|reverted|pushed`).
 
 ## Reducer and task states
@@ -137,9 +137,10 @@ the attempt worktree and speaks its newline JSON protocol. It sends one prompt
 and observes completion through `prompt_result` plus the `session_settled`
 frame; an early exit or protocol error without a settle fails the attempt.
 Budgets are hard stops: wall time, cost, tokens, turns and check time.
-Approval behavior is forwarded through omp's approval-mode/auto-approve flags;
-by default an unhandled permission request fails the attempt closed. Sessions,
-skills and context stay owned by omp.
+Approval behavior comes from omp's own approval settings; `--auto-approve` (or
+`HERD_AUTO_APPROVE=1`) forwards omp's auto-approve flag. By default an
+unhandled permission request fails the attempt closed. Sessions, skills and
+context stay owned by omp.
 
 ## Verification
 

@@ -229,7 +229,7 @@ proposed → queued → leased → running → verifying → succeeded
 | `wait` | Block until no task is unsettled (no daemon) |
 | `approve` | Human decision; prints a single-use token (daemon) |
 | `integrate` | Merge queue: enqueue, prepare, status, list, approve, apply, revert, push, resolve (daemon) |
-| `audit` | Security events: approvals and write-scope enforcement (no daemon) |
+| `audit` | Approval lifecycle events only, no write-scope enforcement (no daemon) |
 | `stats` | Event counts, append rate, database and log sizes, retention, drift (no daemon) |
 | `gc` | Remove expired terminal worktrees and evidence; prune git worktree metadata |
 | `doctor` | Host, daemon and store check; `--invariants` fails closed |
@@ -253,10 +253,10 @@ then the built-in default. Read the effective value from the `limits` block of
 | `scripted` | Deterministic no-agent executor for tests and dry runs |
 | `none` | Refuse with exit 3; report only |
 
-`--auto-approve` (or `HERD_AUTO_APPROVE=1`) passes omp's auto-approve flag;
-otherwise herdctl forwards the configured omp approval mode. Sessions, skills
-and context stay owned by omp. The default fails closed: an unhandled
-permission request fails the attempt.
+`--auto-approve` (or `HERD_AUTO_APPROVE=1`) forwards omp's auto-approve flag;
+omp's own approval settings apply otherwise. Sessions, skills and context stay
+owned by omp. The default fails closed: an unhandled permission request fails
+the attempt.
 
 ### Verifiers
 

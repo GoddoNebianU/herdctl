@@ -183,7 +183,7 @@ proposed → queued → leased → running → verifying → succeeded
 | `wait` | 阻塞到没有未结算任务（无需守护进程） |
 | `approve` | 人工决定；打印单一用途令牌（守护进程） |
 | `integrate` | 合并队列：enqueue、prepare、status、list、approve、apply、revert、push、resolve（守护进程） |
-| `audit` | 安全事件：审批与 write-scope 执行（无需守护进程） |
+| `audit` | 仅审批生命周期事件，不做 write-scope 执行（无需守护进程） |
 | `stats` | 事件计数、追加速率、库与日志大小、保留策略、偏差（无需守护进程） |
 | `gc` | 删除过期的终结 worktree 与证据；清理 git worktree 元数据 |
 | `doctor` | 主机、守护进程与存储检查；`--invariants` 失败即退出 2 |
@@ -202,7 +202,7 @@ proposed → queued → leased → running → verifying → succeeded
 | `scripted` | 确定性的无 agent 执行器，用于测试与 dry-run |
 | `none` | 拒绝并以 3 退出；只报告 |
 
-`--auto-approve`（或 `HERD_AUTO_APPROVE=1`）把自动批准标志传给 omp；否则 herdctl 传递配置的 omp 审批模式。Sessions、skills 与 context 归 omp 所有。默认失败关闭：未处理的权限请求让 attempt 失败。
+`--auto-approve`（或 `HERD_AUTO_APPROVE=1`）转发 omp 的自动批准标志；否则由 omp 自己的审批设置生效。Sessions、skills 与 context 归 omp 所有。默认失败关闭：未处理的权限请求让 attempt 失败。
 
 ### 校验者
 

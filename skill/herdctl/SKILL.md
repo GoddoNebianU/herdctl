@@ -136,9 +136,9 @@ and Bun, and it never adds `--auto-approve` on its own. Watch progress with
 completion.
 
 `--executor scripted` is the deterministic seam for tests; `--executor none`
-reports without running. `--auto-approve` opts into omp's auto-approve mode;
-otherwise the configured omp approval mode is passed through. The default fails
-closed on an unhandled permission request.
+reports without running. `--auto-approve` forwards omp's auto-approve flag;
+omp's own approval settings apply otherwise. The default fails closed on an
+unhandled permission request.
 
 ## Watch cheaply
 
