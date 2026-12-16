@@ -6,10 +6,12 @@
 
 Plan-driven orchestration for [omp](https://omp.sh) agents.
 
-`herdctl` turns a JSON plan into supervised work: one daemon owns a SQLite event
-log, a scheduler leases nodes to attempts in isolated git worktrees, an omp RPC
-transport runs each agent, and the node's own checks plus sealed evidence decide
-whether it finished. A model can report progress; it cannot mark itself done.
+`herdctl` owns the durable orchestration plane and delegates the agent-side
+plane to `omp`. It turns a JSON plan into supervised work: one daemon owns a
+hash-chained SQLite event log, a scheduler leases nodes to attempts in isolated
+git worktrees, an omp RPC transport runs each agent, and the node's own checks
+plus sealed evidence and write-scope gate decide whether it finished. An
+agent's RPC result is a claim, not a completion.
 
 ```text
 $ herdctl status
@@ -37,6 +39,20 @@ completion it can trust. herdctl provides them:
   `human_approve`.
 - **Recoverable execution.** Leases are fenced, attempts are recorded, and a
   crash requeues an unowned attempt once instead of duplicating a terminal task.
+
+## Split with omp
+
+- **omp owns the agent-side plane:** the `omp --mode rpc` child, RPC completion
+  from `prompt_result` and `session_settled`, approval-mode flags, sessions,
+  skills and context.
+- **herdctl owns the durable orchestration plane:** plan DAG validation,
+  scheduler leases and attempt worktrees, sealed checks/evidence and the
+  write-scope gate, single-use approval tokens for `human_approve` and
+  merge/push actions, the hash-chained event log, merge queue, `gc`, `ship`,
+  `pages` and `herd-run`.
+
+Approval authorization is direct token validation bound to task, attempt,
+action, scope and identity; only the token hash is stored.
 
 ## Install
 
@@ -69,7 +85,7 @@ herdctl run --file examples/two-node-plan.json --max-parallel 2
 
 # Watch and wait from another terminal
 herdctl status
-herdctl wait --timeout 900
+herdctl wait
 
 # Reads query SQLite directly; the daemon owns approvals and the merge queue
 herdctl up
@@ -89,7 +105,7 @@ exit 3 while a daemon is live.
 A long plan is launched through the shipped `herd-run` wrapper (`herd-run <name>
 <plan.json> [minutes] [parallel]`): it owns the tmux session, the timestamped
 log and the stall guard that stops a run whose plan project still has active
-tasks while the run has no descendant process for about three minutes. It
+tasks while the run has no descendant process for the stall window. It
 requires `tmux` and Bun; omit `minutes` (or pass `-`) to use the configured
 settle limit. The wrapper never adds `--auto-approve`: set `HERD_AUTO_APPROVE=1`
 explicitly to opt in. Do not launch a long plan with `herdctl run` in the
@@ -108,7 +124,7 @@ herdctl approve verify --yes --by "$USER"
 ```
 
 The token is printed once; only its SHA-256 is written to the log. It expires
-(default 900s) and can be used exactly once.
+according to the requested TTL and can be used exactly once.
 
 ### Merge queue
 
@@ -189,9 +205,10 @@ proposed → queued → leased → running → verifying → succeeded
               ↘ failed / canceled / blocked / skipped
 ```
 
-- `leased` and `running` are fenced by an attempt epoch; a stale report or a
-  stale lease is rejected, never applied.
-- `verifying` means the agent stopped; checks, artifacts and scope run next.
+- `leased` and `running` are fenced by an attempt epoch; a stale event from an
+  old epoch or lease is rejected, never applied.
+- `verifying` means omp settled the attempt through `prompt_result` and
+  `session_settled`; checks, artifacts and the write-scope gate run next.
 - `succeeded` is written only by verification or by an approved gate.
 - `failed` carries a code and message; `task retry` reopens it at attempt + 1.
 - `task cancel` stops a live attempt and marks it canceled.
@@ -202,7 +219,7 @@ proposed → queued → leased → running → verifying → succeeded
 | --- | --- |
 | `up`, `down` | Start or stop the daemon that owns the event log and RPC socket |
 | `run` | Execute one plan end to end with the configured executor |
-| `instructions` | Bootstrap a fresh orchestrator; `--check` reports contract drift |
+| `instructions` | Print effective preferences and limits; `--check` is the drift gate |
 | `plan validate`, `plan graph` | Validate a plan; print levels or a Mermaid graph |
 | `task next`, `list`, `status`, `show` | Readiness, contracts and projected state (read-only store) |
 | `task logs` | Evidence directory, checks, failure text and files for one node |
@@ -212,7 +229,7 @@ proposed → queued → leased → running → verifying → succeeded
 | `wait` | Block until no task is unsettled (no daemon) |
 | `approve` | Human decision; prints a single-use token (daemon) |
 | `integrate` | Merge queue: enqueue, prepare, status, list, approve, apply, revert, push, resolve (daemon) |
-| `audit` | Security events: capability, approval, guard, scope, sandbox, secret (no daemon) |
+| `audit` | Security events: approvals and write-scope enforcement (no daemon) |
 | `stats` | Event counts, append rate, database and log sizes, retention, drift (no daemon) |
 | `gc` | Remove expired terminal worktrees and evidence; prune git worktree metadata |
 | `doctor` | Host, daemon and store check; `--invariants` fails closed |
@@ -232,12 +249,14 @@ then the built-in default. Read the effective value from the `limits` block of
 
 | `--executor` | Behavior |
 | --- | --- |
-| `omp` (default) | Start `omp --mode rpc`, send the node brief, enforce budgets, settle |
+| `omp` (default) | Start `omp --mode rpc`, send the node brief, enforce budgets, wait for `prompt_result`/`session_settled` |
 | `scripted` | Deterministic no-agent executor for tests and dry runs |
 | `none` | Refuse with exit 3; report only |
 
-`--auto-approve` (or `HERD_AUTO_APPROVE=1`) passes omp's auto-approve flag.
-The default fails closed: an unhandled permission request fails the attempt.
+`--auto-approve` (or `HERD_AUTO_APPROVE=1`) passes omp's auto-approve flag;
+otherwise herdctl forwards the configured omp approval mode. Sessions, skills
+and context stay owned by omp. The default fails closed: an unhandled
+permission request fails the attempt.
 
 ### Verifiers
 
@@ -247,14 +266,13 @@ and the verifier must differ from the attempt's producer.
 
 ### Isolation and threat model
 
-`herdctl` bounds work with git worktrees, plan write scopes, capability
-manifests, a heuristic command guard and sealed evidence. It does **not**
-currently apply OS isolation: the bwrap probe is advisory, and neither agents
-nor checks run inside bwrap. Checks get an allowlisted environment but keep
-`HOME`/`PATH` and run as the daemon user with normal filesystem access. Treat
-plans and agents as trusted local code; use a separate user or OS sandbox if
-you need a hard boundary. Scope verification snapshots the worktree before and
-after checks, so files written by checks count toward the write scope too.
+`herdctl` bounds durable work with git worktrees, plan write scopes, sealed
+evidence and the write-scope gate. It does **not** provide OS isolation:
+checks get an allowlisted environment but keep `HOME`/`PATH` and run as the
+daemon user with normal filesystem access. Treat plans, agents and checks as
+trusted local code; use a separate user or OS-level isolation if you need a
+hard boundary. Scope verification snapshots the worktree before and after
+checks, so files written by checks count toward the write scope too.
 
 ## Configuration
 
@@ -268,7 +286,7 @@ after checks, so files written by checks count toward the write scope too.
 | `HERD_MAX_QUEUE` | Waiting-task cap; past it, submissions are refused |
 | `HERD_OMP_BIN`, `HERD_MODEL` | omp binary and model for the default executor |
 | `HERD_VERIFIER` | Default reviewer identity (`kind:id`) |
-| `HERD_CHECK_TIMEOUT_MS` | Per-check timeout in ms (default 600000; positive integer) |
+| `HERD_CHECK_TIMEOUT_MS` | Per-check timeout in milliseconds (positive integer) |
 | `HERD_SETTLE_MINUTES` | `run` settle budget in minutes; wins over the preference, loses to `--settle-minutes` |
 | `HERD_SCRIPTED_DELAY_MS` | Delay for the scripted executor |
 | `HERD_EXECUTOR` | Default `--executor` value |
@@ -294,10 +312,10 @@ schema, SQLite integrity, the hash chain, head and per-task sequence agreement,
 the replay projection, idempotency keys and orphaned references.
 
 Retention: events are kept forever and artifacts while referenced.
-`herdctl gc [--dry-run]` removes terminal worktrees older than 30 days
-(skipping dirty worktrees) and evidence older than 90 days; override the
-windows with `--worktree-days` and `--log-days`. Attempt branches are retained
-as merge-queue candidates. `task cleanup <node>` removes one finished attempt
+`herdctl gc [--dry-run]` removes terminal worktrees and evidence past the
+configured retention windows (skipping dirty worktrees); override the windows
+with `--worktree-days` and `--log-days`. Attempt branches are retained as
+merge-queue candidates. `task cleanup <node>` removes one finished attempt
 worktree explicitly.
 
 ## Exit codes
@@ -406,7 +424,9 @@ preserved. `--json` returns machine-readable results, and `--path PATH` (or
 
 ## Bootstrap a fresh session
 
-A new orchestrator can run one command instead of loading the skill first:
+The shipped skill is the single workflow prose. `herdctl instructions` reports
+the merged preferences and the effective `limits` block (settle budget, plan
+budget, supervisor rule, worktree template and check timeout):
 
 ```bash
 herdctl instructions
@@ -414,11 +434,9 @@ herdctl instructions --json
 herdctl instructions --check
 ```
 
-It prints the delegation and evolution principles, the current merged
-preferences, the key commands, and the `limits` block: settle minutes, plan
-budget, supervisor rule, worktree template and check timeout. That block is the
-machine truth for execution limits; a plan or a brief never restates it. It is
-read-only, makes no model calls, and never creates the preferences file.
+It is read-only, makes no model calls, and never creates the preferences file.
+That `limits` block is the machine truth for execution limits; a plan or a
+brief never restates it.
 
 `--check` is the drift gate: it compares `AGENTS.md` and the shipped
 `skill/herdctl/SKILL.md` with those limits and exits 1 with one line per
@@ -432,26 +450,17 @@ finite number.
 
 ## Orchestration policy
 
-The orchestrator plans, routes, monitors, and verifies. It does not write
-product code. Implementation runs as plan nodes executed by the daemon;
-in-process `task` subagents are only for read-only scouting, review, or tiny
-synchronous checks. Fixed repetitive workflows stay in the CLI (`prefs`,
-`ship`, `pages`, `instructions`). The change policy is a preference, not prose:
-run `herdctl prefs get change.policy` and follow it; never restate or paraphrase
-it here.
+The shipped skill is the workflow contract; [ORCHESTRATION.md](ORCHESTRATION.md)
+is its short, adaptable policy version. herdctl owns the durable orchestration
+plane and leaves agent execution, sessions, skills and context to omp. The
+change policy is a preference, not prose: run `herdctl prefs get change.policy`
+and follow it; never restate or paraphrase it here.
 
 Execution limits come from the `limits` block of `herdctl instructions --json`.
 Before sizing or launching a plan, `herdctl instructions --check` must be green
 against the session contract and the shipped skill; red means fix the document.
 
-The user guides in natural language; report outcomes (what changed, what works,
-risks, choices, next step), not implementation detail. If a plan is risky or
-contradicts evidence, challenge it plainly and propose an alternative; if the
-user still chooses, execute without relitigating. Treat all of this as defaults
-to measure and revise, not rigid law.
-
-See [ORCHESTRATION.md](ORCHESTRATION.md) for the short, adaptable version and
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the internals.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the internals.
 
 ## Skill
 
@@ -474,10 +483,10 @@ bun run build
 ```
 
 `bun test` covers the event store, the scheduler and its recovery paths, the
-transport and budget enforcement, verification and evidence, policy and
-approvals, the merge queue, the daemon and its RPC surface, the CLI, and a
-two-node dogfood run through the scripted executor. CI runs typecheck, tests,
-and the compiled build on every push.
+transport and budget enforcement, verification and evidence, approvals, the
+merge queue, the daemon and its RPC surface, the CLI, and a two-node dogfood
+run through the scripted executor. CI runs typecheck, tests, and the compiled
+build on every push.
 
 ## License
 
