@@ -3,8 +3,8 @@
  * transport: no agent runs. It waits, then returns the kind of result the
  * will produce, so the scheduler's state machine is exercised end to end.
  */
+import { sha256 } from "../../core/src/index";
 import type { AttemptContext, AttemptExecutor, AttemptLaunch, AttemptResult } from "./types";
-import { sha256 } from "../../store/src/index";
 
 export interface ScriptedExecutorOptions {
   name?: string;

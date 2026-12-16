@@ -13,7 +13,6 @@ import {
   type TaskEvent,
   type VerificationManifestInput,
 } from "./events";
-import { assertReportMatchesLease, type AgentReport } from "./report";
 import {
   assertReopen,
   assertTransition,
@@ -62,7 +61,6 @@ export interface TaskProjection {
   evidence: VerificationEvidence | null;
   approval: RecordedApproval | null;
   failure: RecordedFailure | null;
-  lastReport: AgentReport | null;
 }
 
 function copy(projection: TaskProjection): TaskProjection {
@@ -73,7 +71,6 @@ function applied(projection: TaskProjection, event: EventBase): TaskProjection {
   const next = copy(projection);
   next.seq = event.seq;
   next.version += 1;
-  next.lastReport = null;
   return next;
 }
 
@@ -117,7 +114,6 @@ const AUDIT_STATES: readonly TaskState[] = [
   "queued",
   "leased",
   "running",
-  "awaiting_input",
   "verifying",
   "awaiting_approval",
   "blocked",
@@ -143,7 +139,6 @@ function createProjection(event: CreatedEvent): TaskProjection {
     evidence: null,
     approval: null,
     failure: null,
-    lastReport: null,
   };
 }
 
@@ -226,31 +221,12 @@ export function applyTaskEvent(
       if (event.actor.kind === "agent") next.workerId = event.actor.id;
       return next;
     }
-    case "task.reported": {
-      const report = event.payload.report;
+    case "task.settled": {
+      requireState(current, ["running"], event);
       assertLiveLease(current, event);
-      assertReportMatchesLease(report, {
-        taskId: current.taskId,
-        attempt: current.attempt,
-        leaseEpoch: current.leaseEpoch,
-      });
-      let target: TaskState | null = null;
-      if (report.kind === "settled") target = "verifying";
-      else if (report.kind === "question" && report.payload.blocking) target = "awaiting_input";
-      if (target !== null) {
-        assertTransition(current.state, target, event.type);
-      } else {
-        requireState(current, ["running", "awaiting_input"], event);
-      }
+      assertTransition(current.state, "verifying", event.type);
       const next = applied(current, event);
-      if (target !== null) next.state = target;
-      next.lastReport = report;
-      return next;
-    }
-    case "task.input_answered": {
-      assertTransition(current.state, "running", event.type);
-      const next = applied(current, event);
-      next.state = "running";
+      next.state = "verifying";
       return next;
     }
     case "verification.completed": {
@@ -267,8 +243,8 @@ export function applyTaskEvent(
     }
     case "approval.granted": {
       if (event.payload.action !== "complete") {
-        // Push/deploy/secret/scope gates are audit records, not task
-        // transitions. Completion still uses the original approval gate.
+        // Push/merge authorizations are audit records, not task transitions.
+        // Completion still uses the original approval gate.
         requireState(current, AUDIT_STATES, event);
         return applied(current, event);
       }
@@ -385,13 +361,7 @@ export function applyTaskEvent(
     }
     case "approval.requested":
     case "approval.used":
-    case "approval.expired":
-    case "capability.granted":
-    case "capability.denied":
-    case "guard.blocked":
-    case "scope.violation":
-    case "sandbox.assessed":
-    case "secret.accessed": {
+    case "approval.expired": {
       // Security audit records advance the log and nothing else.
       requireState(current, AUDIT_STATES, event);
       return applied(current, event);
@@ -399,11 +369,7 @@ export function applyTaskEvent(
     case "agent.transport": {
       // Transport observations advance the log and nothing else. They are
       // audit evidence, never a state transition.
-      requireState(
-        current,
-        ["leased", "running", "awaiting_input", "verifying"],
-        event,
-      );
+      requireState(current, ["leased", "running", "verifying"], event);
       return applied(current, event);
     }
     default:

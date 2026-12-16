@@ -7,7 +7,6 @@
  */
 export * from "./types";
 export * from "./errors";
-export * from "./hash";
 export * from "./log";
 export * from "./check";
 export * from "./git";

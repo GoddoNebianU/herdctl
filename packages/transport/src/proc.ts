@@ -6,6 +6,7 @@
  * broad patterns. `/proc/<pid>/stat` start time defeats pid reuse.
  */
 import { readdirSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
 
 export interface ProcStat {
   pid: number;
@@ -40,6 +41,54 @@ export function readProcStat(pid: number): ProcStat | null {
 
 export function pidStartTime(pid: number): number | null {
   return readProcStat(pid)?.startTime ?? null;
+}
+
+export function processStartTicks(pid: number): string | null {
+  const start = pidStartTime(pid);
+  return start === null ? null : String(start);
+}
+
+/** True only when the pid is alive and, when recorded, its start time matches. */
+export function pidMatches(pid: number | null, pidStart: string | null): boolean {
+  if (pid === null || !isPidAlive(pid)) return false;
+  if (pidStart === null) return true;
+  return processStartTicks(pid) === pidStart;
+}
+
+export function currentPidStart(): string | null {
+  return processStartTicks(process.pid);
+}
+
+export function currentHost(): string {
+  return hostname();
+}
+
+export function bootId(): string | null {
+  try {
+    return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Kill a process group, falling back to the pid. Never kills by name. */
+export function killProcessTree(pid: number | null, pgid: number | null): void {
+  const group = pgid !== null && pgid > 0 ? pgid : null;
+  if (group !== null) {
+    try {
+      process.kill(-group, "SIGKILL");
+      return;
+    } catch {
+      // fall through to the pid
+    }
+  }
+  if (pid !== null && pid > 0 && isPidAlive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
 }
 
 /** True when the pid exists (EPERM still means a live process). */

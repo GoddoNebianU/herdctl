@@ -23,7 +23,6 @@ export interface ProjectionRow {
   evidence: string | null;
   approval: string | null;
   failure: string | null;
-  last_report: string | null;
   updated_at: string;
 }
 
@@ -47,7 +46,6 @@ export interface ProjectionSnapshot {
   evidence: unknown;
   approval: unknown;
   failure: unknown;
-  lastReport: unknown;
   updatedAt: string;
 }
 
@@ -72,7 +70,6 @@ export function projectionFromRow(row: ProjectionRow): TaskProjection {
     evidence: parseJson(row.evidence) as TaskProjection["evidence"],
     approval: parseJson(row.approval) as TaskProjection["approval"],
     failure: parseJson(row.failure) as TaskProjection["failure"],
-    lastReport: parseJson(row.last_report) as TaskProjection["lastReport"],
   };
 }
 
@@ -92,7 +89,6 @@ export function projectionToRow(projection: TaskProjection, updatedAt: string): 
     evidence: projection.evidence === null ? null : canonicalJson(projection.evidence),
     approval: projection.approval === null ? null : canonicalJson(projection.approval),
     failure: projection.failure === null ? null : canonicalJson(projection.failure),
-    last_report: projection.lastReport === null ? null : canonicalJson(projection.lastReport),
     updated_at: updatedAt,
   };
 }
@@ -113,7 +109,6 @@ export function snapshotOf(row: ProjectionRow): ProjectionSnapshot {
     evidence: parseJson(row.evidence),
     approval: parseJson(row.approval),
     failure: parseJson(row.failure),
-    lastReport: parseJson(row.last_report),
     updatedAt: row.updated_at,
   };
 }

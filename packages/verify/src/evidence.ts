@@ -7,10 +7,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { canonicalJson } from "../../core/src/index";
+import { canonicalJson, hashJson, sha256, sha256File } from "../../core/src/index";
 import type { ArtifactStore } from "./artifact";
 import { VerificationError } from "./errors";
-import { hashJson, sha256File, sha256Text } from "./hash";
 import type {
   CheckEvidence,
   EvidenceAudit,
@@ -36,7 +35,7 @@ export function checkEvidenceHash(input: CheckDigestInput): string {
 
 export function computeManifestHash(manifest: VerificationManifest): string {
   const { manifestHash: _ignored, ...body } = manifest;
-  return sha256Text(canonicalJson(body));
+  return sha256(canonicalJson(body));
 }
 
 export function sealManifest(manifest: VerificationManifest): VerificationManifest {

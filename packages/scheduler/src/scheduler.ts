@@ -11,6 +11,7 @@
 import {
   canonicalJson,
   isTerminalState,
+  sha256,
   nodeToJson,
   scopesOverlap,
   validatePlan,
@@ -21,11 +22,10 @@ import {
   type TaskProjection,
   type VerificationManifestInput,
 } from "../../core/src/index";
-import {
-  sha256,
-  type EventStore,
-  type LeaseRecord,
-  type StoredPlanRecord,
+import type {
+  EventStore,
+  LeaseRecord,
+  StoredPlanRecord,
 } from "../../store/src/index";
 import {
   resolveSchedulerConfig,
@@ -45,7 +45,7 @@ import {
   killProcessTree,
   pidMatches,
   processStartTicks,
-} from "./proc";
+} from "../../transport/src/proc";
 import type {
   AttemptContext,
   AttemptExecutor,

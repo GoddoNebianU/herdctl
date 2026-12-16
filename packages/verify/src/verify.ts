@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync } from "node:fs";
 import {
+  hashJson,
   scopeCoversPath,
   type EventActor,
   type PlanGate,
@@ -11,7 +12,6 @@ import { checkEnvironment, runChecks, type CheckIdentity } from "./check";
 import { auditEvidence, writeEvidence } from "./evidence";
 import { ArtifactError, VerificationError } from "./errors";
 import { snapshotAttempt } from "./git";
-import { hashJson } from "./hash";
 import {
   assertIndependentVerifier,
   createEvidenceReviewer,

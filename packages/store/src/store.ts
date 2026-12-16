@@ -9,6 +9,7 @@ import {
   canonicalJson,
   decodeEvent,
   encodeEvent,
+  eventHash,
   integrationTaskId,
   isIntegrationEvent,
   isIntegrationEventType,
@@ -34,7 +35,6 @@ import {
   StoreVersionError,
   type StoreDiagnosis,
 } from "./errors";
-import { eventHash } from "./hash";
 import {
   readProjectionRows,
   expectedProjectionRows,
@@ -386,7 +386,7 @@ export interface FailAttemptResult {
 
 const PROJECTION_COLUMNS =
   "task_id, project, node_id, state, attempt, lease_epoch, seq, version, spec_hash, priority, " +
-  "worker_id, evidence, approval, failure, last_report, updated_at";
+  "worker_id, evidence, approval, failure, updated_at";
 
 export class EventStore {
   private closed = false;
@@ -792,7 +792,7 @@ export class EventStore {
         }
         return { failed: false, reason: "already_terminal", projection };
       }
-      if (!["leased", "running", "awaiting_input", "verifying"].includes(projection.state)) {
+      if (!["leased", "running", "verifying"].includes(projection.state)) {
         return { failed: false, reason: "not_running", projection };
       }
       if (held !== null && input.epoch !== null && held.epoch !== input.epoch) {
@@ -1417,14 +1417,14 @@ export class EventStore {
       .query(
         "INSERT INTO tasks (" +
           PROJECTION_COLUMNS +
-          ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
           "ON CONFLICT(task_id) DO UPDATE SET project = excluded.project, " +
           "node_id = excluded.node_id, state = excluded.state, attempt = excluded.attempt, " +
           "lease_epoch = excluded.lease_epoch, seq = excluded.seq, version = excluded.version, " +
           "spec_hash = excluded.spec_hash, priority = excluded.priority, " +
           "worker_id = excluded.worker_id, evidence = excluded.evidence, " +
           "approval = excluded.approval, failure = excluded.failure, " +
-          "last_report = excluded.last_report, updated_at = excluded.updated_at",
+          "updated_at = excluded.updated_at",
       )
       .run(
         row.task_id,
@@ -1441,7 +1441,6 @@ export class EventStore {
         row.evidence,
         row.approval,
         row.failure,
-        row.last_report,
         row.updated_at,
       );
   }
