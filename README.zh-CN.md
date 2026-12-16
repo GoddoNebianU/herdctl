@@ -6,7 +6,7 @@
 
 面向 [omp](https://omp.sh) agent 的计划驱动编排工具。
 
-`herdctl` 把一个 JSON 计划变成受监督的工作：一个守护进程持有 SQLite 事件日志，调度器把节点租约给独立 git worktree 中的 attempt，omp RPC transport 运行 agent，最后由节点自己的 checks 与封存证据决定是否完成。模型可以汇报进度，但不能把自己标记为完成。
+`herdctl` 负责持久的编排面，把 agent 侧交给 `omp`。它把一个 JSON 计划变成受监督的工作：一个守护进程持有哈希链 SQLite 事件日志，调度器把节点租约给独立 git worktree 中的 attempt，omp RPC transport 运行 agent，最后由节点自己的 checks、封存证据与 write-scope gate 决定是否完成。agent 的 RPC 结果只是声明，不是完成。
 
 ```text
 $ herdctl status
@@ -25,6 +25,13 @@ herdctl          verify   queued     0        12s
 - **受控上下文。** `status` 每个任务一行；`task next` 是就绪集合；`task show` 是一个契约。不会把 agent 输出倒进编排上下文。
 - **可信完成。** checks 在 attempt worktree 中有超时地运行，证据封存为锚定日志的 manifest，产物按内容寻址，门（`auto`、`reviewer`、`human_approve`）决定结果。
 - **可恢复执行。** 租约带栅栏，attempt 有记录；崩溃后未归属的 attempt 只会重新排队一次，不会复制已终结任务。
+
+## 与 omp 的分工
+
+- **omp 拥有 agent 侧：** `omp --mode rpc` 子进程，来自 `prompt_result` 与 `session_settled` 的 RPC 完成信号，approval-mode 标志，以及 sessions、skills 与 context。
+- **herdctl 拥有持久编排面：** plan DAG 校验、调度器租约与 attempt worktree、封存 checks/证据与 write-scope gate、用于 `human_approve` 与 merge/push 动作的单一用途审批令牌、哈希链事件日志、合并队列、`gc`、`ship`、`pages` 与 `herd-run`。
+
+审批授权直接校验绑定 task、attempt、action、scope 与 identity 的令牌；日志只存令牌哈希。
 
 ## 安装
 
@@ -57,7 +64,7 @@ herdctl run --file examples/two-node-plan.json --max-parallel 2
 
 # 另一个终端观察与等待
 herdctl status
-herdctl wait --timeout 900
+herdctl wait
 
 # 读取直接查 SQLite；守护进程负责审批与合并队列
 herdctl up
@@ -69,7 +76,7 @@ herdctl down
 `herdctl run` 自包含：启动内嵌 host、注册计划、排空调度器后关闭。`status`、`wait`、`task` 读取、`audit` 与 `stats` 以只读方式直接打开 SQLite 存储，因此无论守护进程是否存在都能工作，从不打开守护进程 socket，也不会改动存储文件。`herdctl up` 把同一个 host 作为守护进程运行，审批与集成就不依赖 runner 进程。调度器只有一个所有者：守护进程运行时 `run` 以 3 退出。
 
 长计划通过随包发布的 `herd-run` 启动（`herd-run <name> <plan.json> [minutes]
-[parallel]`）：它持有 tmux 会话、带时间戳的日志，以及在同一计划项目仍有活跃任务而 run 约三分钟没有子进程时停止的 stall guard。它需要 `tmux` 与 Bun；省略 `minutes`（或传 `-`）使用配置的 settle 上限。包装脚本不会自动加 `--auto-approve`：需要显式设置 `HERD_AUTO_APPROVE=1`。不要在 foreground 用 `herdctl run` 跑长计划。
+[parallel]`）：它持有 tmux 会话、带时间戳的日志，以及在同一计划项目仍有活跃任务而 run 在 stall 窗口内没有子进程时停止的 stall guard。它需要 `tmux` 与 Bun；省略 `minutes`（或传 `-`）使用配置的 settle 上限。包装脚本不会自动加 `--auto-approve`：需要显式设置 `HERD_AUTO_APPROVE=1`。不要在 foreground 用 `herdctl run` 跑长计划。
 
 ### 审批
 
@@ -81,7 +88,7 @@ herdctl wait                     # 结算时有一个节点等待审批
 herdctl approve verify --yes --by "$USER"
 ```
 
-令牌只打印一次，日志里只写它的 SHA-256。默认 900 秒过期，只能使用一次。
+令牌只打印一次，日志里只写它的 SHA-256。按请求的 TTL 过期，只能使用一次。
 
 ### 合并队列
 
@@ -155,8 +162,8 @@ proposed → queued → leased → running → verifying → succeeded
               ↘ failed / canceled / blocked / skipped
 ```
 
-- `leased` 与 `running` 由 attempt epoch 栅栏保护；陈旧报告或租约被拒绝，不会应用。
-- `verifying` 表示 agent 已停；接下来运行 checks、产物与范围检查。
+- `leased` 与 `running` 由 attempt epoch 栅栏保护；旧 epoch 或租约的陈旧事件会被拒绝，不会应用。
+- `verifying` 表示 omp 已通过 `prompt_result` 与 `session_settled` 结算 attempt；接下来运行 checks、产物与 write-scope gate。
 - 只有校验通过或门被批准才写入 `succeeded`。
 - `failed` 带 code 与 message；`task retry` 以 attempt + 1 重开。
 - `task cancel` 停止活跃 attempt 并标记 canceled。
@@ -176,14 +183,14 @@ proposed → queued → leased → running → verifying → succeeded
 | `wait` | 阻塞到没有未结算任务（无需守护进程） |
 | `approve` | 人工决定；打印单一用途令牌（守护进程） |
 | `integrate` | 合并队列：enqueue、prepare、status、list、approve、apply、revert、push、resolve（守护进程） |
-| `audit` | 安全事件：capability、approval、guard、scope、sandbox、secret（无需守护进程） |
+| `audit` | 安全事件：审批与 write-scope 执行（无需守护进程） |
 | `stats` | 事件计数、追加速率、库与日志大小、保留策略、偏差（无需守护进程） |
 | `gc` | 删除过期的终结 worktree 与证据；清理 git worktree 元数据 |
 | `doctor` | 主机、守护进程与存储检查；`--invariants` 失败即退出 2 |
 | `ship` | 补 LICENSE/README/.gitignore，提交并发布到 GitHub |
 | `pages` | 添加并部署 GitHub Pages workflow |
 | `prefs` | 查看或编辑持久偏好 |
-| `instructions` | 生成新编排会话的引导 |
+| `instructions` | 打印有效偏好与限制；`--check` 是漂移门 |
 
 每个命令都支持 `--help`。
 
@@ -191,11 +198,11 @@ proposed → queued → leased → running → verifying → succeeded
 
 | `--executor` | 行为 |
 | --- | --- |
-| `omp`（默认） | 启动 `omp --mode rpc`，发送节点 brief，执行预算并等待结算 |
+| `omp`（默认） | 启动 `omp --mode rpc`，发送节点 brief，执行预算，等待 `prompt_result`/`session_settled` |
 | `scripted` | 确定性的无 agent 执行器，用于测试与 dry-run |
 | `none` | 拒绝并以 3 退出；只报告 |
 
-`--auto-approve`（或 `HERD_AUTO_APPROVE=1`）把自动批准标志传给 omp。默认失败关闭：未处理的权限请求让 attempt 失败。
+`--auto-approve`（或 `HERD_AUTO_APPROVE=1`）把自动批准标志传给 omp；否则 herdctl 传递配置的 omp 审批模式。Sessions、skills 与 context 归 omp 所有。默认失败关闭：未处理的权限请求让 attempt 失败。
 
 ### 校验者
 
@@ -203,7 +210,7 @@ proposed → queued → leased → running → verifying → succeeded
 
 ### 隔离与威胁模型
 
-`herdctl` 用 git worktree、计划写范围、capability manifest、启发式命令 guard 与封存证据约束工作，但**当前不实施 OS 隔离**：bwrap 探测仅供参考，agent 与 checks 都不会在 bwrap 内运行。Checks 使用白名单环境变量，但保留 `HOME`/`PATH`，并以守护进程用户身份拥有完整文件系统权限。请把计划和 agent 当作可信本地代码；需要硬隔离时使用独立用户或 OS 沙箱。范围校验会在 checks 前后各做一次快照，因此 checks 写入的文件同样受 write_scope 约束。
+`herdctl` 用 git worktree、计划写范围、封存证据与 write-scope gate 约束持久工作。它**不提供 OS 隔离**：checks 使用白名单环境变量，但保留 `HOME`/`PATH`，并以守护进程用户身份拥有正常文件系统访问权限。请把计划、agent 与 checks 当作可信本地代码；需要硬边界时使用独立用户或 OS 级隔离。范围校验会在 checks 前后各做一次快照，因此 checks 写入的文件同样受 write_scope 约束。
 
 ## 配置
 
@@ -217,7 +224,7 @@ proposed → queued → leased → running → verifying → succeeded
 | `HERD_MAX_QUEUE` | 等待任务上限；超出即拒绝提交 |
 | `HERD_OMP_BIN`、`HERD_MODEL` | 默认执行器的 omp 二进制与模型 |
 | `HERD_VERIFIER` | 默认校验者身份（`kind:id`） |
-| `HERD_CHECK_TIMEOUT_MS` | 单个 check 超时毫秒数（默认 600000；正整数） |
+| `HERD_CHECK_TIMEOUT_MS` | 单个 check 超时毫秒数（正整数） |
 | `HERD_SCRIPTED_DELAY_MS` | scripted 执行器延迟 |
 | `HERD_EXECUTOR` | 默认 `--executor` |
 
@@ -237,7 +244,7 @@ Checks 还会收到 `HERD_WORKTREE`、`HERD_TASK_ID`、`HERD_ATTEMPT`、`HERD_CH
 
 socket 目录是 `0700`，socket 文件是 `0600`；同 UID 访问就是边界。事件日志是唯一真相：`doctor --invariants` 校验 schema、SQLite 完整性、哈希链、head 与每任务序列一致性、重放投影、幂等键与孤立引用。
 
-保留策略：事件永久保留，产物在被引用期间保留。`herdctl gc [--dry-run]` 删除超过 30 天的终结 worktree（脏 worktree 跳过）与超过 90 天的证据；可用 `--worktree-days` 与 `--log-days` 覆盖窗口。attempt 分支保留给合并队列作为候选。`task cleanup <node>` 显式删除某个已结束 attempt 的 worktree。
+保留策略：事件永久保留，产物在被引用期间保留。`herdctl gc [--dry-run]` 删除超过配置保留窗口的终结 worktree 与证据（脏 worktree 跳过）；可用 `--worktree-days` 与 `--log-days` 覆盖窗口。attempt 分支保留给合并队列作为候选。`task cleanup <node>` 显式删除某个已结束 attempt 的 worktree。
 
 ## 退出码
 
@@ -301,6 +308,7 @@ orchestration.run.settleMinutes
 orchestration.plan.maxTurns
 orchestration.plan.maxMinutes
 orchestration.roots
+change.policy
 games.ui.defaultLanguage
 games.ui.languageToggle
 games.readme.defaultLanguage
@@ -316,22 +324,25 @@ games.pages.base
 
 ## 引导新会话
 
-新的编排者可以只跑一条命令，而不必先加载 skill：
+随包发布的 skill 是唯一工作流说明。`herdctl instructions` 报告合并后的偏好与有效 `limits` 块（settle 预算、计划预算、监督规则、worktree 模板与 check 超时）：
 
 ```bash
 herdctl instructions
 herdctl instructions --json
+herdctl instructions --check
 ```
 
-它打印委派与演进原则、当前合并偏好与关键命令。只读，不调用模型，也不会创建偏好文件。
+只读，不调用模型，也不会创建偏好文件。`limits` 块是执行限制的机器真相；计划或 brief 从不复述它。
+
+`--check` 是漂移门：把 `AGENTS.md` 与随包的 `skill/herdctl/SKILL.md` 同这些限制比较，发现一个问题打印一行并以 1 退出：复述 change policy 而不是指向 `herdctl prefs get change.policy`、与限制矛盾的 settle 或预算数字，或者引用了不存在的偏好键。在规划或启动计划前运行它；红了就修文档，不是修门。`--agents PATH` 与 `--skill PATH` 可覆盖文件；缺失或空文件没有发现。`doctor --invariants` 在 settle 偏好不是正有限数时也会失败。
 
 ## 编排策略
 
-编排者负责规划、路由、监控与校验，不写产品代码。实现作为计划节点由守护进程执行；进程内的 `task` 子代理只用于只读侦察、评审或很小的同步检查。固定重复流程留在 CLI（`prefs`、`ship`、`pages`、`instructions`）。编排者从不自改源码或策略。
+随包的 skill 是工作流契约；[ORCHESTRATION.md](ORCHESTRATION.md) 是其短小可调整的策略版本。herdctl 负责持久编排面，把 agent 执行、sessions、skills 与 context 留给 omp。change policy 是偏好而不是散文：运行 `herdctl prefs get change.policy` 并遵循它；不要在这里复述或转述。
 
-用户用自然语言引导；报告结果（改了什么、什么能用、风险、选择、下一步），而不是实现细节。如果计划有风险或与证据矛盾，直接指出并给出具体替代；用户仍坚持时，执行而不再争论。把这一切当作要被度量与修订的默认值，而不是铁律。
+执行限制来自 `herdctl instructions --json` 的 `limits` 块。在规划或启动计划前，`herdctl instructions --check` 必须对会话契约与随包 skill 保持绿色；红了意味着修文档。
 
-短小可调整的版本见 [ORCHESTRATION.md](ORCHESTRATION.md)，内部结构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+内部结构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## Skill
 
@@ -352,7 +363,7 @@ bunx tsc --noEmit
 bun run build
 ```
 
-`bun test` 覆盖事件存储、调度器及其恢复路径、transport 与预算、校验与证据、策略与审批、合并队列、守护进程与 RPC、CLI，以及通过 scripted 执行器的双节点 dogfood。CI 在每次推送时运行 typecheck、测试与编译构建。
+`bun test` 覆盖事件存储、调度器及其恢复路径、transport 与预算、校验与证据、审批、合并队列、守护进程与 RPC、CLI，以及通过 scripted 执行器的双节点 dogfood。CI 在每次推送时运行 typecheck、测试与编译构建。
 
 ## 许可证
 

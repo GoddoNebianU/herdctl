@@ -5,10 +5,25 @@ description: Plan-driven orchestration for omp agents. Use when turning work int
 
 # herdctl
 
-`herdctl` runs work as a plan of nodes. One daemon owns a SQLite event log and
-JSON-RPC socket; the scheduler leases nodes to attempts in isolated git
-worktrees; the omp transport runs the agent; the node's checks and sealed
-evidence decide completion. A model report is a claim, never a completion.
+`herdctl` runs work as a plan of nodes. One daemon owns the hash-chained SQLite
+event log and JSON-RPC socket; the scheduler leases nodes to attempts in
+isolated git worktrees; the omp transport runs the agent; the node's checks and
+sealed evidence decide completion. An agent's RPC result is a claim, never a
+completion.
+
+## What runs where
+
+- **omp owns the agent-side plane:** the `omp --mode rpc` child, RPC completion
+  from `prompt_result` and `session_settled`, approval-mode flags, sessions,
+  skills and context.
+- **herdctl owns the durable orchestration plane:** plan DAG validation,
+  scheduler leases and attempt worktrees, sealed checks/evidence and the
+  write-scope gate, single-use approval tokens for `human_approve` and
+  merge/push actions, the hash-chained event log, merge queue, `gc`, `ship`,
+  `pages` and `herd-run`.
+
+Approval authorization is direct token validation bound to task, attempt,
+action, scope and identity; only the token hash is stored.
 
 ## Start
 
@@ -44,22 +59,18 @@ owner: `run` refuses with exit 3 while a daemon is live, so stop it first.
 Execution limits are settings, not prose. Read them before sizing a plan:
 
 ```bash
-herdctl instructions --json    # the limits block: settle minutes, plan budget,
-                               # supervisor rule, worktree template, check timeout
+herdctl instructions --json    # preferences plus the effective limits block
 herdctl instructions --check   # drift gate: session contract and this skill
 ```
 
-The settle budget resolves in order: `--settle-minutes`, then
-`HERD_SETTLE_MINUTES`, then the `orchestration.run.settleMinutes` preference,
-then the built-in default (`DEFAULT_SETTLE_MINUTES` in `src/prefs.ts`). The
-default plan budget resolves from `orchestration.plan.maxTurns` and
-`orchestration.plan.maxMinutes`, then the built-in defaults; a plan or node
-`budget` overrides it. The effective values are the `settleMinutes` and
-`planBudget` fields of the `limits` block; never copy a limit into a plan, a
-brief or this skill.
+The `limits` block is the machine truth: settle budget, default plan budget,
+supervisor rule, worktree template and check timeout. A plan or node `budget`
+overrides the default plan budget; never copy a limit into a plan, a brief or
+this skill. `instructions` reports the merged preferences and effective limits
+only.
 
-`--check` compares `AGENTS.md` and this skill with those limits and exits 1 with
-one line per finding: a restated change policy instead of
+`--check` compares `AGENTS.md` and this skill with those limits and exits 1
+with one line per finding: a restated change policy instead of
 `herdctl prefs get change.policy`, a settle or budget number that contradicts
 the limits, or a referenced preference key that does not exist. Run it before
 sizing or launching a plan. Red means fix the document, never silence the gate.
@@ -106,9 +117,9 @@ herdctl run --file plan.json --max-parallel 2             # real attempts
 ```
 
 `run` registers the plan, leases nodes, creates one worktree per attempt, starts
-`omp --mode rpc`, waits for the agent to settle, then runs checks, seals
-evidence and applies the gate. It exits 0 all green, 2 on a failed node, 3 when
-a node is blocked or awaits approval.
+`omp --mode rpc`, waits for `prompt_result`/`session_settled`, then runs checks,
+seals evidence and applies the gate. It exits 0 all green, 2 on a failed node,
+3 when a node is blocked or awaits approval.
 
 A long plan is launched through the `herd-run` wrapper, never in the
 foreground:
@@ -119,14 +130,15 @@ herd-run <name> <plan.json> [minutes] [parallel]
 
 It owns the tmux session, the timestamped log and the stall guard that stops a
 run whose plan project still has active tasks while the run has no descendant
-process for about three minutes. `herd-run` ships with the package; it needs
-tmux and Bun, and it never adds `--auto-approve` on its own. Watch
-progress with `herdctl status`; the guard's log and `tmux capture-pane` show
-progress, never completion.
+process for the stall window. `herd-run` ships with the package; it needs tmux
+and Bun, and it never adds `--auto-approve` on its own. Watch progress with
+`herdctl status`; the guard's log and `tmux capture-pane` show progress, never
+completion.
 
 `--executor scripted` is the deterministic seam for tests; `--executor none`
-reports without running. `--auto-approve` opts into omp's auto-approve; the
-default fails closed on an unhandled permission request.
+reports without running. `--auto-approve` opts into omp's auto-approve mode;
+otherwise the configured omp approval mode is passed through. The default fails
+closed on an unhandled permission request.
 
 ## Watch cheaply
 
@@ -134,7 +146,7 @@ default fails closed on an unhandled permission request.
 herdctl status --porcelain            # project|node|state|attempt|updated
 herdctl task next                     # nodes whose dependencies all succeeded
 herdctl task show <node>              # one contract plus projected state
-herdctl wait --timeout 900            # block until nothing is unsettled
+herdctl wait                          # block until nothing is unsettled
 ```
 
 `wait` exits 0 when settled, 2 on timeout or a failed task, 3 when something is
@@ -164,12 +176,13 @@ names and the recorded failure. Evidence lives at
 
 ```bash
 herdctl approve build --yes --by "$USER"
-herdctl approve build --yes --action push --scope origin/main --ttl 300
+herdctl approve push --yes --action push --scope origin/main --by "$USER"
 ```
 
 The token is printed once and is bound to task, attempt, action, scope and
-identity; only its SHA-256 is logged. It is single-use and expires. Never reuse
-one, never widen its scope after the fact, and never improvise a token.
+identity by direct validation; only its SHA-256 is logged. `--ttl` sets the
+expiry. It is single-use and expires. Never reuse one, never widen its scope
+after the fact, and never improvise a token.
 
 ## Merge queue
 
@@ -233,9 +246,9 @@ herdctl instructions --json
 herdctl instructions --check
 ```
 
-Read-only: principles, current preferences, key commands, and the `limits`
-block. That block is the machine truth for execution limits; `--check` fails
-with one line per drift.
+`instructions` is read-only and reports the merged preferences and the
+effective `limits` block only. `--check` fails with one line per drift between
+the session contract, this skill and those limits.
 
 ## Power distribution
 
@@ -273,8 +286,8 @@ See `ORCHESTRATION.md` and `docs/ARCHITECTURE.md` in the repository.
 - Never move a target ref outside the merge queue.
 - Never run two writers in one worktree.
 - `--force` exists only on `ship`; the runtime has no force path.
-- No OS sandbox is applied: the bwrap probe is advisory, and checks run with the
-  daemon user's HOME/PATH and filesystem access. Treat plans as trusted code.
+- No OS isolation is applied: checks run as the daemon user with normal
+  filesystem access. Treat plans as trusted code.
 - `herdctl gc` applies the retention windows; it skips dirty worktrees and
   never deletes events or referenced artifacts.
 - Use `prefs` for durable settings instead of rewriting JSON.

@@ -4,8 +4,23 @@
 without spending its own context on implementation. The orchestrator routes,
 plans, monitors, and verifies. It does not write product code.
 
-This is a default, not a doctrine. Keep the principles short, measure them, and
-change them when another arrangement is cheaper or more effective.
+`herdctl` owns the durable orchestration plane; `omp` owns the agent-side
+plane. This is a default, not a doctrine. Keep the principles short, measure
+them, and change them when another arrangement is cheaper or more effective.
+
+## What each side owns
+
+- **omp owns the agent-side plane:** the supervised `omp --mode rpc` child,
+  RPC completion from `prompt_result` and `session_settled`, approval-mode
+  flags, sessions, skills and context.
+- **herdctl owns the durable orchestration plane:** plan DAG validation and
+  scheduling, fenced leases and attempt worktrees, sealed checks and evidence
+  with the write-scope gate, single-use approval tokens for `human_approve`
+  and merge/push actions, the hash-chained event log, merge queue, `gc`,
+  `ship`, `pages` and `herd-run`.
+
+Approval authorization is direct token validation bound to task, attempt,
+action, scope and identity; only the token hash is stored.
 
 ## User interaction
 
@@ -53,16 +68,18 @@ change them when another arrangement is cheaper or more effective.
   `status`, `wait`, `task next|list|show|status|logs`, `audit`, `stats` are
   read-only queries that need no daemon. Mutations (approvals, merge queue,
   `task retry|cancel|cleanup`) go through the daemon.
-- A model report is a claim. Only green checks, sealed evidence and the gate
-  finish a node.
-- A lease is a fence, not an appointment. A stale report or a stale epoch is
+- An agent's RPC result is a claim. Only green checks, sealed evidence and the
+  gate finish a node.
+- A lease is a fence, not an appointment. A stale event or a stale epoch is
   rejected, never applied.
-- The merge queue owns target refs. Approvals are single-use and scope-bound.
+- The merge queue owns target refs. Approvals are single-use and bound to task,
+  attempt, action, scope and identity.
 
 ## Limits
 
 Execution limits are machine settings. Run `herdctl instructions --json` and
-read its `limits` block before sizing a plan. The settle budget resolves from
+read its `limits` block before sizing a plan; `instructions` reports the merged
+preferences and effective limits only. The settle budget resolves from
 `--settle-minutes`, then `HERD_SETTLE_MINUTES`, then the
 `orchestration.run.settleMinutes` preference, then the built-in default. The
 default plan budget resolves from `orchestration.plan.maxTurns` and
@@ -71,8 +88,9 @@ default plan budget resolves from `orchestration.plan.maxTurns` and
 
 `herdctl instructions --check` is the drift gate: it compares the session
 contract and the shipped skill with the effective limits and exits 1 with one
-line per finding. Run it before sizing or launching a plan, and fix the
-document when it is red.
+line per finding. The shipped skill is the single workflow prose; this document
+is the short, adaptable policy version. Run the gate before sizing or launching
+a plan, and fix the document when it is red.
 
 ## Long runs
 
@@ -84,10 +102,10 @@ herd-run <name> <plan.json> [minutes] [parallel]
 
 It owns the tmux session, the timestamped log and the stall guard that stops a
 run whose plan project still has active tasks while the run has no descendant
-process. `herd-run` ships with the package (`bun link` installs it), needs tmux
-and Bun, and never adds `--auto-approve` by itself. Do not launch a long plan
-with `herdctl run` in the foreground; progress from the guard log or
-`tmux capture-pane` is not completion.
+process for the stall window. `herd-run` ships with the package (`bun link`
+installs it), needs tmux and Bun, and never adds `--auto-approve` by itself.
+Do not launch a long plan with `herdctl run` in the foreground; progress from
+the guard log or `tmux capture-pane` is not completion.
 
 ## Evolution loop
 
