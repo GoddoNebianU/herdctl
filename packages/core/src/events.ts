@@ -4,12 +4,6 @@ import {
 } from "./errors";
 import { PLAN_GATES, type PlanGate } from "./plan";
 import {
-  parseAgentReport,
-  type AgentReport,
-  type LeaseRef,
-} from "./report";
-import type { SandboxMode } from "./sandbox";
-import {
   fail,
   isObject,
   readBool,
@@ -28,16 +22,7 @@ export const EVENT_SCHEMA_VERSION = 1;
 export const ACTOR_KINDS = ["human", "agent", "daemon", "plugin"] as const;
 export type ActorKind = (typeof ACTOR_KINDS)[number];
 
-export const APPROVAL_ACTIONS = [
-  "complete",
-  "push",
-  "merge",
-  "delete",
-  "deploy",
-  "secret",
-  "scope",
-  "guard.bypass",
-] as const;
+export const APPROVAL_ACTIONS = ["complete", "push", "merge"] as const;
 export type ApprovalAction = (typeof APPROVAL_ACTIONS)[number];
 
 export const TASK_EVENT_TYPES = [
@@ -45,20 +30,13 @@ export const TASK_EVENT_TYPES = [
   "task.admitted",
   "task.leased",
   "task.started",
-  "task.reported",
-  "task.input_answered",
+  "task.settled",
   "verification.completed",
   "approval.requested",
   "approval.granted",
   "approval.rejected",
   "approval.used",
   "approval.expired",
-  "capability.granted",
-  "capability.denied",
-  "guard.blocked",
-  "scope.violation",
-  "sandbox.assessed",
-  "secret.accessed",
   "task.succeeded",
   "task.failed",
   "task.blocked",
@@ -194,12 +172,8 @@ export interface AgentTransportPayload {
   turns?: number;
 }
 
-export interface TaskReportedPayload {
-  report: AgentReport;
-}
-
-export interface TaskInputAnsweredPayload {
-  answer: string;
+export interface TaskSettledPayload {
+  summary: string;
 }
 
 export interface ApprovalPayload {
@@ -239,44 +213,6 @@ export interface ApprovalExpiredPayload {
   approvalId: string;
   action: ApprovalAction;
   expiresAt: string;
-}
-
-export interface CapabilityEventPayload {
-  capability: string;
-  decision: "granted" | "denied";
-  scope: string[];
-  detail: string;
-  manifestHash?: string;
-}
-
-export interface GuardBlockedPayload {
-  decision: "block" | "approval_required";
-  rule: string;
-  rules: string[];
-  commandPreview: string;
-  commandHash: string;
-  cwd: string;
-  detail: string;
-}
-
-export interface ScopeViolationPayload {
-  path: string;
-  roots: string[];
-  capability: string;
-  detail: string;
-}
-
-export interface SandboxAssessedPayload {
-  mode: SandboxMode;
-  available: boolean;
-  detail: string;
-  bwrapPath?: string;
-}
-
-export interface SecretAccessedPayload {
-  name: string;
-  detail: string;
-  approvalId?: string;
 }
 
 export interface TaskSucceededPayload {
@@ -421,20 +357,13 @@ export interface TaskEventPayloads {
   "task.admitted": TaskAdmittedPayload;
   "task.leased": TaskLeasedPayload;
   "task.started": TaskStartedPayload;
-  "task.reported": TaskReportedPayload;
-  "task.input_answered": TaskInputAnsweredPayload;
+  "task.settled": TaskSettledPayload;
   "verification.completed": VerificationManifestInput;
   "approval.requested": ApprovalRequestedPayload;
   "approval.granted": ApprovalPayload;
   "approval.rejected": ApprovalPayload;
   "approval.used": ApprovalUsedPayload;
   "approval.expired": ApprovalExpiredPayload;
-  "capability.granted": CapabilityEventPayload;
-  "capability.denied": CapabilityEventPayload;
-  "guard.blocked": GuardBlockedPayload;
-  "scope.violation": ScopeViolationPayload;
-  "sandbox.assessed": SandboxAssessedPayload;
-  "secret.accessed": SecretAccessedPayload;
   "task.succeeded": TaskSucceededPayload;
   "task.failed": TaskFailedPayload;
   "task.blocked": TaskBlockedPayload;
@@ -625,74 +554,6 @@ function readApprovalExpired(value: unknown, label: string): ApprovalExpiredPayl
     approvalId: readString(raw.approvalId, `${label}.approvalId`),
     action: readApprovalAction(raw.action, `${label}.action`),
     expiresAt: readIsoTimestamp(raw.expiresAt, `${label}.expiresAt`),
-  };
-}
-
-function readCapabilityEvent(value: unknown, label: string): CapabilityEventPayload {
-  const raw = readObject(value, label);
-  const decision = readString(raw.decision, `${label}.decision`);
-  if (decision !== "granted" && decision !== "denied") {
-    fail("invalid_event", `${label}.decision must be granted or denied`);
-  }
-  const manifestHash = readOptionalString(raw.manifestHash, `${label}.manifestHash`);
-  return {
-    capability: readString(raw.capability, `${label}.capability`),
-    decision,
-    scope: readStringArray(raw.scope, `${label}.scope`),
-    detail: readString(raw.detail, `${label}.detail`),
-    ...(manifestHash === undefined ? {} : { manifestHash }),
-  };
-}
-
-function readGuardBlocked(value: unknown, label: string): GuardBlockedPayload {
-  const raw = readObject(value, label);
-  const decision = readString(raw.decision, `${label}.decision`);
-  if (decision !== "block" && decision !== "approval_required") {
-    fail("invalid_event", `${label}.decision must be block or approval_required`);
-  }
-  return {
-    decision,
-    rule: readString(raw.rule, `${label}.rule`),
-    rules: readStringArray(raw.rules, `${label}.rules`),
-    commandPreview: readString(raw.commandPreview, `${label}.commandPreview`),
-    commandHash: readString(raw.commandHash, `${label}.commandHash`),
-    cwd: readString(raw.cwd, `${label}.cwd`),
-    detail: readString(raw.detail, `${label}.detail`),
-  };
-}
-
-function readScopeViolation(value: unknown, label: string): ScopeViolationPayload {
-  const raw = readObject(value, label);
-  return {
-    path: readString(raw.path, `${label}.path`),
-    roots: readStringArray(raw.roots, `${label}.roots`),
-    capability: readString(raw.capability, `${label}.capability`),
-    detail: readString(raw.detail, `${label}.detail`),
-  };
-}
-
-function readSandboxAssessed(value: unknown, label: string): SandboxAssessedPayload {
-  const raw = readObject(value, label);
-  const mode = readString(raw.mode, `${label}.mode`);
-  if (mode !== "bwrap" && mode !== "none") {
-    fail("invalid_event", `${label}.mode must be bwrap or none`);
-  }
-  const bwrapPath = readOptionalString(raw.bwrapPath, `${label}.bwrapPath`);
-  return {
-    mode: mode as SandboxMode,
-    available: readBool(raw.available, `${label}.available`),
-    detail: readString(raw.detail, `${label}.detail`),
-    ...(bwrapPath === undefined ? {} : { bwrapPath }),
-  };
-}
-
-function readSecretAccessed(value: unknown, label: string): SecretAccessedPayload {
-  const raw = readObject(value, label);
-  const approvalId = readOptionalString(raw.approvalId, `${label}.approvalId`);
-  return {
-    name: readString(raw.name, `${label}.name`),
-    detail: readString(raw.detail, `${label}.detail`),
-    ...(approvalId === undefined ? {} : { approvalId }),
   };
 }
 
@@ -1029,10 +890,8 @@ function readPayload(type: TaskEventType, project: string, taskId: string, value
           : { turns: readInt(raw.turns, "agent.transport.turns", 0) }),
       };
     }
-    case "task.reported":
-      return { report: parseAgentReport(raw.report) };
-    case "task.input_answered":
-      return { answer: readString(raw.answer, "task.input_answered.answer") };
+    case "task.settled":
+      return { summary: readString(raw.summary, "task.settled.summary") };
     case "verification.completed":
       return readManifest(raw);
     case "approval.requested":
@@ -1044,17 +903,6 @@ function readPayload(type: TaskEventType, project: string, taskId: string, value
       return readApprovalUsed(raw, type);
     case "approval.expired":
       return readApprovalExpired(raw, type);
-    case "capability.granted":
-    case "capability.denied":
-      return readCapabilityEvent(raw, type);
-    case "guard.blocked":
-      return readGuardBlocked(raw, type);
-    case "scope.violation":
-      return readScopeViolation(raw, type);
-    case "sandbox.assessed":
-      return readSandboxAssessed(raw, type);
-    case "secret.accessed":
-      return readSecretAccessed(raw, type);
     case "task.succeeded":
       return {
         ...(raw.summary === undefined
@@ -1255,8 +1103,4 @@ export function decodeEvent(text: string): AnyEvent {
     throw new ProtocolError("invalid_event_json", `event is not valid JSON: ${message}`);
   }
   return parseEvent(value);
-}
-
-export function reportLeaseOf(event: EventBase): LeaseRef {
-  return { taskId: event.taskId, attempt: event.attempt, leaseEpoch: event.leaseEpoch };
 }

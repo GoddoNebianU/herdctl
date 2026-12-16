@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { RpcClient, RpcFailure, startDaemon, type Daemon } from "../packages/daemon/src/index";
-import { planDocument, type SchedulerStatus } from "../packages/scheduler/src/index";
+import { planDocument } from "../packages/core/src/index";
+import type { SchedulerStatus } from "../packages/scheduler/src/index";
 import { ManualExecutor, makePlan, tempDir, waitUntil } from "./support/scheduler-fixture";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -16,7 +17,7 @@ function plan(project = "rpc") {
 }
 
 describe("scheduler RPC surface", () => {
-  test("start, status, fenced report, stop and submit after restart", async () => {
+  test("start, status, stop and submit after restart", async () => {
     const dir = tempDir("herdctl-rpc-sched-");
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     const socketPath = join(dir, "d.sock");
@@ -45,33 +46,13 @@ describe("scheduler RPC surface", () => {
     expect(status.config.maxAgents).toBe(1);
     const lease = status.leases[0]!;
     expect(lease.epoch).toBe(1);
-
-    const stale = await client.call<{ accepted: boolean; reason: string }>("task.report", {
-      report: {
-        v: 1,
-        taskId: "rpc/a",
-        attempt: 0,
-        leaseEpoch: 0,
-        idempotencyKey: "rpc/a:0:progress:stale",
-        kind: "progress",
-        payload: { summary: "stale" },
-      },
-    });
-    expect(stale.accepted).toBe(false);
-    expect(stale.reason).toBe("stale_lease");
-
-    const current = await client.call<{ accepted: boolean; state: string }>("task.report", {
-      report: {
-        v: 1,
-        taskId: "rpc/a",
-        attempt: 0,
-        leaseEpoch: lease.epoch,
-        idempotencyKey: "rpc/a:0:progress:current",
-        kind: "progress",
-        payload: { summary: "working" },
-      },
-    });
-    expect(current.accepted).toBe(true);
+    try {
+      await client.call("task.report", {});
+      throw new Error("expected task.report to be removed");
+    } catch (error) {
+      expect(error).toBeInstanceOf(RpcFailure);
+      if (error instanceof RpcFailure) expect(error.code).toBe(-32601);
+    }
 
     const stopped = await client.call<SchedulerStatus>("schedule.stop", { drainMs: 0 });
     expect(stopped.running).toBe(false);

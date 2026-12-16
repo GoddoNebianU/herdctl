@@ -9,7 +9,6 @@ export const TASK_STATES = [
   "queued",
   "leased",
   "running",
-  "awaiting_input",
   "verifying",
   "awaiting_approval",
   "succeeded",
@@ -40,8 +39,7 @@ export const TASK_TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>>
   proposed: ["queued", "canceled"],
   queued: ["leased", "blocked", "canceled", "skipped"],
   leased: ["running", "failed"],
-  running: ["awaiting_input", "verifying", "failed", "canceled"],
-  awaiting_input: ["running", "failed"],
+  running: ["verifying", "failed", "canceled"],
   verifying: ["queued", "awaiting_approval", "succeeded", "failed", "skipped"],
   awaiting_approval: ["succeeded", "failed", "queued"],
   blocked: ["queued"],
@@ -57,6 +55,15 @@ export function isTaskState(value: unknown): value is TaskState {
 
 export function isTerminalState(state: TaskState): state is TerminalTaskState {
   return TERMINAL.has(state);
+}
+
+/** Work that still needs the run loop; an approval is a settled stop. */
+export function isUnsettledState(state: TaskState): boolean {
+  return state === "proposed" ||
+    state === "queued" ||
+    state === "leased" ||
+    state === "running" ||
+    state === "verifying";
 }
 
 export function assertTaskState(value: unknown): asserts value is TaskState {

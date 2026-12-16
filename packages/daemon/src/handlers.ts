@@ -6,32 +6,24 @@
  * evidence manifest and records the gate verdict. `schedule.start`
  * refuses without a configured executor, so no scheduler run is faked here.
  */
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import {
   ACTOR_KINDS,
   AUDIT_QUERY_MAX_LIMIT,
-  capabilityDecision,
-  capabilitySummary,
-  compileCapabilityManifest,
-  canonicalJson,
   canTransition,
+  evidenceDirFor,
   isAuditEventType,
-  isCapabilityName,
   isTerminalState,
-  parseAgentReport,
   nodeToJson,
-  sandboxSummary,
+  sha256,
   taskIdFor,
   validatePlan,
   CoreError,
   type AuditEventType,
-  type CapabilityManifest,
   type EventActor,
   type PlanGate,
   type AnyEvent,
   type PlanNode,
-  type SandboxAssessment,
-  type SandboxMode,
   type TaskEvent,
   type TaskProjection,
 } from "../../core/src/index";
@@ -43,11 +35,7 @@ import {
   type CheckSpec,
   type VerificationIdentity,
 } from "../../verify/src/index";
-import {
-  StoreError,
-  sha256,
-  type EventStore,
-} from "../../store/src/index";
+import { StoreError, type EventStore } from "../../store/src/index";
 import { PolicyService } from "./policy";
 import {
   IntegrationError,
@@ -61,7 +49,6 @@ import {
   type IntegrationScope,
   type IntegrationItemStatus,
 } from "../../integration/src/index";
-import { probeSandbox } from "./sandbox";
 import { auditQueryView, getTaskView, listTaskViews, type TaskView } from "./reads";
 import {
   Scheduler,
@@ -116,8 +103,6 @@ export interface DaemonCoreOptions {
   pid: number;
   startedAt: string;
   now?: () => string;
-  /** Probe result; omitted means probe the host once at construction. */
-  sandbox?: SandboxAssessment;
   /** Called after a successful `daemon.shutdown` response is queued. */
   onShutdown?: () => void;
   /** Transport/check-runner implementation; absent means nothing can start. */
@@ -161,7 +146,6 @@ export interface DaemonStatus {
     pendingRefusals: number;
   };
   budgets: { wallMs: number; costUsd: number; tokens: number };
-  sandbox: { mode: SandboxMode; available: boolean };
   store: {
     schemaVersion: number;
     events: number;
@@ -405,11 +389,9 @@ export class DaemonCore {
   private readonly integration: IntegrationManager;
   readonly scheduler: Scheduler;
   private readonly policy: PolicyService;
-  private sandbox: SandboxAssessment;
 
   constructor(private readonly options: DaemonCoreOptions) {
     this.now = options.now ?? (() => new Date().toISOString());
-    this.sandbox = options.sandbox ?? probeSandbox({ now: this.now });
     this.repoRoot = options.repoRoot ?? process.cwd();
     this.integration = new IntegrationManager({
       store: options.store,
@@ -420,7 +402,6 @@ export class DaemonCore {
     this.policy = new PolicyService({
       store: options.store,
       now: this.now,
-      sandbox: this.sandbox,
       subjects: (taskId) => {
         const item = this.integration.subjectForTaskId(taskId);
         return item === null
@@ -541,7 +522,6 @@ export class DaemonCore {
     this.handlers.set("task.retry", (params) => this.retryTask(params));
     this.handlers.set("task.cleanup", (params) => this.cleanupTask(params));
     this.handlers.set("task.verify", (params) => this.verifyTask(params));
-    this.handlers.set("task.report", (params) => this.taskReport(params));
     this.handlers.set("scheduler.status", () => this.scheduler.status());
     this.handlers.set("schedule.start", () => this.scheduleStart());
     this.handlers.set("schedule.stop", (params) => this.scheduleStop(params));
@@ -549,10 +529,6 @@ export class DaemonCore {
     this.handlers.set("event.replay", (params) => this.replayEvents(params));
     this.handlers.set("doctor.run", () => this.doctor());
     this.handlers.set("stats.query", () => this.stats());
-    this.handlers.set("policy.manifest", (params) => this.policyManifest(params));
-    this.handlers.set("policy.check", (params) => this.policyCheck(params));
-    this.handlers.set("policy.grant", (params) => this.policyGrant(params));
-    this.handlers.set("policy.authorize", (params) => this.policyAuthorize(params));
     this.handlers.set("integration.enqueue", (params) => this.integrationEnqueue(params));
     this.handlers.set("integration.prepare", (params) => this.integrationPrepare(params));
     this.handlers.set("integration.apply", (params) => this.integrationApply(params));
@@ -566,11 +542,7 @@ export class DaemonCore {
     this.handlers.set("approval.use", (params) => this.approvalUse(params));
     this.handlers.set("approval.list", (params) => this.approvalList(params));
     this.handlers.set("approval.expire", (params) => this.approvalExpire(params));
-    this.handlers.set("guard.check", (params) => this.guardCheck(params));
-    this.handlers.set("secret.access", (params) => this.secretAccess(params));
     this.handlers.set("audit.query", (params) => this.auditQuery(params));
-    this.handlers.set("sandbox.status", (params) => this.sandboxStatus(params));
-    this.handlers.set("sandbox.assess", (params) => this.sandboxAssess(params));
   }
 
   private async scheduleStart(): Promise<SchedulerStatus> {
@@ -597,14 +569,6 @@ export class DaemonCore {
 
   private scheduleTick(): Promise<TickResult> {
     return this.scheduler.tick();
-  }
-
-  private taskReport(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const raw = record.report ?? record;
-    const report = parseAgentReport(raw);
-    const agentId = readStringField(record, "agentId", "params", true);
-    return this.scheduler.applyReport(report, agentId);
   }
 
   private ping(): unknown {
@@ -634,7 +598,7 @@ export class DaemonCore {
     for (const entry of entries) {
       const state = entry.projection.state;
       byState[state] = (byState[state] ?? 0) + 1;
-      if (state === "running" || state === "awaiting_input" || state === "verifying" || state === "awaiting_approval") {
+      if (state === "running" || state === "verifying" || state === "awaiting_approval") {
         running += 1;
       } else if (isTerminalState(state)) {
         terminal += 1;
@@ -668,7 +632,6 @@ export class DaemonCore {
         pendingRefusals: scheduler.refusals.length,
       },
       budgets: { wallMs: 0, costUsd: 0, tokens: 0 },
-      sandbox: { mode: this.sandbox.mode, available: this.sandbox.available },
       store: {
         schemaVersion: storeStats.schemaVersion,
         events: storeStats.events,
@@ -1078,13 +1041,11 @@ export class DaemonCore {
   }
 
   private defaultEvidenceDir(projection: TaskProjection): string {
-    const safe = (value: string): string => value.replace(/[^A-Za-z0-9._-]+/g, "_");
-    return join(
+    return evidenceDirFor(
       dirname(this.options.dbPath),
-      "evidence",
-      safe(projection.project),
-      safe(projection.nodeId),
-      String(projection.attempt),
+      projection.project,
+      projection.nodeId,
+      projection.attempt,
     );
   }
 
@@ -1138,49 +1099,6 @@ export class DaemonCore {
       wallMs: Math.max(0, Date.parse(this.now()) - Date.parse(this.options.startedAt)),
       budgetsEnforced: false,
     };
-  }
-
-  private planContextFor(taskId: string): {
-    projection: TaskProjection;
-    node: PlanNode;
-    baseDir: string;
-  } {
-    const projection = this.requireProjection(taskId);
-    const plan = this.plans.get(projection.project);
-    const node = plan?.nodes.find((candidate) => candidate.id === projection.nodeId) ?? null;
-    if (plan === undefined || node === null) {
-      throw new RpcFailure(
-        RPC_ERROR_CODES.notFound,
-        `plan/node for task "${taskId}" is not registered; register the plan before compiling capabilities`,
-        { taskId },
-      );
-    }
-    return {
-      projection,
-      node,
-      baseDir: plan.path === null ? process.cwd() : dirname(plan.path),
-    };
-  }
-
-  private capabilityManifestFor(taskId: string, attempt: number): CapabilityManifest {
-    const { projection, node, baseDir } = this.planContextFor(taskId);
-    if (projection.attempt !== attempt) {
-      throw new RpcFailure(
-        RPC_ERROR_CODES.invalidState,
-        `task ${taskId} is on attempt ${projection.attempt}, not ${attempt}`,
-        { state: projection.state, attempt: projection.attempt },
-      );
-    }
-    return compileCapabilityManifest({
-      subject: node.role,
-      taskId,
-      attempt,
-      baseDir,
-      worktree: node.worktree,
-      readScope: node.readScope,
-      writeScope: node.writeScope,
-      sandbox: this.sandbox.mode,
-    });
   }
 
   private subjectOrProjection(
@@ -1277,7 +1195,6 @@ export class DaemonCore {
       policy: this.policy,
       taskId: integrationApprovalTaskId(item.project, item.itemId),
       attempt: item.attempt,
-      baseDir: this.repoRoot,
       token,
       ...(identity === undefined ? {} : { identity }),
     });
@@ -1476,160 +1393,6 @@ export class DaemonCore {
     return { schema: "herd.integration.list", items };
   }
 
-  private policyManifest(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const taskId = readStringField(record, "taskId", "params");
-    if (taskId === undefined) {
-      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
-    }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
-    const manifest = this.capabilityManifestFor(taskId, attempt);
-    return {
-      schema: "herd.capabilities",
-      taskId,
-      attempt,
-      manifestHash: sha256(canonicalJson(manifest)),
-      manifest,
-    };
-  }
-
-  private policyCheck(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const taskId = readStringField(record, "taskId", "params");
-    const capability = readStringField(record, "capability", "params");
-    if (taskId === undefined || capability === undefined) {
-      throw new RpcFailure(
-        RPC_ERROR_CODES.invalidParams,
-        "params.taskId and params.capability are required",
-      );
-    }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
-    const actor = readActor(record, "params", { kind: "agent", id: "policy-check" });
-    const manifest = this.capabilityManifestFor(taskId, attempt);
-    const path = readStringField(record, "path", "params", true);
-    const secret = readStringField(record, "secret", "params", true);
-    const tool = readStringField(record, "tool", "params", true);
-    const decision = capabilityDecision(manifest, {
-      capability,
-      taskId,
-      attempt,
-      ...(path === undefined ? {} : { path }),
-      ...(secret === undefined ? {} : { secret }),
-      ...(tool === undefined ? {} : { tool }),
-    });
-    if (!decision.allowed) {
-      this.policy.recordCapability({
-        actor,
-        manifest,
-        capability,
-        decision: "denied",
-        detail: decision.reason,
-        reason: decision.reason,
-      });
-      if (
-        (capability === "repo.read" || capability === "worktree.write") &&
-        path !== undefined
-      ) {
-        this.policy.recordScopeViolation({
-          actor,
-          taskId,
-          attempt,
-          path,
-          roots:
-            capability === "repo.read"
-              ? manifest.filesystem.read
-              : manifest.filesystem.write,
-          capability,
-          detail: decision.reason,
-        });
-      }
-    } else if (record.record === true) {
-      this.policy.recordCapability({
-        actor,
-        manifest,
-        capability,
-        decision: "granted",
-        detail: decision.reason,
-      });
-    }
-    return {
-      schema: "herd.capability",
-      capability,
-      decision: decision.decision,
-      allowed: decision.allowed,
-      requiresApproval: decision.requiresApproval,
-      reason: decision.reason,
-      manifestHash: sha256(canonicalJson(manifest)),
-    };
-  }
-
-  private policyGrant(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const taskId = readStringField(record, "taskId", "params");
-    if (taskId === undefined) {
-      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
-    }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
-    const actor = readActor(record, "params", { kind: "daemon", id: "policy" });
-    const manifest = this.capabilityManifestFor(taskId, attempt);
-    this.policy.recordCapability({
-      actor,
-      manifest,
-      capability: "manifest",
-      decision: "granted",
-      detail: capabilitySummary(manifest),
-      scope: manifest.grants,
-    });
-    return {
-      schema: "herd.capabilities",
-      taskId,
-      attempt,
-      manifestHash: sha256(canonicalJson(manifest)),
-      manifest,
-    };
-  }
-
-  private policyAuthorize(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const taskId = readStringField(record, "taskId", "params");
-    const capability = readStringField(record, "capability", "params");
-    if (taskId === undefined || capability === undefined) {
-      throw new RpcFailure(
-        RPC_ERROR_CODES.invalidParams,
-        "params.taskId and params.capability are required",
-      );
-    }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
-    const actor = readActor(record, "params", { kind: "agent", id: "policy-check" });
-    const manifest = this.capabilityManifestFor(taskId, attempt);
-    const path = readStringField(record, "path", "params", true);
-    const secret = readStringField(record, "secret", "params", true);
-    const tool = readStringField(record, "tool", "params", true);
-    const approvalToken = readStringField(record, "approvalToken", "params", true);
-    const identity = readStringField(record, "identity", "params", true);
-    const scope = readStringArrayField(record, "scope", "params");
-    return this.policy.authorize({
-      actor,
-      manifest,
-      request: {
-        capability,
-        taskId,
-        attempt,
-        ...(path === undefined ? {} : { path }),
-        ...(secret === undefined ? {} : { secret }),
-        ...(tool === undefined ? {} : { tool }),
-      },
-      ...(approvalToken === undefined ? {} : { approvalToken }),
-      ...(identity === undefined ? {} : { identity }),
-      ...(scope === undefined ? {} : { scope }),
-      record: record.record === true,
-    });
-  }
-
   private approvalRequest(params: unknown): unknown {
     const record = readRecord(params, "params");
     const taskId = readStringField(record, "taskId", "params");
@@ -1736,88 +1499,6 @@ export class DaemonCore {
     return this.policy.expireApprovals(taskId);
   }
 
-  private guardCheck(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const command = readStringField(record, "command", "params");
-    if (command === undefined) {
-      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.command is required");
-    }
-    const taskId = readStringField(record, "taskId", "params", true);
-    const identity = readStringField(record, "identity", "params", true);
-    const approvalToken = readStringField(record, "approvalToken", "params", true);
-    const actor = readActor(record, "params", { kind: "agent", id: "guard" });
-    const requestedAttempt =
-      record.attempt === undefined || record.attempt === null
-        ? undefined
-        : readIntField(record, "attempt", "params");
-    let cwd = readStringField(record, "cwd", "params", true);
-    let writableRoots = readStringArrayField(record, "writableRoots", "params");
-    let attempt = requestedAttempt;
-
-    if (taskId !== undefined) {
-      // A task-scoped guard must derive the worktree and write roots from the
-      // registered plan, never from the caller: otherwise an agent could widen
-      // its own roots and make every containment check meaningless.
-      const { projection, node, baseDir } = this.planContextFor(taskId);
-      attempt = requestedAttempt ?? projection.attempt;
-      const manifest = this.capabilityManifestFor(taskId, attempt);
-      cwd = resolve(baseDir, node.worktree);
-      writableRoots = manifest.filesystem.write;
-    }
-    cwd = cwd ?? process.cwd();
-    return this.policy.guardCheck({
-      actor,
-      command,
-      cwd,
-      ...(writableRoots === undefined ? {} : { writableRoots }),
-      homeDir: process.env.HOME ?? "/root",
-      ...(taskId === undefined ? {} : { taskId }),
-      ...(attempt === undefined ? {} : { attempt }),
-      ...(identity === undefined ? {} : { identity }),
-      ...(approvalToken === undefined ? {} : { approvalToken }),
-    });
-  }
-
-  private secretAccess(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const taskId = readStringField(record, "taskId", "params");
-    const name = readStringField(record, "name", "params");
-    const identity = readStringField(record, "identity", "params");
-    const token = readStringField(record, "token", "params");
-    if (taskId === undefined || name === undefined || identity === undefined || token === undefined) {
-      throw new RpcFailure(
-        RPC_ERROR_CODES.invalidParams,
-        "params.taskId, params.name, params.identity and params.token are required",
-      );
-    }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
-    const actor = readActor(record, "params", { kind: "agent", id: "client" });
-    const used = this.policy.useApproval({
-      actor,
-      token,
-      taskId,
-      attempt,
-      action: "secret",
-      scope: [name],
-      identity,
-    });
-    this.policy.recordSecretAccess({
-      actor,
-      taskId,
-      attempt,
-      name,
-      approvalId: used.approvalId,
-      detail: `secret "${name}" accessed under approval ${used.approvalId}`,
-    });
-    return {
-      schema: "herd.secret",
-      name,
-      approvalId: used.approvalId,
-      usedAt: used.usedAt,
-    };
-  }
-
   private auditQuery(params: unknown): unknown {
     const record = readRecord(params, "params");
     const taskId = readStringField(record, "taskId", "params", true);
@@ -1852,26 +1533,5 @@ export class DaemonCore {
     });
   }
 
-  private sandboxStatus(params: unknown): unknown {
-    readRecord(params, "params");
-    return { schema: "herd.sandbox", assessment: this.sandbox };
-  }
-
-  private sandboxAssess(params: unknown): unknown {
-    const record = readRecord(params, "params");
-    const taskId = readStringField(record, "taskId", "params");
-    if (taskId === undefined) {
-      throw new RpcFailure(RPC_ERROR_CODES.invalidParams, "params.taskId is required");
-    }
-    const projection = this.requireProjection(taskId);
-    const attempt = readIntField(record, "attempt", "params", projection.attempt);
-    const actor = readActor(record, "params", { kind: "daemon", id: "sandbox" });
-    const result = this.policy.assessSandbox({ actor, taskId, attempt });
-    return {
-      schema: "herd.sandbox",
-      assessment: result.assessment,
-      seq: result.seq,
-    };
-  }
 }
 

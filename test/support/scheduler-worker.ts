@@ -7,8 +7,9 @@
  */
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { planDocument } from "../../packages/core/src/index";
 import { startDaemon } from "../../packages/daemon/src/index";
-import { planDocument, ScriptedExecutor } from "../../packages/scheduler/src/index";
+import { ScriptedExecutor } from "../../packages/scheduler/src/index";
 import { makePlan } from "./scheduler-fixture";
 
 const argv = process.argv.slice(2);

@@ -99,16 +99,6 @@ export class ProtocolError extends CoreError {
   }
 }
 
-/** A capability the manifest does not grant, or a resource outside its scope. */
-export class CapabilityError extends CoreError {
-  constructor(
-    public readonly capability: string,
-    reason: string,
-  ) {
-    super("capability_denied", `capability "${capability}" denied: ${reason}`);
-  }
-}
-
 /** An approval that is missing, expired, already used or bound elsewhere. */
 export class ApprovalError extends CoreError {
   constructor(

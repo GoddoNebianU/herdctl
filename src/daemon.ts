@@ -16,13 +16,12 @@ import {
   startDaemon,
   type Daemon,
 } from "../packages/daemon/src/index";
-import { sha256 } from "../packages/store/src/index";
+import { sha256 } from "../packages/core/src/index";
 import {
   SupervisorLockError,
   type SchedulerConfig,
 } from "../packages/scheduler/src/index";
 import { HerdError } from "./errors";
-import { storePath } from "./observability";
 import { stateRoot } from "./plan";
 
 function runtimeBase(env: NodeJS.ProcessEnv): string {
@@ -47,15 +46,6 @@ export function daemonSocketPath(env: NodeJS.ProcessEnv = process.env): string {
   const candidate = join(runtimeBase(env), "herdctl", `${digest}.sock`);
   if (Buffer.byteLength(candidate, "utf8") <= 100) return candidate;
   return join(tmpdir(), "herdctl", `${digest}.sock`);
-}
-
-export function daemonPaths(env: NodeJS.ProcessEnv = process.env): {
-  socketPath: string;
-  dbPath: string;
-  lockPath: string;
-} {
-  const socketPath = daemonSocketPath(env);
-  return { socketPath, dbPath: storePath(env), lockPath: `${socketPath}.lock` };
 }
 
 export function dialOrThrow(socketPath: string): Promise<RpcClient> {

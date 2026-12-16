@@ -12,20 +12,20 @@ import {
   canonicalJson,
   isTerminalState,
   nodeToJson,
+  planDocument,
   scopesOverlap,
+  sha256,
   validatePlan,
-  type AgentReport,
   type EventActor,
   type Plan,
   type PlanNode,
   type TaskProjection,
   type VerificationManifestInput,
 } from "../../core/src/index";
-import {
-  sha256,
-  type EventStore,
-  type LeaseRecord,
-  type StoredPlanRecord,
+import type {
+  EventStore,
+  LeaseRecord,
+  StoredPlanRecord,
 } from "../../store/src/index";
 import {
   resolveSchedulerConfig,
@@ -45,7 +45,7 @@ import {
   killProcessTree,
   pidMatches,
   processStartTicks,
-} from "./proc";
+} from "../../transport/src/proc";
 import type {
   AttemptContext,
   AttemptExecutor,
@@ -170,14 +170,6 @@ export interface TickResult {
   expired: string[];
 }
 
-export interface ReportResult {
-  accepted: boolean;
-  reason: string | null;
-  seq: number | null;
-  state: string | null;
-  duplicate: boolean;
-}
-
 interface ActiveAttempt {
   context: AttemptContext;
   controller: AbortController;
@@ -207,38 +199,6 @@ export function registeredPlanHash(plan: Plan): string {
       nodes: plan.nodes.map((node) => nodeToJson(node)),
     }),
   );
-}
-
-/** Serialised plan document that `validatePlan` can read back losslessly. */
-export function planDocument(plan: Plan): Record<string, unknown> {
-  return {
-    version: plan.version,
-    project: plan.project,
-    nodes: plan.nodes.map((node) => ({
-      id: node.id,
-      title: node.title,
-      role: node.role,
-      needs: [...node.needs],
-      write_scope: [...node.writeScope],
-      read_scope: [...node.readScope],
-      worktree: node.worktree,
-      ...(node.branch === null ? {} : { branch: node.branch }),
-      artifacts: [...node.artifacts],
-      checks: node.checks.map((check) =>
-        check.name === null ? { run: check.run } : { name: check.name, run: check.run },
-      ),
-      budget: {
-        ...(node.budget.maxTurns === undefined ? {} : { max_turns: node.budget.maxTurns }),
-        ...(node.budget.maxMinutes === undefined ? {} : { max_minutes: node.budget.maxMinutes }),
-        ...(node.budget.maxTokens === undefined ? {} : { max_tokens: node.budget.maxTokens }),
-        ...(node.budget.stopAfter === undefined ? {} : { stop_after: node.budget.stopAfter }),
-      },
-      gate: node.gate,
-      ...(node.parallelGroup === null ? {} : { parallel_group: node.parallelGroup }),
-      on_fail: node.onFail,
-      status: node.status,
-    })),
-  };
 }
 
 let instanceSeq = 0;
@@ -406,7 +366,6 @@ export class Scheduler {
           queue.leased += 1;
           break;
         case "running":
-        case "awaiting_input":
         case "verifying":
           queue.running += 1;
           break;
@@ -572,7 +531,7 @@ export class Scheduler {
 
     for (const entry of this.store.listProjectionEntries()) {
       const projection = entry.projection;
-      if (!["leased", "running", "awaiting_input", "verifying"].includes(projection.state)) continue;
+      if (!["leased", "running", "verifying"].includes(projection.state)) continue;
       if (live.has(projection.taskId)) continue;
       const node = this.nodeFor(projection.project, projection.nodeId);
       const result = this.store.failAttempt({
@@ -1191,27 +1150,18 @@ export class Scheduler {
       return;
     }
     if (projection.state === "running") {
-      const report: AgentReport = {
-        v: 1,
-        taskId: entry.context.taskId,
-        attempt: entry.attempt,
-        leaseEpoch: entry.leaseEpoch,
-        idempotencyKey: `${entry.context.taskId}:${entry.attempt}:settled:${entry.leaseEpoch}`,
-        kind: "settled",
-        payload: { summary: result.summary, changedPaths: [], claims: [] },
-      };
       try {
         this.store.appendEvent({
-          type: "task.reported",
+          type: "task.settled",
           project: entry.context.project,
           taskId: entry.context.taskId,
           attempt: entry.attempt,
           leaseEpoch: entry.leaseEpoch,
           actor: actor("agent", `agent:${entry.context.taskId}`),
           reason: "agent settled; completion is still unverified",
-          idempotencyKey: report.idempotencyKey,
+          idempotencyKey: `${entry.context.taskId}:${entry.attempt}:settled:${entry.leaseEpoch}`,
           ts: this.nowIso(),
-          payload: { report },
+          payload: { summary: result.summary },
         });
       } catch (error) {
         if (!isStaleProjectionError(error)) throw error;
@@ -1281,67 +1231,6 @@ export class Scheduler {
             : "verifying",
       endedAt: isTerminalState(finalState) || finalState === "awaiting_approval" ? this.nowIso() : null,
     });
-  }
-
-  /** Apply an agent report with lease-epoch fencing. */
-  applyReport(report: AgentReport, agentId?: string): ReportResult {
-    const lease = this.store.getLease(report.taskId);
-    if (lease === null) {
-      this.store.recordDiagnostic({
-        project: report.taskId.split("/")[0] ?? "",
-        taskId: report.taskId,
-        code: "stale_report",
-        message: "report arrived without a live lease",
-      });
-      return { accepted: false, reason: "no_live_lease", seq: null, state: null, duplicate: false };
-    }
-    if (report.leaseEpoch !== lease.epoch || report.attempt !== lease.attempt) {
-      this.store.recordDiagnostic({
-        project: lease.project,
-        taskId: report.taskId,
-        code: "stale_report",
-        message:
-          `report ${report.attempt}:${report.leaseEpoch} does not match live lease ` +
-          `${lease.attempt}:${lease.epoch}; rejected, never applied`,
-      });
-      return { accepted: false, reason: "stale_lease", seq: null, state: null, duplicate: false };
-    }
-    if (report.kind === "heartbeat") {
-      this.store.heartbeatLease(report.taskId, lease.epoch, this.nowIso(), this.config.leaseTtlMs);
-      const projection = this.store.getProjection(report.taskId);
-      return {
-        accepted: true,
-        reason: null,
-        seq: projection?.seq ?? null,
-        state: projection?.state ?? null,
-        duplicate: false,
-      };
-    }
-    try {
-      const result = this.store.appendEvent({
-        type: "task.reported",
-        project: lease.project,
-        taskId: report.taskId,
-        attempt: report.attempt,
-        leaseEpoch: report.leaseEpoch,
-        actor: actor("agent", agentId ?? `agent:${report.taskId}`),
-        reason: `agent report: ${report.kind}`,
-        idempotencyKey: report.idempotencyKey,
-        ts: this.nowIso(),
-        payload: { report },
-      });
-      const projection = this.store.getProjection(report.taskId);
-      return {
-        accepted: true,
-        reason: null,
-        seq: result.event.seq,
-        state: projection?.state ?? null,
-        duplicate: result.duplicate,
-      };
-    } catch (error) {
-      const code = error instanceof Error && "code" in error ? String(error.code) : "rejected";
-      return { accepted: false, reason: code, seq: null, state: null, duplicate: false };
-    }
   }
 
   /** Stop one attempt after the caller already appended `task.canceled`. */

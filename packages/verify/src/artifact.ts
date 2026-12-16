@@ -7,8 +7,8 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { sha256File } from "../../core/src/index";
 import { ArtifactError } from "./errors";
-import { sha256File } from "./hash";
 import type { ArtifactEvidence } from "./types";
 
 export interface RegisterArtifactOptions {

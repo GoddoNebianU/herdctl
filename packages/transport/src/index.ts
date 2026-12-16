@@ -8,8 +8,5 @@ export * from "./types";
 export * from "./budgets";
 export * from "./codec";
 export * from "./proc";
-export * from "./recorder";
 export * from "./registry";
-export * from "./retry";
-export * from "./recovery";
 export * from "./transport";

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeScope, parseScope, scopeCoversPath, scopesOverlap } from "../src/scope";
+import { normalizeScope, parseScope, scopeCoversPath, scopesOverlap } from "../packages/core/src/index";
 
 function expectOverlap(left: string, right: string, expected: boolean): void {
   expect(scopesOverlap(left, right)).toBe(expected);

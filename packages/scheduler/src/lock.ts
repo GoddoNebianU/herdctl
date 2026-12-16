@@ -5,7 +5,7 @@
  * (pid + start time), never on a bare timeout.
  */
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { pidMatches, processStartTicks } from "./proc";
+import { pidMatches, processStartTicks } from "../../transport/src/proc";
 
 export class SupervisorLockError extends Error {
   constructor(

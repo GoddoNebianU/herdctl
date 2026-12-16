@@ -9,6 +9,7 @@
  */
 import { existsSync, readdirSync, rmSync, rmdirSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
+import { evidenceDirFor } from "../packages/core/src/index";
 import { isManagedAttemptPath } from "../packages/scheduler/src/index";
 import type { AttemptRecord, EventStore } from "../packages/store/src/index";
 import { RETENTION_POLICY } from "./observability";
@@ -135,12 +136,7 @@ export function collectGarbage(options: GcOptions): GcReport {
     const evidenceDir =
       projection === null
         ? null
-        : join(
-            evidenceRoot,
-            projection.project.replace(/[^A-Za-z0-9._-]+/g, "_"),
-            projection.nodeId.replace(/[^A-Za-z0-9._-]+/g, "_"),
-            String(attempt.attempt),
-          );
+        : evidenceDirFor(stateRoot, projection.project, projection.nodeId, attempt.attempt);
 
     let worktreeAction: GcAttemptResult["worktreeAction"] = "none";
     let detail: string | undefined;

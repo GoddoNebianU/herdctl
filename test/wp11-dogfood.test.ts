@@ -6,7 +6,7 @@ import {
   IntegrationManager,
   type ApprovalHook,
 } from "../packages/integration/src/index";
-import { planDocument } from "../packages/scheduler/src/index";
+import { planDocument } from "../packages/core/src/index";
 import {
   openStore,
   type EventStore,
@@ -182,7 +182,7 @@ describe("Dogfood: two-node plan through the transport and verification", () => 
         writeFileSync(join(cwd, "reports", "test.txt"), "green\n");
       }
     });
-    const executor = new OmpAttemptExecutor({ stateDir, repoRoot: repo, transport });
+    const executor = new OmpAttemptExecutor({ stateDir, transport });
     const dbPath = join(base, "events.db");
     const host = EmbeddedHost.open({
       dbPath,

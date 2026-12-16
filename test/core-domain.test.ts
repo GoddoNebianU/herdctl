@@ -5,7 +5,6 @@ import {
   ProtocolError,
   StaleAttemptError,
   StaleEpochError,
-  StaleLeaseError,
   TerminalStateError,
   UnknownStateError,
   UnsupportedVersionError,
@@ -14,7 +13,6 @@ import {
   TERMINAL_TASK_STATES,
   applyTaskEvent,
   assertReopen,
-  assertReportMatchesLease,
   assertTaskState,
   assertTransition,
   canReopen,
@@ -23,11 +21,8 @@ import {
   decodeTaskEvent,
   encodeTaskEvent,
   foldTaskEvents,
-  isBlockingQuestion,
   isTerminalState,
-  parseAgentReport,
   parseTaskEvent,
-  type AgentReport,
   type EventBase,
   type TaskEvent,
   type TaskEventPayloads,
@@ -85,30 +80,6 @@ class Log {
   }
 }
 
-function settledReport(attempt = 0, leaseEpoch = 1, key = "report:settled"): AgentReport {
-  return parseAgentReport({
-    v: 1,
-    taskId: "demo/a",
-    attempt,
-    leaseEpoch,
-    idempotencyKey: key,
-    kind: "settled",
-    payload: { summary: "done", changedPaths: ["src/a.ts"], claims: [] },
-  });
-}
-
-function progressReport(attempt = 0, leaseEpoch = 1): AgentReport {
-  return parseAgentReport({
-    v: 1,
-    taskId: "demo/a",
-    attempt,
-    leaseEpoch,
-    idempotencyKey: "report:progress",
-    kind: "progress",
-    payload: { summary: "half", percent: 50 },
-  });
-}
-
 function greenManifest(overrides: Partial<VerificationManifestInput> = {}): VerificationManifestInput {
   return {
     gate: "auto",
@@ -146,7 +117,7 @@ function started(): Log {
 
 function verifying(): Log {
   const log = started();
-  log.add("task.reported", { report: settledReport() }, { leaseEpoch: 1 });
+  log.add("task.settled", { summary: "done" }, { leaseEpoch: 1 });
   return log;
 }
 
@@ -170,8 +141,7 @@ const RFC_EDGES: Readonly<Record<TaskState, readonly TaskState[]>> = {
   proposed: ["queued", "canceled"],
   queued: ["leased", "blocked", "canceled", "skipped"],
   leased: ["running", "failed"],
-  running: ["awaiting_input", "verifying", "failed", "canceled"],
-  awaiting_input: ["running", "failed"],
+  running: ["verifying", "failed", "canceled"],
   verifying: ["queued", "awaiting_approval", "succeeded", "failed", "skipped"],
   awaiting_approval: ["succeeded", "failed", "queued"],
   blocked: ["queued"],
@@ -211,9 +181,6 @@ describe("task FSM", () => {
       { from: "blocked", to: "queued", build: () => { const l = queued(); l.add("task.blocked", { reason: "dep" }); l.add("task.unblocked", {}); return l; } },
       { from: "leased", to: "running", build: () => { const l = leased(); l.add("task.started", {}, { leaseEpoch: 1 }); return l; } },
       { from: "leased", to: "failed", build: () => { const l = leased(); l.add("task.failed", { code: "spawn", message: "no pid", retryable: true }, { leaseEpoch: 1 }); return l; } },
-      { from: "running", to: "awaiting_input", build: () => { const l = started(); l.add("task.reported", { report: parseAgentReport({ v: 1, taskId: "demo/a", attempt: 0, leaseEpoch: 1, idempotencyKey: "q", kind: "question", payload: { question: "which?", options: ["a"], blocking: true } }) }, { leaseEpoch: 1 }); return l; } },
-      { from: "awaiting_input", to: "running", build: () => { const l = started(); l.add("task.reported", { report: parseAgentReport({ v: 1, taskId: "demo/a", attempt: 0, leaseEpoch: 1, idempotencyKey: "q", kind: "question", payload: { question: "which?", options: [], blocking: true } }) }, { leaseEpoch: 1 }); l.add("task.input_answered", { answer: "a" }, { leaseEpoch: 1 }); return l; } },
-      { from: "awaiting_input", to: "failed", build: () => { const l = started(); l.add("task.reported", { report: parseAgentReport({ v: 1, taskId: "demo/a", attempt: 0, leaseEpoch: 1, idempotencyKey: "q", kind: "question", payload: { question: "which?", options: [], blocking: true } }) }, { leaseEpoch: 1 }); l.add("task.failed", { code: "timeout", message: "no answer", retryable: false }, { leaseEpoch: 1 }); return l; } },
       { from: "running", to: "verifying", build: () => verifying() },
       { from: "running", to: "failed", build: () => { const l = started(); l.add("task.failed", { code: "crash", message: "oom", retryable: false }, { leaseEpoch: 1 }); return l; } },
       { from: "running", to: "canceled", build: () => { const l = started(); l.add("task.canceled", { reason: "human" }, { leaseEpoch: 1 }); return l; } },
@@ -291,7 +258,7 @@ describe("task FSM", () => {
       (l, p) => l.add("task.admitted", {}, at(p)),
       (l, p) => l.add("task.leased", { owner: "sup", epoch: p.leaseEpoch + 1 }, { ...at(p), leaseEpoch: p.leaseEpoch + 1 }),
       (l, p) => l.add("task.started", { pid: 1 }, at(p)),
-      (l, p) => l.add("task.reported", { report: settledReport(p.attempt, p.leaseEpoch) }, at(p)),
+      (l, p) => l.add("task.settled", { summary: "done" }, at(p)),
       (l, p) => l.add("verification.completed", greenManifest(), at(p)),
       (l, p) => l.add("approval.granted", { action: "complete" }, { ...at(p), actor: { kind: "human", id: "reviewer" } }),
       (l, p) => l.add("approval.rejected", { action: "complete" }, { ...at(p), actor: { kind: "human", id: "reviewer" } }),
@@ -399,54 +366,6 @@ describe("event schema", () => {
   });
 });
 
-describe("agent report schema", () => {
-  test("rejects unknown version and kind", () => {
-    const report = settledReport();
-    expect(() => parseAgentReport({ ...report, v: 9 })).toThrow(UnsupportedVersionError);
-    expect(() => parseAgentReport({ ...report, kind: "done" })).toThrow(ProtocolError);
-  });
-
-  test("rejects unsafe artifact paths and oversized payloads", () => {
-    const base = { v: 1, taskId: "demo/a", attempt: 0, leaseEpoch: 1, idempotencyKey: "k", kind: "artifact" };
-    expect(() => parseAgentReport({ ...base, payload: { path: "../escape" } })).toThrow(EventValidationError);
-    expect(() => parseAgentReport({ ...base, payload: { path: "/abs" } })).toThrow(EventValidationError);
-    expect(() => parseAgentReport({ ...base, payload: { path: "reports/ok.md" } })).not.toThrow();
-    expect(() =>
-      parseAgentReport({
-        v: 1,
-        taskId: "demo/a",
-        attempt: 0,
-        leaseEpoch: 1,
-        idempotencyKey: "big",
-        kind: "progress",
-        payload: { summary: "x".repeat(70 * 1024) },
-      }),
-    ).toThrow(EventValidationError);
-  });
-
-  test("lease matching and blocking-question detection", () => {
-    const report = settledReport();
-    expect(() => assertReportMatchesLease(report, { taskId: "demo/a", attempt: 0, leaseEpoch: 1 })).not.toThrow();
-    expect(() => assertReportMatchesLease(report, { taskId: "demo/a", attempt: 1, leaseEpoch: 1 })).toThrow(
-      StaleLeaseError,
-    );
-    expect(() => assertReportMatchesLease(report, { taskId: "demo/a", attempt: 0, leaseEpoch: 2 })).toThrow(
-      StaleLeaseError,
-    );
-    const question = parseAgentReport({
-      v: 1,
-      taskId: "demo/a",
-      attempt: 0,
-      leaseEpoch: 1,
-      idempotencyKey: "q",
-      kind: "question",
-      payload: { question: "which?", options: [], blocking: true },
-    });
-    expect(isBlockingQuestion(question)).toBe(true);
-    expect(isBlockingQuestion(report)).toBe(false);
-  });
-});
-
 describe("reducer", () => {
   test("happy path only succeeds with evidence", () => {
     const log = successReady();
@@ -525,26 +444,25 @@ describe("reducer", () => {
 
   test("settled is a claim, not completion", () => {
     const log = started();
-    log.add("task.reported", { report: settledReport() }, { leaseEpoch: 1 });
+    log.add("task.settled", { summary: "done" }, { leaseEpoch: 1 });
     expect(log.projection().state).toBe("verifying");
-    expect(log.projection().lastReport?.kind).toBe("settled");
   });
 
-  test("rejects reports whose lease does not match the event", () => {
+  test("rejects a settlement whose lease does not match the event", () => {
     const log = started();
     const bad = new Log("demo", "demo/a", log.events.length + 1).add(
-      "task.reported",
-      { report: settledReport(0, 0) },
-      { leaseEpoch: 1 },
+      "task.settled",
+      { summary: "done" },
+      { attempt: 1, leaseEpoch: 1 },
     );
-    expect(() => applyTaskEvent(log.projection(), bad)).toThrow(StaleLeaseError);
+    expect(() => applyTaskEvent(log.projection(), bad)).toThrow(EventValidationError);
   });
 
   test("stale epochs and attempts are rejected", () => {
     const runningLog = started();
     const staleEpoch = new Log("demo", "demo/a", runningLog.events.length + 1).add(
-      "task.reported",
-      { report: progressReport(0, 0) },
+      "task.settled",
+      { summary: "done" },
       { leaseEpoch: 0 },
     );
     expect(() => applyTaskEvent(runningLog.projection(), staleEpoch)).toThrow(StaleEpochError);
@@ -571,7 +489,7 @@ describe("reducer", () => {
     const log = started();
     const projection = log.projection();
     const before = structuredClone(projection);
-    log.add("task.reported", { report: settledReport() }, { leaseEpoch: 1 });
+    log.add("task.settled", { summary: "done" }, { leaseEpoch: 1 });
     applyTaskEvent(projection, log.events[log.events.length - 1]!);
     expect(projection).toEqual(before);
   });
@@ -647,23 +565,7 @@ function randomWalk(seed: number, steps: number): TaskEvent[] {
   for (let step = 0; step < steps; step += 1) {
     const base = at(projection);
     const options: Array<() => TaskEvent> = [];
-    const settled = () => log.add("task.reported", { report: settledReport(projection.attempt, projection.leaseEpoch) }, base);
-    const question = () =>
-      log.add(
-        "task.reported",
-        {
-          report: parseAgentReport({
-            v: 1,
-            taskId: "demo/a",
-            attempt: projection.attempt,
-            leaseEpoch: projection.leaseEpoch,
-            idempotencyKey: `q:${log.events.length}`,
-            kind: "question",
-            payload: { question: "which?", options: ["a", "b"], blocking: true },
-          }),
-        },
-        base,
-      );
+    const settled = () => log.add("task.settled", { summary: "done" }, base);
 
     switch (projection.state) {
       case "proposed":
@@ -689,16 +591,8 @@ function randomWalk(seed: number, steps: number): TaskEvent[] {
       case "running":
         options.push(
           settled,
-          question,
-          () => log.add("task.reported", { report: progressReport(projection.attempt, projection.leaseEpoch) }, base),
           () => log.add("task.failed", { code: "crash", message: "boom", retryable: true }, base),
           () => log.add("task.canceled", { reason: "stop" }, base),
-        );
-        break;
-      case "awaiting_input":
-        options.push(
-          () => log.add("task.input_answered", { answer: "a" }, base),
-          () => log.add("task.failed", { code: "timeout", message: "no answer", retryable: false }, base),
         );
         break;
       case "verifying":

@@ -8,21 +8,10 @@ import {
   startDaemon,
   type Daemon,
 } from "../packages/daemon/src/index";
-import type { SandboxAssessment, TaskEvent } from "../packages/core/src/index";
+import type { TaskEvent } from "../packages/core/src/index";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const NOW = "2026-12-14T00:00:00.000Z";
-
-const NONE_SANDBOX: SandboxAssessment = {
-  v: 1,
-  mode: "none",
-  available: false,
-  isolation: "none",
-  bwrapPath: null,
-  userNamespaces: null,
-  reasons: ["test host has no bwrap"],
-  checkedAt: NOW,
-};
 
 interface CliResult {
   code: number;
@@ -64,7 +53,6 @@ async function harness(): Promise<{
     dbPath: join(dir, "events.db"),
     now: () => NOW,
     startedAt: NOW,
-    sandbox: NONE_SANDBOX,
   });
   cleanup.push(() => daemon.stop());
   const client = await RpcClient.dial(socketPath);
@@ -98,7 +86,7 @@ function failureCode(error: unknown): string | null {
 }
 
 describe("approve and audit CLI", () => {
-  test("approve prints a single-use token; audit shows the use and guard block", async () => {
+  test("approve prints a single-use token; audit shows the use", async () => {
     const { dir, socketPath, client } = await harness();
     const approval = await spawnCli(
       [
@@ -153,13 +141,6 @@ describe("approve and audit CLI", () => {
       expect(failureCode(error)).toBe("approval_replayed");
     }
 
-    await client.call("guard.check", {
-      command: "rm -rf /",
-      cwd: dir,
-      taskId: "policy/build",
-      attempt: 0,
-    });
-
     const audit = await spawnCli(["audit", "--task", "policy/build", "--socket", socketPath, "--json"], dir);
     expect({ code: audit.code, stderr: audit.stderr }).toEqual({ code: 0, stderr: "" });
     const report = JSON.parse(audit.stdout) as { events: { event: TaskEvent }[] };
@@ -167,13 +148,11 @@ describe("approve and audit CLI", () => {
     expect(types).toContain("approval.requested");
     expect(types).toContain("approval.granted");
     expect(types).toContain("approval.used");
-    expect(types).toContain("guard.blocked");
     expect(types).not.toContain("task.created");
 
     const human = await spawnCli(["audit", "--task", "policy/build", "--socket", socketPath], dir);
     expect(human.code).toBe(0);
     expect(human.stdout).toContain("approval.used");
-    expect(human.stdout).toContain("guard.blocked");
   });
 
   test("approve resolves a bare node id to its task", async () => {

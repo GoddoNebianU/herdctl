@@ -2,10 +2,10 @@ import type { Database } from "bun:sqlite";
 import {
   canonicalJson,
   encodeTaskEvent,
+  eventHash,
   parseTaskEvent,
   type TaskEvent,
 } from "../../core/src/index";
-import { eventHash } from "./hash";
 import { StoreMigrationError } from "./errors";
 
 /** Current store schema version. Bump only with a forward migration. */

@@ -1,49 +1,36 @@
 /**
- * Policy adapter for the merge queue.
+ * Approval adapter for the merge queue.
  *
  * The queue asks one question per action: may this exact merge/push happen?
- * The policy service answers it with a capability decision plus a single-use approval bound
- * to project, target, item, candidate commit and action. The queue never
- * duplicates policy: an absent token is a deny, and policy errors keep their
+ * The approval service answers it by consuming a single-use approval token
+ * bound to project, target, item, candidate commit and action. The queue never
+ * duplicates policy: an absent token is a deny, and approval errors keep their
  * stable codes so a replay, expiry, scope or identity mismatch is visible.
  */
-import {
-  compileCapabilityManifest,
-  type CapabilityManifest,
-  type CapabilityRequest,
-  type EventActor,
-} from "../../core/src/index";
+import type { ApprovalAction, EventActor } from "../../core/src/index";
 import { IntegrationError } from "./errors";
 import type { ApprovalHook, IntegrationScope } from "./types";
 
-export interface PolicyAuthorization {
-  allowed: boolean;
-  decision: string;
-  reason: string;
-}
-
-export interface PolicyAuthorizeInput {
+export interface ApprovalUseInput {
   actor: EventActor;
-  manifest: CapabilityManifest;
-  request: CapabilityRequest;
-  approvalToken?: string;
-  scope?: readonly string[];
-  identity?: string;
-  record?: boolean;
+  token: string;
+  taskId: string;
+  attempt: number;
+  action: ApprovalAction;
+  scope: readonly string[];
+  identity: string;
 }
 
-/** Narrow port over `PolicyService.authorize` so this package stays leaf. */
-export interface PolicyAuthorizePort {
-  authorize(input: PolicyAuthorizeInput): PolicyAuthorization;
+/** Narrow port over the daemon's approval service. */
+export interface ApprovalUsePort {
+  useApproval(input: ApprovalUseInput): unknown;
 }
 
 export interface PolicyApprovalHookOptions {
-  policy: PolicyAuthorizePort;
+  policy: ApprovalUsePort;
   /** Synthetic subject id: `integrationTaskId(project, itemId)`. */
   taskId: string;
   attempt: number;
-  /** Repository root the capability manifest resolves against. */
-  baseDir: string;
   token: string;
   identity?: string;
   actor?: EventActor;
@@ -87,29 +74,6 @@ export function integrationApprovalScope(scope: IntegrationScope): string[] {
   ];
 }
 
-/**
- * An integration attempt manifest. Merging is an approval action for the
- * queue even though the `integrate` role normally merges without one: a
- * target ref only moves with a human token.
- */
-export function integrationCapabilityManifest(input: {
-  taskId: string;
-  attempt: number;
-  baseDir: string;
-}): CapabilityManifest {
-  const manifest = compileCapabilityManifest({
-    subject: "integrate",
-    taskId: input.taskId,
-    attempt: input.attempt,
-    baseDir: input.baseDir,
-    readScope: ["."],
-    writeScope: [],
-  });
-  manifest.actions.merge = "approval";
-  if (!manifest.grants.includes("merge")) manifest.grants.push("merge");
-  return manifest;
-}
-
 export class PolicyApprovalHook implements ApprovalHook {
   readonly id = "policy";
   private readonly identity: string;
@@ -121,31 +85,19 @@ export class PolicyApprovalHook implements ApprovalHook {
   }
 
   authorize(action: "merge" | "push", scope: IntegrationScope): boolean {
-    const request = {
-      capability: action === "merge" ? "merge" : "git.push",
-      taskId: this.options.taskId,
-      attempt: this.options.attempt,
-    } as const;
-    let result: PolicyAuthorization;
     try {
-      result = this.options.policy.authorize({
+      this.options.policy.useApproval({
         actor: this.actor,
-        manifest: integrationCapabilityManifest({
-          taskId: this.options.taskId,
-          attempt: this.options.attempt,
-          baseDir: this.options.baseDir,
-        }),
-        request,
-        approvalToken: this.options.token,
+        token: this.options.token,
+        taskId: this.options.taskId,
+        attempt: this.options.attempt,
+        action,
         scope: integrationApprovalScope(scope),
         identity: this.identity,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new IntegrationError(approvalErrorCode(error), message);
-    }
-    if (!result.allowed) {
-      throw new IntegrationError("approval_denied", result.reason);
     }
     return true;
   }

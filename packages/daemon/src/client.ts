@@ -294,17 +294,3 @@ function failAll(state: ClientState, error: Error): void {
   state.pending.clear();
 }
 
-/** Open a connection, send one request, close. */
-export async function callOnce<T = unknown>(
-  socketPath: string,
-  method: string,
-  params?: unknown,
-  options: CallOptions & { connectTimeoutMs?: number } = {},
-): Promise<T> {
-  const client = await RpcClient.dial(socketPath, options.connectTimeoutMs ?? 2000);
-  try {
-    return await client.call<T>(method, params, options);
-  } finally {
-    client.close();
-  }
-}

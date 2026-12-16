@@ -5,32 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   EmbeddedHost,
+  RPC_ERROR_CODES,
   RpcFailure,
   type ApprovalDecideResult,
   type ApprovalView,
-  type AuthorizationResult,
-  type GuardCheckResult,
 } from "../packages/daemon/src/index";
-import { openStore, sha256 } from "../packages/store/src/index";
-import {
-  AUDIT_EVENT_TYPES,
-  type CapabilityManifest,
-  type SandboxAssessment,
-  type TaskEvent,
-} from "../packages/core/src/index";
+import { openStore } from "../packages/store/src/index";
+import { AUDIT_EVENT_TYPES, type TaskEvent } from "../packages/core/src/index";
 import { isObject } from "../packages/core/src/validate";
 
 const NOW = Date.parse("2026-12-14T00:00:00.000Z");
-const NONE_SANDBOX: SandboxAssessment = {
-  v: 1,
-  mode: "none",
-  available: false,
-  isolation: "none",
-  bwrapPath: null,
-  userNamespaces: null,
-  reasons: ["test host has no bwrap"],
-  checkedAt: new Date(NOW).toISOString(),
-};
 
 interface Fixture {
   host: EmbeddedHost;
@@ -53,7 +37,6 @@ async function fixture(): Promise<Fixture> {
     dbPath: join(dir, "events.db"),
     now: () => new Date(clock.value).toISOString(),
     startedAt: new Date(NOW).toISOString(),
-    sandbox: NONE_SANDBOX,
     verifyStore: false,
   });
   cleanup.push(() => host.close());
@@ -102,11 +85,6 @@ async function fixture(): Promise<Fixture> {
     clock,
     tasks: { build: "policy/build", gate: "policy/gate", land: "policy/land" },
   };
-}
-
-interface CapabilityResponse {
-  manifest: CapabilityManifest;
-  manifestHash: string;
 }
 
 interface AuditEntry {
@@ -169,128 +147,43 @@ async function grant(
   });
 }
 
-describe("capability interface", () => {
-  test("the daemon compiles role capabilities from the registered plan", async () => {
-    const { host, dir, tasks } = await fixture();
-    const result = await host.call<CapabilityResponse>("policy.manifest", { taskId: tasks.build });
-    expect(result.manifest.subject).toBe("implement");
-    expect(result.manifest.attempt).toBe(0);
-    expect(result.manifest.filesystem.write).toEqual([`${dir}/src`]);
-    expect(result.manifestHash).toHaveLength(64);
-
-    const inside = await host.call<{ allowed: boolean; decision: string }>("policy.check", {
-      taskId: tasks.build,
-      capability: "worktree.write",
-      path: "src/terrain.ts",
-    });
-    expect(inside.allowed).toBe(true);
-    expect(inside.decision).toBe("allow");
-
-    const outside = await host.call<{ allowed: boolean; reason: string }>("policy.check", {
-      taskId: tasks.build,
-      capability: "worktree.write",
-      path: "lib/terrain.ts",
-    });
-    expect(outside.allowed).toBe(false);
-    expect(outside.reason).toContain("outside worktree.write roots");
-
-    const granted = await host.call<CapabilityResponse>("policy.grant", { taskId: tasks.build });
-    expect(granted.manifest.grants).toContain("worktree.write");
-
-    const events = await audit(host, { taskId: tasks.build });
-    expect(events.some((entry) => entry.event.type === "capability.denied")).toBe(true);
-    expect(events.some((entry) => entry.event.type === "capability.granted")).toBe(true);
-    expect(events.some((entry) => entry.event.type === "scope.violation")).toBe(true);
-  });
-
-  test("unknown capabilities are denied and verifiers cannot write", async () => {
-    const { host, tasks } = await fixture();
-    const unknown = await host.call<{ allowed: boolean; reason: string }>("policy.check", {
-      taskId: tasks.build,
-      capability: "root.everything",
-    });
-    expect(unknown.allowed).toBe(false);
-    expect(unknown.reason).toContain("unknown capability");
-
-    const verify = await host.call<CapabilityResponse>("policy.manifest", { taskId: tasks.gate });
-    expect(verify.manifest.subject).toBe("verify");
-    expect(verify.manifest.filesystem.write).toEqual([]);
-    const write = await host.call<{ allowed: boolean }>("policy.check", {
-      taskId: tasks.gate,
-      capability: "worktree.write",
-      path: "src/a.ts",
-    });
-    expect(write.allowed).toBe(false);
-  });
-
-  test("push without an approval is refused, then allowed once with a token", async () => {
-    const { host, tasks } = await fixture();
-    const refused = await host.call<AuthorizationResult>("policy.authorize", {
-      taskId: tasks.land,
-      capability: "git.push",
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(refused.allowed).toBe(false);
-    expect(refused.requiresApproval).toBe(true);
-
-    const request = await requestPush(host, tasks.land);
-    const decision = await grant(host, request.approvalId);
-    expect(decision.token).toBeTruthy();
-    const allowed = await host.call<AuthorizationResult>("policy.authorize", {
-      taskId: tasks.land,
-      capability: "git.push",
-      approvalToken: decision.token,
-      identity: "agent:build",
-      scope: ["origin/main"],
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(allowed.allowed).toBe(true);
-    expect(allowed.approval?.action).toBe("push");
-
-    await reject(
-      host.call("policy.authorize", {
-        taskId: tasks.land,
-        capability: "git.push",
-        approvalToken: decision.token,
-        identity: "agent:build",
-        scope: ["origin/main"],
-        actor: { kind: "agent", id: "agent:build" },
-      }),
-      "approval_replayed",
-    );
-  });
-
-  test("a write outside the scope escalates only with an explicit approval", async () => {
-    const { host, tasks } = await fixture();
-    const refused = await host.call<AuthorizationResult>("policy.authorize", {
-      taskId: tasks.build,
-      capability: "worktree.write",
-      path: "lib/terrain.ts",
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(refused.allowed).toBe(false);
-    expect(refused.requiresApproval).toBe(true);
-
-    const request = await host.call<ApprovalView>("approval.request", {
-      taskId: tasks.build,
-      attempt: 0,
-      action: "scope",
-      identity: "agent:build",
-      scope: ["lib/terrain.ts"],
-      ttlSeconds: 60,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    const decision = await grant(host, request.approvalId);
-    const allowed = await host.call<AuthorizationResult>("policy.authorize", {
-      taskId: tasks.build,
-      capability: "worktree.write",
-      path: "lib/terrain.ts",
-      identity: "agent:build",
-      approvalToken: decision.token,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(allowed.allowed).toBe(true);
-    expect(allowed.approval?.action).toBe("scope");
+describe("approval service surface", () => {
+  test("deleted policy, guard, secret, sandbox and report methods are absent", async () => {
+    const { host } = await fixture();
+    for (const removed of [
+      "policy.manifest",
+      "policy.check",
+      "policy.grant",
+      "policy.authorize",
+      "guard.check",
+      "secret.access",
+      "sandbox.status",
+      "sandbox.assess",
+      "task.report",
+    ]) {
+      try {
+        await host.call(removed, {});
+        throw new Error(`expected ${removed} to be absent`);
+      } catch (error) {
+        if (!(error instanceof RpcFailure)) throw error;
+        expect(error.code).toBe(RPC_ERROR_CODES.methodNotFound);
+      }
+    }
+    for (const kept of [
+      "approval.request",
+      "approval.decide",
+      "approval.use",
+      "approval.list",
+      "approval.expire",
+      "audit.query",
+    ]) {
+      try {
+        await host.call(kept, {});
+      } catch (error) {
+        if (!(error instanceof RpcFailure)) throw error;
+        expect(error.code).not.toBe(RPC_ERROR_CODES.methodNotFound);
+      }
+    }
   });
 });
 
@@ -399,33 +292,6 @@ describe("approval lifecycle", () => {
     expect(used.approvalId).toBe(request.approvalId);
   });
 
-  test("secret access consumes a secret approval and is audited", async () => {
-    const { host, tasks } = await fixture();
-    const request = await host.call<ApprovalView>("approval.request", {
-      taskId: tasks.build,
-      attempt: 0,
-      action: "secret",
-      identity: "agent:build",
-      scope: ["NPM_TOKEN"],
-      ttlSeconds: 60,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    const decision = await grant(host, request.approvalId);
-    const access = await host.call<{ approvalId: string; name: string }>("secret.access", {
-      taskId: tasks.build,
-      attempt: 0,
-      name: "NPM_TOKEN",
-      identity: "agent:build",
-      token: decision.token,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(access.name).toBe("NPM_TOKEN");
-    expect(access.approvalId).toBe(request.approvalId);
-    const events = await audit(host, { taskId: tasks.build });
-    expect(events.some((entry) => entry.event.type === "approval.used")).toBe(true);
-    expect(events.some((entry) => entry.event.type === "secret.accessed")).toBe(true);
-  });
-
   test("expired approvals are refused and recorded", async () => {
     const { host, clock, tasks } = await fixture();
     const request = await requestPush(host, tasks.build, "agent:build", ["origin/main"], 1);
@@ -498,136 +364,21 @@ describe("approval lifecycle", () => {
   });
 });
 
-describe("guard and audit", () => {
-  test("the guard blocks a catastrophe and records the audit event", async () => {
-    const { host, dir, tasks } = await fixture();
-    const blocked = await host.call<GuardCheckResult>("guard.check", {
-      command: "rm -rf /",
-      cwd: dir,
-      writableRoots: [dir],
-      taskId: tasks.build,
-      attempt: 0,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(blocked.decision).toBe("block");
-    expect(blocked.effective).toBe("block");
-    expect(blocked.bypassable).toBe(false);
-
-    const benign = await host.call<GuardCheckResult>("guard.check", {
-      command: "git status",
-      cwd: dir,
-      writableRoots: [dir],
-      taskId: tasks.build,
-      attempt: 0,
-    });
-    expect(benign.decision).toBe("allow");
-
-    const events = await audit(host, { taskId: tasks.build });
-    const guardEvents = events.filter((entry) => entry.event.type === "guard.blocked");
-    expect(guardEvents).toHaveLength(1);
-    const guardEvent = guardEvents[0]!.event;
-    if (guardEvent.type !== "guard.blocked") throw new Error("expected guard.blocked");
-    expect(guardEvent.payload.rule).toBe("destructive_system_path");
-    expect(guardEvent.payload.decision).toBe("block");
-  });
-
-  test("an approval waives approval_required but never a block", async () => {
-    const { host, dir, tasks } = await fixture();
-    const command = "git push origin main";
-    const commandHash = sha256(command);
-    const request = await host.call<ApprovalView>("approval.request", {
-      taskId: tasks.land,
-      attempt: 0,
-      action: "guard.bypass",
-      identity: "agent:build",
-      scope: [commandHash],
-      ttlSeconds: 60,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    const decision = await grant(host, request.approvalId);
-
-    const waived = await host.call<GuardCheckResult>("guard.check", {
-      command,
-      cwd: dir,
-      writableRoots: [dir],
-      taskId: tasks.land,
-      attempt: 0,
-      identity: "agent:build",
-      approvalToken: decision.token,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(waived.effective).toBe("allow");
-    expect(waived.approval?.action).toBe("guard.bypass");
-
-    const catastrophic = "rm -rf /";
-    const catHash = sha256(catastrophic);
-    const catRequest = await host.call<ApprovalView>("approval.request", {
-      taskId: tasks.land,
-      attempt: 0,
-      action: "guard.bypass",
-      identity: "agent:build",
-      scope: [catHash],
-      ttlSeconds: 60,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    const catDecision = await grant(host, catRequest.approvalId);
-    const stillBlocked = await host.call<GuardCheckResult>("guard.check", {
-      command: catastrophic,
-      cwd: dir,
-      writableRoots: [dir],
-      taskId: tasks.land,
-      attempt: 0,
-      identity: "agent:build",
-      approvalToken: catDecision.token,
-      actor: { kind: "agent", id: "agent:build" },
-    });
-    expect(stillBlocked.decision).toBe("block");
-    expect(stillBlocked.effective).toBe("block");
-  });
-
-  test("sandbox absence is exposed and recorded on the attempt", async () => {
+describe("audit", () => {
+  test("audit defaults to approval events and stays append-only", async () => {
     const { host, tasks } = await fixture();
-    const status = await host.call<{ assessment: SandboxAssessment }>("sandbox.status", {});
-    expect(status.assessment.mode).toBe("none");
-    expect(status.assessment.available).toBe(false);
-
-    const assessed = await host.call<{ assessment: SandboxAssessment }>("sandbox.assess", {
-      taskId: tasks.build,
-      attempt: 0,
-      actor: { kind: "daemon", id: "sandbox" },
-    });
-    expect(assessed.assessment.mode).toBe("none");
-
-    const view = await host.call<{ sandbox: string | null }>("task.get", { taskId: tasks.build });
-    expect(view.sandbox).toBe("none");
-    const events = await audit(host, { taskId: tasks.build });
-    const sandboxEvent = events.find((entry) => entry.event.type === "sandbox.assessed");
-    expect(sandboxEvent).toBeDefined();
-    if (sandboxEvent!.event.type !== "sandbox.assessed") throw new Error("missing sandbox event");
-    expect(sandboxEvent!.event.payload.available).toBe(false);
-  });
-
-  test("audit defaults to security events and stays append-only", async () => {
-    const { host, dir, tasks } = await fixture();
-    await host.call("guard.check", {
-      command: "rm -rf /",
-      cwd: dir,
-      taskId: tasks.build,
-      attempt: 0,
-    });
+    const request = await requestPush(host, tasks.build);
+    await grant(host, request.approvalId);
     const events = await audit(host);
     expect(events.length).toBeGreaterThan(0);
     for (const entry of events) {
       expect((AUDIT_EVENT_TYPES as readonly string[]).includes(entry.event.type)).toBe(true);
     }
     expect(events.some((entry) => entry.event.type === "task.created")).toBe(false);
-
     const offsets = events.map((entry) => entry.offset);
     expect([...offsets].sort((left, right) => left - right)).toEqual(offsets);
   });
-});
 
-describe("audit tamper detection", () => {
   test("editing a security event breaks the existing hash chain", async () => {
     const dir = mkdtempSync(join(tmpdir(), "herdctl-tamper-"));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -636,7 +387,6 @@ describe("audit tamper detection", () => {
       dbPath,
       now: () => new Date(NOW).toISOString(),
       startedAt: new Date(NOW).toISOString(),
-      sandbox: NONE_SANDBOX,
       verifyStore: false,
     });
     try {
@@ -649,11 +399,19 @@ describe("audit tamper detection", () => {
         path: join(dir, "plan.json"),
       });
       await host.call("task.submit", { project: "policy", nodeId: "build" });
-      await host.call("guard.check", {
-        command: "rm -rf /",
-        cwd: dir,
+      const request = await host.call<ApprovalView>("approval.request", {
         taskId: "policy/build",
         attempt: 0,
+        action: "push",
+        identity: "agent:build",
+        scope: ["origin/main"],
+        ttlSeconds: 60,
+        actor: { kind: "agent", id: "agent:build" },
+      });
+      await host.call("approval.decide", {
+        approvalId: request.approvalId,
+        decision: "approved",
+        actor: { kind: "human", id: "reviewer" },
       });
     } finally {
       host.close();
@@ -661,12 +419,12 @@ describe("audit tamper detection", () => {
 
     const db = new Database(dbPath);
     const row = db
-      .query("SELECT offset, record FROM events WHERE type = 'guard.blocked' LIMIT 1")
+      .query("SELECT offset, record FROM events WHERE type = 'approval.requested' LIMIT 1")
       .get() as { offset: number; record: string } | null;
     expect(row).not.toBeNull();
     const parsed: unknown = JSON.parse(row!.record);
     if (!isObject(parsed) || !isObject(parsed.payload)) throw new Error("unexpected record shape");
-    parsed.payload.detail = "tampered";
+    parsed.payload.reason = "tampered";
     db.run("UPDATE events SET record = ? WHERE offset = ?", [JSON.stringify(parsed), row!.offset]);
     db.close();
 

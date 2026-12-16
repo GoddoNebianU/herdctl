@@ -255,19 +255,4 @@ export function formatDoctorInvariants(report: StoreInspection): string {
   return lines.join("\n");
 }
 
-export function formatLogCapReport(report: LogCapReport): string {
-  const lines = [
-    `log cap: ${report.maxBytesPerFile} bytes/file; scanned ${report.scanned} file(s) ` +
-      `(${report.bytesBefore} -> ${report.bytesAfter} bytes)`,
-  ];
-  for (const file of report.capped) {
-    lines.push(
-      `capped ${file.path}: ${file.beforeBytes} -> ${file.afterBytes} bytes ` +
-        `(-${file.trimmedBytes})`,
-    );
-  }
-  if (report.capped.length === 0) lines.push("no file exceeded the cap");
-  return lines.join("\n");
-}
-
 

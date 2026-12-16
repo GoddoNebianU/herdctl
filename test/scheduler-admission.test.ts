@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { planDocument } from "../packages/core/src/index";
 import { RpcFailure, EmbeddedHost } from "../packages/daemon/src/index";
 import {
-  planDocument,
   resolveSchedulerConfig,
   SchedulerConfigError,
   Scheduler,

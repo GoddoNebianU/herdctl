@@ -5,7 +5,6 @@
 import {
   AUDIT_EVENT_TYPES,
   type AuditEventType,
-  type SandboxMode,
   type TaskEvent,
   type TaskProjection,
   type TaskState,
@@ -30,15 +29,9 @@ export interface TaskView {
   approval: TaskProjection["approval"];
   failure: TaskProjection["failure"];
   updatedAt: string;
-  /** Last sandbox assessment for the task, or null when none was recorded. */
-  sandbox: SandboxMode | null;
 }
 
-function taskView(
-  projection: TaskProjection,
-  updatedAt: string,
-  sandbox: SandboxMode | null,
-): TaskView {
+function taskView(projection: TaskProjection, updatedAt: string): TaskView {
   return {
     schema: "herd.task",
     taskId: projection.taskId,
@@ -56,42 +49,20 @@ function taskView(
     approval: projection.approval,
     failure: projection.failure,
     updatedAt,
-    sandbox,
   };
 }
 
 export function listTaskViews(store: EventStore, project?: string): TaskView[] {
-  const entries = store
+  return store
     .listProjectionEntries()
-    .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId));
-  const sandbox = new Map<string, SandboxMode>();
-  for (const stored of store.readStoredEvents({ types: ["sandbox.assessed"] })) {
-    if (stored.event.type === "sandbox.assessed") {
-      sandbox.set(stored.event.taskId, stored.event.payload.mode);
-    }
-  }
-  return entries
+    .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId))
     .filter((entry) => project === undefined || entry.projection.project === project)
-    .map((entry) =>
-      taskView(
-        entry.projection,
-        entry.updatedAt,
-        sandbox.get(entry.projection.taskId) ?? null,
-      ),
-    );
+    .map((entry) => taskView(entry.projection, entry.updatedAt));
 }
 
 export function getTaskView(store: EventStore, taskId: string): TaskView | null {
   const entry = store.getProjectionEntry(taskId);
-  if (entry === null) return null;
-  let sandbox: SandboxMode | null = null;
-  for (const stored of store.readStoredEvents({
-    taskId,
-    types: ["sandbox.assessed"],
-  })) {
-    if (stored.event.type === "sandbox.assessed") sandbox = stored.event.payload.mode;
-  }
-  return taskView(entry.projection, entry.updatedAt, sandbox);
+  return entry === null ? null : taskView(entry.projection, entry.updatedAt);
 }
 
 export interface AuditQuery {

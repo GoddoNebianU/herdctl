@@ -9,8 +9,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { createHash } from "node:crypto";
-import type { PlanNode } from "../../core/src/index";
+import { sha256, type PlanNode } from "../../core/src/index";
 
 export class WorktreeError extends Error {
   constructor(
@@ -88,7 +87,7 @@ function defaultGit(args: string[], cwd: string): GitResult {
 }
 
 function digest(value: string, length = 8): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, length);
+  return sha256(value).slice(0, length);
 }
 
 /** Filesystem- and branch-safe segment that still distinguishes similar ids. */

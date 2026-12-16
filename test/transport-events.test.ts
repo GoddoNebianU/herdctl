@@ -1,14 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import type { AnyEvent, EventActor, TaskEvent } from "../packages/core/src/index";
+import type { AnyEvent, EventActor } from "../packages/core/src/index";
 import { openStore, type EventStore } from "../packages/store/src/index";
 import {
   OmpRpcTransport,
-  createStoreSink,
-  retryDecision,
   type AttemptOutcome,
   type AttemptRef,
   type ManagedAgent,
+  type SupervisionSink,
 } from "../packages/transport/src/index";
 import { cleanupDirs, fakeSpec, tempDir } from "./transport-helpers";
 
@@ -66,6 +65,73 @@ function createTask(store: EventStore, ref: AttemptRef): void {
   });
 }
 
+function storeSink(store: EventStore, ref: AttemptRef): SupervisionSink {
+  const base = {
+    project: ref.project,
+    taskId: ref.taskId,
+    attempt: ref.attempt,
+    leaseEpoch: ref.leaseEpoch,
+    actor: { kind: "agent" as const, id: "omp-test" },
+  };
+  let transportSeq = 0;
+  return {
+    started(evidence) {
+      store.appendEvent({
+        ...base,
+        type: "task.started",
+        reason: "supervisor spawned the managed agent",
+        idempotencyKey: `sink:${ref.taskId}:${ref.attempt}:started`,
+        payload: {
+          pid: evidence.pid,
+          pgid: evidence.pgid,
+          ...(evidence.pidStart === null ? {} : { pidStart: evidence.pidStart }),
+        },
+      });
+    },
+    transport(event) {
+      transportSeq += 1;
+      store.appendEvent({
+        ...base,
+        type: "agent.transport",
+        reason: event.summary,
+        idempotencyKey: `sink:${ref.taskId}:${ref.attempt}:transport:${transportSeq}`,
+        payload: {
+          kind: event.kind,
+          summary: event.summary,
+          ...(event.pid === null ? {} : { pid: event.pid }),
+          ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }),
+          ...(event.signal === undefined ? {} : { signal: event.signal }),
+          ...(event.costUsd === undefined ? {} : { costUsd: event.costUsd }),
+          ...(event.tokens === undefined ? {} : { tokens: event.tokens }),
+          ...(event.turns === undefined ? {} : { turns: event.turns }),
+        },
+      });
+    },
+    settled(evidence) {
+      store.appendEvent({
+        ...base,
+        type: "task.settled",
+        reason: "managed agent settled; verification is still required",
+        idempotencyKey: `sink:${ref.taskId}:${ref.attempt}:settled`,
+        payload: { summary: evidence.summary },
+      });
+    },
+    failed(failure) {
+      store.appendEvent({
+        ...base,
+        type: "task.failed",
+        reason: failure.message,
+        idempotencyKey: `sink:${ref.taskId}:${ref.attempt}:failed`,
+        payload: {
+          code: failure.code,
+          message: failure.message,
+          retryable: failure.retryable,
+        },
+      });
+    },
+  };
+}
+
 async function runAgent(
   store: EventStore,
   ref: AttemptRef,
@@ -82,7 +148,7 @@ async function runAgent(
     budget: options.budget,
     env: options.env,
   });
-  spec.sink = createStoreSink(store, ref, { actor: { kind: "agent", id: "omp-test" } });
+  spec.sink = storeSink(store, ref);
   const transport = new OmpRpcTransport({
     stdinCloseGraceMs: 150,
     killGraceMs: 300,
@@ -100,7 +166,7 @@ function types(events: readonly AnyEvent[]): string[] {
 }
 
 describe("transport events in the store", () => {
-  test("settle records started, transport evidence and a verifying report", async () => {
+  test("native settle records started, transport evidence and a verifying claim", async () => {
     const store = makeStore();
     const ref = refFor();
     createTask(store, ref);
@@ -108,15 +174,15 @@ describe("transport events in the store", () => {
     expect(outcome.status).toBe("verifying");
     const events = store.readEvents({ taskId: ref.taskId });
     expect(types(events)).toEqual(
-      expect.arrayContaining(["task.started", "agent.transport", "task.reported"]),
+      expect.arrayContaining(["task.started", "agent.transport", "task.settled"]),
     );
+    expect(types(events)).not.toContain("task.reported");
     expect(types(events)).not.toContain("task.succeeded");
     expect(events.some((event) => event.type === "agent.transport" && event.payload.kind === "exit")).toBe(
       true,
     );
     const projection = store.getProjection(ref.taskId);
     expect(projection?.state).toBe("verifying");
-    expect(projection?.lastReport?.kind).toBe("settled");
     expect(store.verifyChain().ok).toBe(true);
   });
 
@@ -145,7 +211,7 @@ describe("transport events in the store", () => {
     expect(store.verifyChain().ok).toBe(true);
   });
 
-  test("retry creates one fresh attempt and never duplicates completion", async () => {
+  test("a fresh attempt settles once and never duplicates completion", async () => {
     const store = makeStore();
     const first = refFor(1, 1);
     createTask(store, first);
@@ -154,9 +220,6 @@ describe("transport events in the store", () => {
     });
     expect(firstOutcome.failure?.code).toBe("agent_hung");
     expect(firstOutcome.retryable).toBe(true);
-    const decision = retryDecision(firstOutcome, { maxAttempts: 2 });
-    expect(decision.retry).toBe(true);
-    expect(decision.nextAttempt).toBe(2);
 
     store.appendEvent({
       type: "task.reopened",
@@ -185,7 +248,7 @@ describe("transport events in the store", () => {
     expect(secondOutcome.status).toBe("verifying");
     const events = store.readEvents({ taskId: first.taskId });
     expect(events.filter((event) => event.type === "task.failed")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "task.reported")).toHaveLength(1);
+    expect(events.filter((event) => event.type === "task.settled")).toHaveLength(1);
     expect(events.filter((event) => event.type === "task.started")).toHaveLength(2);
     expect(store.getProjection(first.taskId)?.state).toBe("verifying");
     expect(store.getProjection(first.taskId)?.attempt).toBe(2);

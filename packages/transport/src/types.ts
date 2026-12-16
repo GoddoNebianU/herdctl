@@ -5,11 +5,7 @@
  * or a TUI. Budgets are hard stops, and settling is a claim that moves a
  * task to `verifying`, never to `succeeded`.
  */
-import type {
-  CapabilityManifest,
-  SandboxAssessment,
-  TransportEventKind,
-} from "../../core/src/index";
+import type { TransportEventKind } from "../../core/src/index";
 
 export interface AttemptRef {
   project: string;
@@ -77,10 +73,6 @@ export interface AgentStartSpec {
   cwd: string;
   budget?: BudgetLimits;
   policy?: AgentPolicy;
-  /** Capability manifest the supervisor compiled for this attempt. */
-  capabilities?: CapabilityManifest;
-  /** OS sandbox assessment; `mode: "none"` means the attempt is unsandboxed. */
-  sandbox?: SandboxAssessment;
   /** Full command override; used by tests and non-omp ACP adapters. */
   command?: string[];
   env?: Record<string, string>;
@@ -193,7 +185,7 @@ export interface SupervisionSink {
   started(evidence: StartEvidence): void;
   /** Records one `agent.transport` observation. */
   transport(event: TransportEvent): void;
-  /** Records the settled claim (`task.reported`) that moves the task to `verifying`. */
+  /** Records the settled claim (`task.settled`) that moves the task to `verifying`. */
   settled(evidence: SettleEvidence): void;
   /** Records the terminal failure (`task.failed`). */
   failed(failure: AttemptFailure): void;

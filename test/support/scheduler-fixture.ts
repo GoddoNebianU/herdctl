@@ -2,6 +2,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  sha256,
   validatePlan,
   type Plan,
   type PlanGate,
@@ -14,7 +15,6 @@ import type {
   AttemptLaunch,
   AttemptResult,
 } from "../../packages/scheduler/src/index";
-import { sha256 } from "../../packages/store/src/index";
 
 export interface NodeSpec {
   id: string;

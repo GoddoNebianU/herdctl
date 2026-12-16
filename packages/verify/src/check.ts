@@ -1,9 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { sha256File } from "../../core/src/index";
 import { pidStartTime, signalGroup, sweepGroup } from "../../transport/src/proc";
 import { checkEvidenceHash } from "./evidence";
 import { VerificationError } from "./errors";
-import { sha256File } from "./hash";
 import { BoundedLogFile, DEFAULT_MAX_LOG_BYTES } from "./log";
 import type { CheckEvidence, CheckSpec } from "./types";
 

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RpcClient, startDaemon, type Daemon, type TaskView } from "../packages/daemon/src/index";
-import { planDocument } from "../packages/scheduler/src/index";
+import { planDocument } from "../packages/core/src/index";
 import { ManualExecutor, initGitRepo, makePlan, waitUntil } from "./support/scheduler-fixture";
 
 const cleanup: Array<() => Promise<void> | void> = [];

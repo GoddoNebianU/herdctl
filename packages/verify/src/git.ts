@@ -1,5 +1,5 @@
+import { sha256 } from "../../core/src/index";
 import { VerificationError } from "./errors";
-import { sha256Text } from "./hash";
 import type { AttemptSnapshot } from "./types";
 
 interface GitResult {
@@ -95,7 +95,7 @@ export async function snapshotAttempt(cwd: string): Promise<AttemptSnapshot> {
     worktree: cwd,
     branch: branch.code === 0 ? branch.stdout.trim() : null,
     headSha: head.code === 0 ? head.stdout.trim() : "UNBORN",
-    dirtyHash: sha256Text(`${status.stdout}\n${diff.stdout}`),
+    dirtyHash: sha256(`${status.stdout}\n${diff.stdout}`),
     changedPaths: parseStatusPaths(status.stdout),
     envHash: "",
     capturedAt: "",
