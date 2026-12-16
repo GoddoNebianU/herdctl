@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { parseAgentReport, type PlanGate } from "../packages/core/src/index";
+import type { PlanGate } from "../packages/core/src/index";
 import { openStore, type EventStore } from "../packages/store/src/index";
 import {
   ArtifactStore,
@@ -153,23 +153,13 @@ function setupVerifying(
     payload: { pid: 1 },
   });
   store.appendEvent({
-    type: "task.reported",
+    type: "task.settled",
     project,
     taskId,
     leaseEpoch: 1,
     actor: { kind: "daemon", id: "sup" },
-    idempotencyKey: `${taskId}:report`,
-    payload: {
-      report: parseAgentReport({
-        v: 1,
-        taskId,
-        attempt: 0,
-        leaseEpoch: 1,
-        idempotencyKey: `${taskId}:report`,
-        kind: "settled",
-        payload: { summary: "done", changedPaths: [], claims: [] },
-      }),
-    },
+    idempotencyKey: `${taskId}:settled`,
+    payload: { summary: "done" },
   });
   return taskId;
 }

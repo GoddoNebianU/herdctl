@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { planDocument } from "../packages/core/src/index";
 import { EmbeddedHost, RpcClient } from "../packages/daemon/src/index";
 import {
   ScriptedExecutor,
-  planDocument,
   type SchedulerStatus,
 } from "../packages/scheduler/src/index";
 import { openStore } from "../packages/store/src/index";

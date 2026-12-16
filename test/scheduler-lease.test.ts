@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentReport } from "../packages/core/src/index";
+import { planDocument } from "../packages/core/src/index";
 import {
   Scheduler,
   nodeSpecHash,
-  planDocument,
   type AttemptExecutor,
 } from "../packages/scheduler/src/index";
 import { openStore, type EventStore } from "../packages/store/src/index";
@@ -84,39 +83,44 @@ function enqueue(harness: Harness, project: string, nodeId: string): string {
   return taskId;
 }
 
-function progressReport(taskId: string, attempt: number, epoch: number, summary: string): AgentReport {
-  return {
-    v: 1,
-    taskId,
-    attempt,
-    leaseEpoch: epoch,
-    idempotencyKey: `${taskId}:${attempt}:progress:${summary}`,
-    kind: "progress",
-    payload: { summary },
-  };
-}
-
 describe("fenced leases", () => {
-  test("the first lease is epoch 1 and reports from an older epoch are rejected", async () => {
+  test("the first lease is epoch 1 and settlements from an older epoch are rejected", async () => {
     const h = harness("lease");
     await h.scheduler.start();
-    await waitUntil(() => h.store.getLease("lease/retry") !== null);
+    await waitUntil(() => h.store.getProjection("lease/retry")?.state === "running");
     const lease = h.store.getLease("lease/retry")!;
     expect(lease.epoch).toBe(1);
     expect(lease.attempt).toBe(0);
 
     const before = h.store.eventCount();
-    const stale = h.scheduler.applyReport(progressReport("lease/retry", 0, 0, "stale"));
-    expect(stale.accepted).toBe(false);
-    expect(stale.reason).toBe("stale_lease");
+    expect(() =>
+      h.store.appendEvent({
+        type: "task.settled",
+        project: "lease",
+        taskId: "lease/retry",
+        attempt: 0,
+        leaseEpoch: 0,
+        actor: { kind: "agent", id: "stale" },
+        reason: "stale settle",
+        idempotencyKey: "lease/retry:stale",
+        payload: { summary: "stale" },
+      }),
+    ).toThrow();
     expect(h.store.eventCount()).toBe(before);
 
-    const current = h.scheduler.applyReport(progressReport("lease/retry", 0, 1, "current"));
-    expect(current.accepted).toBe(true);
+    h.store.appendEvent({
+      type: "task.settled",
+      project: "lease",
+      taskId: "lease/retry",
+      attempt: 0,
+      leaseEpoch: lease.epoch,
+      actor: { kind: "agent", id: "current" },
+      reason: "current settle",
+      idempotencyKey: "lease/retry:current",
+      payload: { summary: "current" },
+    });
     expect(h.store.eventCount()).toBe(before + 1);
-
-    const diagnostic = h.store.listDiagnostics("lease").find((row) => row.code === "stale_report");
-    expect(diagnostic?.message).toContain("rejected, never applied");
+    expect(h.store.getProjection("lease/retry")?.state).toBe("verifying");
   });
 
   test("expired lease is recovered by exactly one new owner with a higher epoch", async () => {
@@ -151,11 +155,20 @@ describe("fenced leases", () => {
     expect(failed?.type === "task.failed" ? failed.payload.code : null).toBe("lease_expired");
     expect(events.some((event) => event.type === "task.reopened")).toBe(true);
 
-    const stale = h.scheduler.applyReport(progressReport(taskId, 0, 1, "old owner"));
-    expect(stale.accepted).toBe(false);
     expect(h.store.getLease(taskId)?.epoch).toBe(2);
-    const current = h.scheduler.applyReport(progressReport(taskId, 1, 2, "new owner"));
-    expect(current.accepted).toBe(true);
+    expect(() =>
+      h.store.appendEvent({
+        type: "task.settled",
+        project: "expiry",
+        taskId,
+        attempt: 0,
+        leaseEpoch: 1,
+        actor: { kind: "agent", id: "old-owner" },
+        reason: "stale settle",
+        idempotencyKey: `${taskId}:stale-settle`,
+        payload: { summary: "stale" },
+      }),
+    ).toThrow();
   });
 
   test("an expired lease without retry budget ends failed once", async () => {

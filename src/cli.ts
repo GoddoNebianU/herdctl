@@ -4,7 +4,6 @@ import { dirname, join, resolve } from "node:path";
 import { numberFlag, parseArgs, stringFlag } from "./args";
 import {
   auditQueryView,
-  callOnce,
   listTaskViews,
   type ApprovalDecideResult,
   type ApprovalView,
@@ -20,7 +19,9 @@ import {
 } from "../packages/scheduler/src/index";
 import {
   AUDIT_EVENT_TYPES,
+  evidenceDirFor,
   isAuditEventType,
+  isUnsettledState,
   type AuditEventType,
   type TaskEvent,
   type VerificationCheck,
@@ -71,7 +72,7 @@ import {
   type Plan,
   type PlanStatus,
 } from "./plan";
-import { evidenceDirFor, resolveSettleMinutes, runPlan, summaryText } from "./run";
+import { resolveSettleMinutes, runPlan, summaryText } from "./run";
 import {
   editPreferences,
   ensurePreferences,
@@ -90,7 +91,6 @@ const VERSION = "0.1.0";
 
 /** Checks, git ref updates and pushes can outlast the 5s default RPC bound. */
 const LONG_DAEMON_CALL_TIMEOUT_MS = 60 * 60_000;
-const LONG_DAEMON_CALL = { timeoutMs: LONG_DAEMON_CALL_TIMEOUT_MS };
 
 const HELP = `herdctl ${VERSION} - token-frugal orchestration for omp agents
 
@@ -106,7 +106,7 @@ Commands:
   approve <task>          Human approval; prints a single-use token
   integrate <action>      Merge queue over the daemon: enqueue, prepare, status,
                           list, approve, apply, revert, push, resolve
-  audit                   Security events: capability, approval, guard, sandbox
+  audit                   Approval lifecycle events from the event store
   stats                   Event counts, append rate, database/log sizes, drift
   gc                      Remove expired terminal worktrees and evidence
   doctor                  Host, daemon and store checks; --invariants fails closed
@@ -243,11 +243,10 @@ Decides an approval as a human and prints the single-use token. Without
 The token is shown once; only its SHA-256 is written to the event log. It is
 bound to the task, attempt, action, scope and identity, and expires.
 
-  --action ACTION  complete (default) | push | merge | delete | deploy | secret
-                   | scope | guard.bypass
+  --action ACTION  complete (default) | push | merge
   --identity ID    Subject the token authorizes (default: agent)
   --by ID          Human deciding (default: $USER)
-  --scope a,b      Approval scope, e.g. origin/main or a command hash
+  --scope a,b      Approval scope, e.g. origin/main
   --ttl SECONDS    Lifetime (default 900, maximum 86400)
 
 Non-completion actions are audit records; they do not move the task state.
@@ -289,13 +288,12 @@ const INTEGRATE_ACTIONS = [
 const AUDIT_HELP = `Usage: herdctl audit [--task ID] [--project NAME] [--type TYPE]
        [--after N] [--through N] [--limit N] [--json]
 
-Prints security events from the event store in append order: capability
-grants and denials, approval request/grant/reject/use/expiry, guard blocks,
-scope violations, sandbox assessments and secret access. Reads SQLite
-directly in read-only mode; no daemon is required. The events are part of the
-hash-chained log; editing one breaks \`herdctl doctor --invariants\`.
+Prints approval lifecycle events from the event store in append order:
+request, grant, reject, use and expiry. Reads SQLite directly in read-only
+mode; no daemon is required. The events are part of the hash-chained log;
+editing one breaks \`herdctl doctor --invariants\`.
 
-  --type TYPE  Comma-separated filter, e.g. guard.blocked,approval.used
+  --type TYPE  Comma-separated filter, e.g. approval.used
   --limit N    Maximum events (default 100, maximum 10000)`;
 
 const SHIP_HELP = `Usage: herdctl ship [dir] --repo NAME [--owner OWNER] [--description TEXT]
@@ -417,16 +415,6 @@ function withReadStore<T>(fallback: T, read: (store: EventStore) => T): T {
 }
 
 
-/** Work that still needs the run loop; an approval is a settled stop. */
-const UNSETTLED_STATES: Readonly<Record<string, true>> = {
-  proposed: true,
-  queued: true,
-  leased: true,
-  running: true,
-  awaiting_input: true,
-  verifying: true,
-};
-
 async function listTasks(params: { project: string | undefined }): Promise<TaskView[]> {
   return withReadStore<TaskView[]>([], (store) => listTaskViews(store, params.project));
 }
@@ -501,7 +489,7 @@ async function cmdWait(argv: string[]): Promise<void> {
   const deadline = Date.now() + timeoutSeconds * 1000;
   let tasks = await listTasks({ project });
   for (;;) {
-    const unsettled = tasks.filter((task) => UNSETTLED_STATES[task.state] === true);
+    const unsettled = tasks.filter((task) => isUnsettledState(task.state));
     if (unsettled.length === 0) break;
     if (Date.now() >= deadline) {
       const pending = unsettled.map((task) => `${task.project}/${task.nodeId} (${task.state})`);
@@ -529,7 +517,7 @@ async function cmdWait(argv: string[]): Promise<void> {
         `${blocked.length} blocked, ${awaiting.length} awaiting approval`,
     );
     for (const task of tasks) {
-      if (UNSETTLED_STATES[task.state] === true) continue;
+      if (isUnsettledState(task.state)) continue;
       console.log(`  ${task.project}/${task.nodeId} ${task.state}`);
     }
   }
@@ -968,7 +956,6 @@ function verifierIdentity(
 
 function managedExecutor(
   evidenceRoot: string,
-  repoRoot: string,
   flags: Record<string, string | boolean | undefined>,
 ): AttemptExecutor | undefined {
   const kind = stringFlag(flags, "executor") ?? process.env.HERD_EXECUTOR ?? "omp";
@@ -994,7 +981,6 @@ function managedExecutor(
   }
   return new OmpAttemptExecutor({
     stateDir: evidenceRoot,
-    repoRoot,
     ...(process.env.HERD_OMP_BIN === undefined ? {} : { ompBin: process.env.HERD_OMP_BIN }),
     ...(process.env.HERD_MODEL === undefined ? {} : { model: process.env.HERD_MODEL }),
     ...(verifier === undefined ? {} : { verifier }),
@@ -1247,7 +1233,7 @@ async function cmdTask(argv: string[]): Promise<void> {
   if (node === undefined) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
   const task = lookup.byNode.get(node.id);
   const evidenceDir = evidenceDirFor(
-    storePath(),
+    dirname(storePath()),
     plan.project,
     node.id,
     task?.attempt ?? numberFlag(parsed.flags, "attempt", 0),
@@ -1637,7 +1623,7 @@ async function cmdDown(argv: string[]): Promise<void> {
     return;
   }
   try {
-    await callOnce(socketPath, "daemon.shutdown");
+    await callDaemon(socketPath, "daemon.shutdown");
   } catch {
     // The daemon may close the socket before replying; the wait below decides.
   }
@@ -1688,7 +1674,7 @@ async function cmdRun(argv: string[]): Promise<void> {
   if (!Number.isInteger(maxParallel) || maxParallel < 1) {
     throw new HerdError("--max-parallel needs a positive integer");
   }
-  const executor = managedExecutor(dirname(storePath()), process.cwd(), parsed.flags);
+  const executor = managedExecutor(dirname(storePath()), parsed.flags);
   const settleFlag = stringFlag(parsed.flags, "settle-minutes");
   const settleMinutes = resolveSettleMinutes({
     ...(settleFlag === undefined ? {} : { flag: settleFlag }),
@@ -1756,9 +1742,6 @@ function cmdStats(argv: string[]): void {
 
 function auditEventDetail(event: TaskEvent): string {
   switch (event.type) {
-    case "capability.granted":
-    case "capability.denied":
-      return `${event.payload.decision} ${event.payload.capability}`;
     case "approval.requested":
       return `${event.payload.action} requested for ${event.payload.identity}`;
     case "approval.granted":
@@ -1769,14 +1752,6 @@ function auditEventDetail(event: TaskEvent): string {
       return `${event.payload.action} used`;
     case "approval.expired":
       return `${event.payload.action} expired`;
-    case "guard.blocked":
-      return `${event.payload.decision} ${event.payload.rule}`;
-    case "scope.violation":
-      return `${event.payload.capability} ${event.payload.path}`;
-    case "sandbox.assessed":
-      return `${event.payload.mode} available=${event.payload.available}`;
-    case "secret.accessed":
-      return event.payload.name;
     default:
       return "";
   }
@@ -1839,7 +1814,7 @@ async function cmdApprove(argv: string[]): Promise<void> {
   try {
     let result: ApprovalView | ApprovalDecideResult;
     if (existing !== undefined) {
-      result = await callOnce<ApprovalDecideResult>(socketPath, "approval.decide", {
+      result = await callDaemon<ApprovalDecideResult>(socketPath, "approval.decide", {
         approvalId: existing,
         decision,
         ...(reason === undefined ? {} : { reason }),
@@ -1869,7 +1844,7 @@ async function cmdApprove(argv: string[]): Promise<void> {
               .split(",")
               .map((entry) => entry.trim())
               .filter((entry) => entry.length > 0);
-      const request = await callOnce<ApprovalView>(socketPath, "approval.request", {
+      const request = await callDaemon<ApprovalView>(socketPath, "approval.request", {
         taskId: task.taskId,
         attempt,
         action: stringFlag(parsed.flags, "action") ?? "complete",
@@ -1879,7 +1854,7 @@ async function cmdApprove(argv: string[]): Promise<void> {
         ...(reason === undefined ? {} : { reason }),
         actor,
       });
-      result = await callOnce<ApprovalDecideResult>(socketPath, "approval.decide", {
+      result = await callDaemon<ApprovalDecideResult>(socketPath, "approval.decide", {
         approvalId: request.approvalId,
         decision,
         ...(reason === undefined ? {} : { reason }),
@@ -2029,7 +2004,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
         tasksFlag === undefined
           ? undefined
           : tasksFlag.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
-      const result = await callOnce<IntegrationItemView>(
+      const result = await callDaemon<IntegrationItemView>(
         socketPath,
         "integration.enqueue",
         {
@@ -2047,7 +2022,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
             ? {}
             : { reason: stringFlag(parsed.flags, "reason") }),
         },
-        LONG_DAEMON_CALL,
+        LONG_DAEMON_CALL_TIMEOUT_MS,
       );
       console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
       return;
@@ -2056,7 +2031,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
     if (action === "list") {
       const target = stringFlag(parsed.flags, "target");
       const status = stringFlag(parsed.flags, "status");
-      const result = await callOnce<{ items: IntegrationItemView[] }>(
+      const result = await callDaemon<{ items: IntegrationItemView[] }>(
         socketPath,
         "integration.list",
         {
@@ -2075,7 +2050,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
     }
 
     if (action === "status") {
-      const result = await callOnce<IntegrationItemView>(socketPath, "integration.status", {
+      const result = await callDaemon<IntegrationItemView>(socketPath, "integration.status", {
         itemId,
         ...commonProject,
       });
@@ -2084,11 +2059,11 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
     }
 
     if (action === "prepare") {
-      const result = await callOnce<IntegrationItemView>(
+      const result = await callDaemon<IntegrationItemView>(
         socketPath,
         "integration.prepare",
         { itemId, ...commonProject },
-        LONG_DAEMON_CALL,
+        LONG_DAEMON_CALL_TIMEOUT_MS,
       );
       console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
       return;
@@ -2098,7 +2073,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
       const yes = parsed.flags.yes === true;
       const no = parsed.flags.no === true;
       if (yes === no) throw new HerdError("integrate approve needs exactly one of --yes or --no");
-      const item = await callOnce<IntegrationItemView>(socketPath, "integration.status", {
+      const item = await callDaemon<IntegrationItemView>(socketPath, "integration.status", {
         itemId,
         ...commonProject,
       });
@@ -2129,7 +2104,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
         throw new HerdError("--ttl needs a positive integer");
       }
       const reason = stringFlag(parsed.flags, "reason");
-      const request = await callOnce<ApprovalView>(
+      const request = await callDaemon<ApprovalView>(
         socketPath,
         "approval.request",
         {
@@ -2143,7 +2118,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
           ...(reason === undefined ? {} : { reason }),
         },
       );
-      const decided = await callOnce<ApprovalDecideResult>(socketPath, "approval.decide", {
+      const decided = await callDaemon<ApprovalDecideResult>(socketPath, "approval.decide", {
         approvalId: request.approvalId,
         decision: yes ? "approved" : "rejected",
         actor,
@@ -2186,11 +2161,11 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
         };
       }
       if (identity !== undefined) params.identity = identity;
-      const result = await callOnce<IntegrationItemView>(
+      const result = await callDaemon<IntegrationItemView>(
         socketPath,
         `integration.${action}`,
         params,
-        LONG_DAEMON_CALL,
+        LONG_DAEMON_CALL_TIMEOUT_MS,
       );
       console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
       return;
@@ -2201,7 +2176,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
     if (candidate === undefined || reason === undefined) {
       throw new HerdError("integrate resolve needs --candidate and --reason");
     }
-    const result = await callOnce<IntegrationItemView>(
+    const result = await callDaemon<IntegrationItemView>(
       socketPath,
       "integration.resolve",
       {
@@ -2212,7 +2187,7 @@ async function cmdIntegrate(argv: string[]): Promise<void> {
         ...(attempt === undefined ? {} : { attempt }),
         ...commonProject,
       },
-      LONG_DAEMON_CALL,
+      LONG_DAEMON_CALL_TIMEOUT_MS,
     );
     console.log(parsed.flags.json ? JSON.stringify(result, null, 2) : integrationLine(result));
   } catch (error) {

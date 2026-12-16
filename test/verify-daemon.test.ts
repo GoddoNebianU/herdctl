@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { parseAgentReport } from "../packages/core/src/index";
 import { DaemonCore, RPC_ERROR_CODES, RpcFailure } from "../packages/daemon/src/index";
 import { openStore, type EventStore } from "../packages/store/src/index";
 
@@ -62,23 +61,13 @@ function moveToVerifying(store: EventStore, project: string, nodeId: string, wor
     payload: { pid: process.pid },
   });
   store.appendEvent({
-    type: "task.reported",
+    type: "task.settled",
     project,
     taskId,
     leaseEpoch: 1,
     actor: { kind: "daemon", id: "sup" },
-    idempotencyKey: `${taskId}:report`,
-    payload: {
-      report: parseAgentReport({
-        v: 1,
-        taskId,
-        attempt: 0,
-        leaseEpoch: 1,
-        idempotencyKey: `${taskId}:report`,
-        kind: "settled",
-        payload: { summary: "done", changedPaths: ["out.txt"], claims: [] },
-      }),
-    },
+    idempotencyKey: `${taskId}:settled`,
+    payload: { summary: "done" },
   });
   return taskId;
 }

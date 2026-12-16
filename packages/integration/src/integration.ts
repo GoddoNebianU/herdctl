@@ -8,11 +8,13 @@
  * and keep the worktree/evidence. Nothing is pushed and no command takes a
  * force flag.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  evidenceDirFor,
   integrationTaskId,
+  sha256,
   type EventActor,
   type IntegrationCandidate,
   type IntegrationCheckSpec,
@@ -58,7 +60,7 @@ export const DENY_ALL_APPROVALS: ApprovalHook = {
 };
 
 function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 8);
+  return sha256(value).slice(0, 8);
 }
 
 function requireString(value: unknown, label: string): string {
@@ -326,7 +328,12 @@ export class IntegrationManager {
       item.conflict = null;
       item.blockReason = null;
 
-      const evidenceDir = join(dir, "evidence");
+      const evidenceDir = evidenceDirFor(
+        this.stateDir,
+        item.project,
+        `integration-${item.target}-${item.itemId}`,
+        attempt,
+      );
       const evidence = await runChecks({
         cwd: worktree,
         checks,

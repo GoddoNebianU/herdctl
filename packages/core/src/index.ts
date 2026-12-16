@@ -1,6 +1,7 @@
 export * from "./errors";
 export * from "./hash";
 export * from "./scope";
+export * from "./paths";
 export * from "./plan";
 export * from "./task";
 export * from "./events";

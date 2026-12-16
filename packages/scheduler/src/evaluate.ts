@@ -46,7 +46,6 @@ function projectionState(state: TaskState): SchedulerNodeState {
       return "skipped";
     case "leased":
     case "running":
-    case "awaiting_input":
     case "verifying":
     case "awaiting_approval":
       return "running";

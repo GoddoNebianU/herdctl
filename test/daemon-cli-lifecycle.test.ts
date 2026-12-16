@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { callOnce } from "../packages/daemon/src/index";
+import { callDaemon } from "../src/daemon";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 
@@ -57,10 +57,7 @@ describe("CLI daemon lifecycle", () => {
     const dbPath = join(dir, "events.db");
     const env = { HERD_STATE_DIR: root, HERD_SOCKET: socketPath, HERD_DB: dbPath };
     cleanup.push(async () => {
-      await callOnce(socketPath, "daemon.shutdown", undefined, {
-        connectTimeoutMs: 500,
-        timeoutMs: 500,
-      }).catch(() => {});
+      await callDaemon(socketPath, "daemon.shutdown", undefined, 500).catch(() => {});
     });
 
     const up = await spawnCli(["up", "--json", "--socket", socketPath, "--db", dbPath], dir, env);

@@ -10,11 +10,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  compileCapabilityManifest,
-  type CapabilityManifest,
-  type PlanNode,
-} from "../packages/core/src/index";
+import { evidenceDirFor, type PlanNode } from "../packages/core/src/index";
 import type {
   AttemptContext,
   AttemptExecutor,
@@ -41,8 +37,6 @@ import {
 export interface OmpExecutorOptions {
   /** Root for evidence, artifacts and briefs; normally the state root. */
   stateDir: string;
-  /** Repository root used to resolve capability roots and worktrees. */
-  repoRoot?: string;
   transport?: AgentTransport;
   /** omp binary for the default RPC transport. */
   ompBin?: string;
@@ -157,13 +151,17 @@ export class OmpAttemptExecutor implements AttemptExecutor {
   }
 
   async start(context: AttemptContext): Promise<AttemptLaunch> {
-    const evidenceDir = this.evidenceDir(context);
+    const evidenceDir = evidenceDirFor(
+      this.options.stateDir,
+      context.project,
+      context.nodeId,
+      context.attempt,
+    );
     const artifactsRoot = join(this.options.stateDir, "artifacts");
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
     const briefPath = join(evidenceDir, "BRIEF.md");
     writeFileSync(briefPath, briefText(context, context.worktree.path, evidenceDir, artifactsRoot));
 
-    const capabilities = this.capabilitiesFor(context);
     const spec: AgentStartSpec = {
       ref: {
         project: context.project,
@@ -177,7 +175,6 @@ export class OmpAttemptExecutor implements AttemptExecutor {
         autoApprove: this.options.autoApprove === true,
         ...(this.options.model === undefined ? {} : { model: this.options.model }),
       },
-      ...(capabilities === null ? {} : { capabilities }),
       sink: NOOP_SINK,
     };
     const agent = await this.transport.start(spec);
@@ -195,33 +192,6 @@ export class OmpAttemptExecutor implements AttemptExecutor {
     void handle.agent.stop("executor killed the attempt").catch(() => {
       // Completion still reports the terminal outcome through settle().
     });
-  }
-
-  private capabilitiesFor(context: AttemptContext): CapabilityManifest | null {
-    try {
-      return compileCapabilityManifest({
-        subject: context.node.role,
-        taskId: context.taskId,
-        attempt: context.attempt,
-        baseDir: this.options.repoRoot ?? context.worktree.path,
-        worktree: context.worktree.path,
-        readScope: context.node.readScope,
-        writeScope: context.node.writeScope,
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  private evidenceDir(context: AttemptContext): string {
-    const segment = (value: string): string => value.replace(/[^A-Za-z0-9._-]+/g, "_");
-    return join(
-      this.options.stateDir,
-      "evidence",
-      segment(context.project),
-      segment(context.nodeId),
-      String(context.attempt),
-    );
   }
 
   private async runAttempt(

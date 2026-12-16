@@ -1,34 +1,27 @@
 /**
- * Policy, approval, guard and audit service.
+ * Approval service.
  *
  * The daemon is the trusted writer: this service owns token generation and the
- * event appends. Approvals, capability decisions, guard blocks and sandbox
- * assessments are ordinary events in the hash-chained log. Same-UID socket
- * access remains the boundary; a claimed human identity in `params` is only as
- * trustworthy as the client.
+ * event appends. Approvals are ordinary events in the hash-chained log, bound
+ * to one task, attempt, action, scope and subject identity, expiring and
+ * single-use. Same-UID socket access remains the boundary; a claimed human
+ * identity in `params` is only as trustworthy as the client.
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   ApprovalError,
-  approvalActionForCapability,
   approvalExpiresAt,
   approvalRequestHash,
-  analyzeCommand,
-  canonicalJson,
-  capabilityDecision,
   checkApprovalUse,
   isValidApprovalAction,
   normalizeApprovalScope,
-  sandboxSummary,
+  sha256,
   type ApprovalAction,
   type ApprovalGrantRecord,
-  type CapabilityManifest,
-  type CapabilityRequest,
   type EventActor,
-  type SandboxAssessment,
   type TaskEventType,
 } from "../../core/src/index";
-import { sha256, type EventStore, type StoredEvent } from "../../store/src/index";
+import type { EventStore, StoredEvent } from "../../store/src/index";
 
 const APPROVAL_EVENT_TYPES: readonly TaskEventType[] = [
   "approval.requested",
@@ -72,31 +65,6 @@ export interface ApprovalUseResult {
   usedAt: string;
 }
 
-export interface AuthorizationResult {
-  schema: "herd.authorization";
-  capability: string;
-  decision: "allow" | "approval" | "deny";
-  allowed: boolean;
-  requiresApproval: boolean;
-  reason: string;
-  approval: ApprovalUseResult | null;
-}
-
-export interface GuardCheckResult {
-  schema: "herd.guard";
-  decision: "allow" | "approval_required" | "block";
-  effective: "allow" | "block";
-  requiresApproval: boolean;
-  bypassable: boolean;
-  rule: string | null;
-  rules: string[];
-  reason: string;
-  commandHash: string;
-  targets: string[];
-  cwd: string;
-  approval: ApprovalUseResult | null;
-}
-
 export interface PolicySubject {
   taskId: string;
   project: string;
@@ -105,16 +73,16 @@ export interface PolicySubject {
 }
 
 /**
- * Where a policy subject lives. Task projections are the default; integration
- * items register their own audit-only subject so approval tokens can authorize a
- * merge or push without pretending the item is a scheduler task.
+ * Where an approval subject lives. Task projections are the default;
+ * integration items register their own audit-only subject so approval tokens
+ * can authorize a merge or push without pretending the item is a scheduler
+ * task.
  */
 export type PolicySubjectResolver = (taskId: string) => PolicySubject | null;
 
 export interface PolicyServiceOptions {
   store: EventStore;
   now?: () => string;
-  sandbox: SandboxAssessment;
   /** Overrides projection lookup; returning null falls back to the store. */
   subjects?: PolicySubjectResolver;
 }
@@ -148,28 +116,6 @@ export interface ApprovalUseInput {
   identity: string;
 }
 
-export interface AuthorizeInput {
-  actor: EventActor;
-  manifest: CapabilityManifest;
-  request: CapabilityRequest;
-  approvalToken?: string;
-  scope?: readonly string[];
-  identity?: string;
-  record?: boolean;
-}
-
-export interface GuardCheckInput {
-  actor: EventActor;
-  command: string;
-  cwd: string;
-  writableRoots?: readonly string[];
-  homeDir?: string;
-  taskId?: string;
-  attempt?: number;
-  identity?: string;
-  approvalToken?: string;
-}
-
 export class PolicyService {
   private readonly now: () => string;
 
@@ -179,125 +125,6 @@ export class PolicyService {
 
   get store(): EventStore {
     return this.options.store;
-  }
-
-  get sandbox(): SandboxAssessment {
-    return this.options.sandbox;
-  }
-
-  recordCapability(input: {
-    actor: EventActor;
-    manifest: CapabilityManifest;
-    capability: string;
-    decision: "granted" | "denied";
-    detail: string;
-    scope?: readonly string[];
-    reason?: string;
-  }): void {
-    const event =
-      input.decision === "granted" ? "capability.granted" : "capability.denied";
-    this.store.appendEvent({
-      type: event,
-      project:
-        this.subjectOf(input.manifest.taskId)?.project ?? this.projectOf(input.manifest.taskId),
-      taskId: input.manifest.taskId,
-      attempt: input.manifest.attempt,
-      actor: input.actor,
-      reason: input.reason ?? input.detail,
-      idempotencyKey: this.idempotency("capability", input.manifest.taskId),
-      payload: {
-        capability: input.capability,
-        decision: input.decision,
-        scope: normalizeApprovalScope(input.scope ?? input.manifest.grants),
-        detail: input.detail,
-        manifestHash: sha256(canonicalJson(input.manifest)),
-      },
-    });
-  }
-
-  recordScopeViolation(input: {
-    actor: EventActor;
-    taskId: string;
-    attempt: number;
-    path: string;
-    roots: readonly string[];
-    capability: string;
-    detail: string;
-  }): void {
-    this.store.appendEvent({
-      type: "scope.violation",
-      project: this.subjectOf(input.taskId)?.project ?? this.projectOf(input.taskId),
-      taskId: input.taskId,
-      attempt: input.attempt,
-      actor: input.actor,
-      reason: input.detail,
-      idempotencyKey: this.idempotency("scope", input.taskId),
-      payload: {
-        path: input.path,
-        roots: [...input.roots],
-        capability: input.capability,
-        detail: input.detail,
-      },
-    });
-  }
-
-  recordSecretAccess(input: {
-    actor: EventActor;
-    taskId: string;
-    attempt: number;
-    name: string;
-    detail: string;
-    approvalId?: string;
-  }): void {
-    this.store.appendEvent({
-      type: "secret.accessed",
-      project: this.subjectOf(input.taskId)?.project ?? this.projectOf(input.taskId),
-      taskId: input.taskId,
-      attempt: input.attempt,
-      actor: input.actor,
-      reason: input.detail,
-      idempotencyKey: this.idempotency("secret", input.taskId),
-      payload: {
-        name: input.name,
-        detail: input.detail,
-        ...(input.approvalId === undefined ? {} : { approvalId: input.approvalId }),
-      },
-    });
-  }
-
-  assessSandbox(input: {
-    actor: EventActor;
-    taskId: string;
-    attempt: number;
-  }): { assessment: SandboxAssessment; seq: number } {
-    const projection = this.store.getProjection(input.taskId);
-    if (projection === null) {
-      throw new ApprovalError("approval_unknown_task", `unknown task "${input.taskId}"`);
-    }
-    if (projection.attempt !== input.attempt) {
-      throw new ApprovalError(
-        "approval_attempt_mismatch",
-        `task is on attempt ${projection.attempt}, not ${input.attempt}`,
-      );
-    }
-    const assessment = this.options.sandbox;
-    this.store.appendEvent({
-      type: "sandbox.assessed",
-      project: projection.project,
-      taskId: input.taskId,
-      attempt: input.attempt,
-      leaseEpoch: projection.leaseEpoch,
-      actor: input.actor,
-      reason: sandboxSummary(assessment),
-      idempotencyKey: `${input.taskId}:${input.attempt}:sandbox:${assessment.checkedAt}`,
-      payload: {
-        mode: assessment.mode,
-        available: assessment.available,
-        detail: sandboxSummary(assessment),
-        ...(assessment.bwrapPath === null ? {} : { bwrapPath: assessment.bwrapPath }),
-      },
-    });
-    return { assessment, seq: this.store.headOffset() };
   }
 
   requestApproval(input: ApprovalRequestInput): ApprovalView {
@@ -661,232 +488,6 @@ export class PolicyService {
     return this.listApprovals(taskId);
   }
 
-  authorize(input: AuthorizeInput): AuthorizationResult {
-    const decision = capabilityDecision(input.manifest, input.request);
-    const denied = (reason: string): AuthorizationResult => {
-      this.recordCapability({
-        actor: input.actor,
-        manifest: input.manifest,
-        capability: input.request.capability,
-        decision: "denied",
-        detail: reason,
-        scope: input.request.path === undefined ? undefined : [input.request.path],
-        reason,
-      });
-      if (
-        (input.request.capability === "repo.read" ||
-          input.request.capability === "worktree.write") &&
-        input.request.path !== undefined
-      ) {
-        this.recordScopeViolation({
-          actor: input.actor,
-          taskId: input.manifest.taskId,
-          attempt: input.manifest.attempt,
-          path: input.request.path,
-          roots:
-            input.request.capability === "repo.read"
-              ? input.manifest.filesystem.read
-              : input.manifest.filesystem.write,
-          capability: input.request.capability,
-          detail: reason,
-        });
-      }
-      return {
-        schema: "herd.authorization",
-        capability: input.request.capability,
-        decision: decision.decision,
-        allowed: false,
-        requiresApproval: decision.requiresApproval,
-        reason,
-        approval: null,
-      };
-    };
-
-    if (decision.allowed) {
-      if (input.record === true) {
-        this.recordCapability({
-          actor: input.actor,
-          manifest: input.manifest,
-          capability: input.request.capability,
-          decision: "granted",
-          detail: decision.reason,
-        });
-      }
-      return {
-        schema: "herd.authorization",
-        capability: input.request.capability,
-        decision: "allow",
-        allowed: true,
-        requiresApproval: false,
-        reason: decision.reason,
-        approval: null,
-      };
-    }
-
-    const scopeEscalation =
-      input.request.capability === "worktree.write" &&
-      input.request.path !== undefined &&
-      input.manifest.filesystem.write.length > 0;
-    if (!decision.requiresApproval && !scopeEscalation) return denied(decision.reason);
-
-    if (input.approvalToken === undefined) {
-      const result = denied(`${decision.reason}; no approval token supplied`);
-      if (scopeEscalation) {
-        result.decision = "approval";
-        result.requiresApproval = true;
-      }
-      return result;
-    }
-    const action = approvalActionForCapability(input.request.capability);
-    if (action === null) return denied(`${input.request.capability} has no approval action`);
-    if (input.identity === undefined) {
-      throw new ApprovalError("approval_identity_required", "approval use needs an identity");
-    }
-    const used = this.useApproval({
-      actor: input.actor,
-      token: input.approvalToken,
-      taskId: input.manifest.taskId,
-      attempt: input.request.attempt ?? input.manifest.attempt,
-      action,
-      scope: input.scope ?? (input.request.path === undefined ? [] : [input.request.path]),
-      identity: input.identity,
-    });
-    this.recordCapability({
-      actor: input.actor,
-      manifest: input.manifest,
-      capability: input.request.capability,
-      decision: "granted",
-      detail: `approval ${used.approvalId} used for ${action}`,
-      scope: used.scope,
-    });
-    return {
-      schema: "herd.authorization",
-      capability: input.request.capability,
-      decision: "approval",
-      allowed: true,
-      requiresApproval: true,
-      reason: `approval ${used.approvalId} used`,
-      approval: used,
-    };
-  }
-
-  guardCheck(input: GuardCheckInput): GuardCheckResult {
-    const verdict = analyzeCommand(input.command, {
-      cwd: input.cwd,
-      ...(input.writableRoots === undefined ? {} : { writableRoots: input.writableRoots }),
-      ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
-    });
-    const commandHash = sha256(input.command);
-
-    if (input.taskId !== undefined && verdict.decision !== "allow") {
-      const projection = this.store.getProjection(input.taskId);
-      if (projection === null) {
-        throw new ApprovalError("approval_unknown_task", `unknown task "${input.taskId}"`);
-      }
-      const attempt = input.attempt ?? projection.attempt;
-      this.store.appendEvent({
-        type: "guard.blocked",
-        project: projection.project,
-        taskId: input.taskId,
-        attempt,
-        leaseEpoch: projection.leaseEpoch,
-        actor: input.actor,
-        reason: verdict.reason,
-        idempotencyKey: this.idempotency("guard", input.taskId),
-        payload: {
-          decision: verdict.decision === "block" ? "block" : "approval_required",
-          rule: verdict.rule ?? "unknown",
-          rules: verdict.rules,
-          commandPreview: input.command.slice(0, 200),
-          commandHash,
-          cwd: verdict.cwd,
-          detail: verdict.reason,
-        },
-      });
-      const scopeFinding = verdict.findings.find((finding) =>
-        finding.rule === "write_outside_workspace" ||
-        finding.rule === "destructive_outside_workspace" ||
-        finding.rule === "write_system_path" ||
-        finding.rule === "permission_system_path",
-      );
-      if (scopeFinding !== undefined && scopeFinding.target !== null) {
-        this.recordScopeViolation({
-          actor: input.actor,
-          taskId: input.taskId,
-          attempt,
-          path: scopeFinding.target,
-          roots: input.writableRoots ?? [input.cwd],
-          capability: "worktree.write",
-          detail: scopeFinding.detail,
-        });
-      }
-    }
-
-    if (verdict.decision === "block" || verdict.decision === "allow") {
-      return {
-        schema: "herd.guard",
-        decision: verdict.decision,
-        effective: verdict.decision === "allow" ? "allow" : "block",
-        requiresApproval: false,
-        bypassable: false,
-        rule: verdict.rule,
-        rules: verdict.rules,
-        reason: verdict.reason,
-        commandHash,
-        targets: verdict.targets,
-        cwd: verdict.cwd,
-        approval: null,
-      };
-    }
-
-    if (input.approvalToken !== undefined && input.taskId !== undefined) {
-      if (input.identity === undefined) {
-        throw new ApprovalError("approval_identity_required", "guard bypass needs an identity");
-      }
-      if (input.attempt === undefined) {
-        throw new ApprovalError("approval_attempt_mismatch", "guard bypass needs an attempt");
-      }
-      const used = this.useApproval({
-        actor: input.actor,
-        token: input.approvalToken,
-        taskId: input.taskId,
-        attempt: input.attempt,
-        action: "guard.bypass",
-        scope: [commandHash],
-        identity: input.identity,
-      });
-      return {
-        schema: "herd.guard",
-        decision: verdict.decision,
-        effective: "allow",
-        requiresApproval: true,
-        bypassable: true,
-        rule: verdict.rule,
-        rules: verdict.rules,
-        reason: `approval ${used.approvalId} waived the guard`,
-        commandHash,
-        targets: verdict.targets,
-        cwd: verdict.cwd,
-        approval: used,
-      };
-    }
-
-    return {
-      schema: "herd.guard",
-      decision: verdict.decision,
-      effective: "block",
-      requiresApproval: true,
-      bypassable: true,
-      rule: verdict.rule,
-      rules: verdict.rules,
-      reason: verdict.reason,
-      commandHash,
-      targets: verdict.targets,
-      cwd: verdict.cwd,
-      approval: null,
-    };
-  }
-
   private appendExpiry(
     view: {
       approvalId: string;
@@ -945,13 +546,5 @@ export class PolicyService {
       leaseEpoch: projection.leaseEpoch,
     };
   }
-
-  private projectOf(taskId: string): string {
-    const slash = taskId.indexOf("/");
-    return slash === -1 ? taskId : taskId.slice(0, slash);
-  }
-
-  private idempotency(kind: string, taskId: string): string {
-    return `policy:${kind}:${taskId}:${randomUUID()}`;
-  }
 }
+

@@ -57,6 +57,15 @@ export function isTerminalState(state: TaskState): state is TerminalTaskState {
   return TERMINAL.has(state);
 }
 
+/** Work that still needs the run loop; an approval is a settled stop. */
+export function isUnsettledState(state: TaskState): boolean {
+  return state === "proposed" ||
+    state === "queued" ||
+    state === "leased" ||
+    state === "running" ||
+    state === "verifying";
+}
+
 export function assertTaskState(value: unknown): asserts value is TaskState {
   if (!isTaskState(value)) throw new UnknownStateError(String(value));
 }

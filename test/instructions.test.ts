@@ -18,13 +18,7 @@ describe("instructions", () => {
       );
       const report = buildInstructions(path);
 
-      expect(Object.keys(report).sort()).toEqual(["commands", "limits", "preferences", "principles"]);
-      expect(report.principles.length).toBeGreaterThanOrEqual(5);
-      expect(report.principles.length).toBeLessThanOrEqual(12);
-      const principles = report.principles.join("\n");
-      expect(principles).toContain("Describe work as a plan of nodes");
-      expect(principles).toContain("Challenge assumptions");
-      expect(principles).toContain("sealed evidence");
+      expect(Object.keys(report).sort()).toEqual(["limits", "preferences"]);
 
       expect(report.preferences.path).toBe(path);
       const language = report.preferences.entries.find(
@@ -38,18 +32,6 @@ describe("instructions", () => {
       const deploy = report.preferences.entries.find((entry) => entry.key === "games.deploy");
       expect(deploy?.source).toBe("default");
 
-      const commands = report.commands.map((entry) => entry.command).join("\n");
-      expect(commands).toContain("herdctl up");
-      expect(commands).toContain("herdctl run --file");
-      expect(commands).toContain("status --porcelain");
-      expect(commands).toContain("herdctl wait");
-      expect(commands).toContain("herdctl task show");
-      expect(commands).toContain("herdctl approve");
-      expect(commands).toContain("herdctl integrate");
-      expect(commands).toContain("ship");
-      expect(commands).toContain("pages");
-      expect(commands).toContain("prefs");
-
       const text = formatInstructions(report);
       expect(text).toContain("herdctl instructions");
       expect(text).toContain(`Preferences: ${path}`);
@@ -57,8 +39,8 @@ describe("instructions", () => {
       expect(text).toContain("Limits:");
       expect(text).toContain("settle budget");
       expect(text).toContain("15 minute(s)");
-      expect(text).toContain("Commands:");
-      expect(text).toContain("herdctl status --porcelain");
+      expect(text).not.toContain("Commands:");
+      expect(text).not.toContain("herdctl status --porcelain");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

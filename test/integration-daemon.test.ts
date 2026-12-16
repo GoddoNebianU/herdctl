@@ -11,16 +11,6 @@ import {
 import { initGitRepo, tempDir } from "./support/scheduler-fixture";
 
 const NOW = Date.parse("2026-12-14T00:00:00.000Z");
-const SANDBOX = {
-  v: 1 as const,
-  mode: "none" as const,
-  available: false,
-  isolation: "none" as const,
-  bwrapPath: null,
-  userNamespaces: null,
-  reasons: ["test host"],
-  checkedAt: new Date(NOW).toISOString(),
-};
 
 const cleanup: Array<() => void> = [];
 
@@ -107,7 +97,6 @@ function fixture(): Fixture {
     stateDir,
     now: () => new Date(clock.value).toISOString(),
     startedAt: new Date(NOW).toISOString(),
-    sandbox: SANDBOX,
   });
   cleanup.push(() => host.close());
   return { repo, stateDir, host, clock, seed, targetSha };

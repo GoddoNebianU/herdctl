@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DEFAULT_PLAN_BUDGET } from "../packages/core/src/plan";
 import { DEFAULT_CHECK_TIMEOUT_MS } from "../packages/verify/src/check";
 import {
   DEFAULT_SETTLE_MINUTES,
@@ -13,42 +12,6 @@ import {
   type PreferenceEntry,
   type PreferenceList,
 } from "./prefs";
-
-export const INSTRUCTION_PRINCIPLES = [
-  "The user guides in natural language; translate that into work and report outcomes, not implementation detail.",
-  "Describe work as a plan of nodes: each node has a title, scopes, artifacts, checks and a gate.",
-  "Let the daemon own execution: register the plan, run it, and read task state from the event log.",
-  "Treat a green check plus sealed evidence as the only completion signal; a model report is a claim.",
-  "Challenge assumptions with evidence, propose an alternative, then execute the user's call without relitigating.",
-  "Approvals are single-use tokens for one task, attempt, action, scope and identity; never reuse one.",
-  "Merge through the queue: prepare, run the post-merge checks, approve, then apply and push.",
-  "Fixed repetitive workflows live in the CLI: ship, pages, prefs, and this bootstrap.",
-  "Never self-edit code or policy; propose the change, get user approval, and delegate the edit.",
-  "Evolution loop: observe -> reflect -> propose one change -> approval -> delegate -> verify -> repeat.",
-  "Treat this workflow as defaults to measure and revise, not doctrine; prefer lighter paths for read-only work.",
-];
-
-export interface InstructionCommand {
-  command: string;
-  purpose: string;
-}
-
-export const INSTRUCTION_COMMANDS: readonly InstructionCommand[] = [
-  { command: "herdctl up", purpose: "start the daemon that owns the event log" },
-  { command: "herdctl run --file plan.json", purpose: "execute a plan end to end" },
-  { command: "herdctl status --porcelain", purpose: "one line per task, cheap to poll" },
-  { command: "herdctl wait --timeout 900", purpose: "block until every task settles" },
-  { command: "herdctl task show <node>", purpose: "node contract plus its projected state" },
-  { command: "herdctl approve <node> --yes", purpose: "human decision, single-use token" },
-  { command: "herdctl integrate prepare|apply|push", purpose: "merge queue with approval gates" },
-  { command: "herdctl ship <dir> --repo <name> [--dry-run]", purpose: "publish repository chores" },
-  { command: "herdctl pages <dir> --repo <name> [--dry-run]", purpose: "add the Pages deployment workflow" },
-  { command: "herdctl prefs list", purpose: "view durable preferences" },
-  { command: "herdctl gc --dry-run", purpose: "preview expired worktree and evidence cleanup" },
-  { command: "herdctl instructions --check", purpose: "find drift between the session contract and these settings" },
-];
-
-export { DEFAULT_PLAN_BUDGET };
 
 /** One supervisor per state root; a daemon and `run` never share the scheduler. */
 export const SUPERVISOR_RULE = "one scheduler per state root";
@@ -65,13 +28,11 @@ export interface InstructionsLimits {
 }
 
 export interface InstructionsReport {
-  principles: string[];
   preferences: {
     path: string;
     entries: PreferenceEntry[];
   };
   limits: InstructionsLimits;
-  commands: InstructionCommand[];
 }
 
 function effectiveCheckTimeout(env: NodeJS.ProcessEnv = process.env): number {
@@ -97,21 +58,14 @@ function limitsFromEntries(entries: readonly PreferenceEntry[]): InstructionsLim
   };
 }
 
-/** The effective execution limits; an invalid stored value falls back to the default. */
-export function effectiveLimits(path = preferencesPath()): InstructionsLimits {
-  return limitsFromEntries(listPreferences(path).entries);
-}
-
 export function buildInstructions(path = preferencesPath()): InstructionsReport {
   const preferences = listPreferences(path);
   return {
-    principles: [...INSTRUCTION_PRINCIPLES],
     preferences: {
       path: preferences.path,
       entries: preferences.entries,
     },
     limits: limitsFromEntries(preferences.entries),
-    commands: INSTRUCTION_COMMANDS.map((entry) => ({ ...entry })),
   };
 }
 
@@ -295,9 +249,7 @@ export function checkSessionContract(options: SessionContractOptions = {}): stri
 }
 
 export function formatInstructions(report: InstructionsReport): string {
-  const lines = ["herdctl instructions", ""];
-  for (const principle of report.principles) lines.push(`- ${principle}`);
-  lines.push("", `Preferences: ${report.preferences.path}`);
+  const lines = ["herdctl instructions", "", `Preferences: ${report.preferences.path}`];
   for (const entry of report.preferences.entries) {
     lines.push(`  ${entry.key} = ${formatPreferenceValue(entry.value)} (${entry.source})`);
   }
@@ -313,10 +265,6 @@ export function formatInstructions(report: InstructionsReport): string {
     `  check timeout            ${report.limits.checkTimeoutMs} ms ` +
       "(default; override with --check-timeout or HERD_CHECK_TIMEOUT_MS)",
   );
-  lines.push("", "Commands:");
-  for (const entry of report.commands) {
-    lines.push(`  ${entry.command.padEnd(52)} ${entry.purpose}`);
-  }
   return lines.join("\n");
 }
 

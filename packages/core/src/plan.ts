@@ -861,3 +861,35 @@ export function nodeToJson(node: PlanNode): Record<string, unknown> {
     status: node.status,
   };
 }
+
+/** Serialised plan document that `validatePlan` can read back losslessly. */
+export function planDocument(plan: Plan): Record<string, unknown> {
+  return {
+    version: plan.version,
+    project: plan.project,
+    nodes: plan.nodes.map((node) => ({
+      id: node.id,
+      title: node.title,
+      role: node.role,
+      needs: [...node.needs],
+      write_scope: [...node.writeScope],
+      read_scope: [...node.readScope],
+      worktree: node.worktree,
+      ...(node.branch === null ? {} : { branch: node.branch }),
+      artifacts: [...node.artifacts],
+      checks: node.checks.map((check) =>
+        check.name === null ? { run: check.run } : { name: check.name, run: check.run },
+      ),
+      budget: {
+        ...(node.budget.maxTurns === undefined ? {} : { max_turns: node.budget.maxTurns }),
+        ...(node.budget.maxMinutes === undefined ? {} : { max_minutes: node.budget.maxMinutes }),
+        ...(node.budget.maxTokens === undefined ? {} : { max_tokens: node.budget.maxTokens }),
+        ...(node.budget.stopAfter === undefined ? {} : { stop_after: node.budget.stopAfter }),
+      },
+      gate: node.gate,
+      ...(node.parallelGroup === null ? {} : { parallel_group: node.parallelGroup }),
+      on_fail: node.onFail,
+      status: node.status,
+    })),
+  };
+}

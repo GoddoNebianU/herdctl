@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { planDocument } from "../packages/core/src/index";
 import { RpcClient } from "../packages/daemon/src/index";
 import {
-  planDocument,
   type SchedulerStatus,
 } from "../packages/scheduler/src/index";
 import { openStore } from "../packages/store/src/index";
