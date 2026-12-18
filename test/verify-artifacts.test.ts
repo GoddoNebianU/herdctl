@@ -88,3 +88,22 @@ describe("content-addressed artifacts", () => {
     }
   });
 });
+
+test("staged inputs survive producer cleanup and detect tampering in either copy", () => {
+  const source = temp();
+  const store = new ArtifactStore(join(temp(), "blobs"));
+  writeFileSync(join(source, "report"), "original");
+  const record = store.register(source, "report");
+  const input = { nodeId: "build", path: "report", sha256: record.sha256 };
+  rmSync(source, { recursive: true });
+  const staged = store.stageInputs(temp(), [input]);
+  staged.verify();
+  const target = join(staged.root, "build", "report");
+  rmSync(target);
+  writeFileSync(target, "changed");
+  expect(staged.verify).toThrow("hash mismatch");
+  expect(store.verifyBlob(input.sha256)).toBe(true);
+  expect(() => store.stageInputs(temp(), [{ ...input, path: "../escape" }])).toThrow();
+  writeFileSync(store.blobPath(input.sha256), "corrupt");
+  expect(() => store.stageInputs(temp(), [input])).toThrow("hash mismatch");
+});

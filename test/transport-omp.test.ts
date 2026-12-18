@@ -128,14 +128,16 @@ describe("omp RPC transport: settle and protocol edges", () => {
     expect(sink.settles).toHaveLength(0);
   });
 
-  test("exit without a result is a claim, never success", async () => {
-    const { sink, outcome } = await run({ scenario: "exit-no-result" });
-    expect(outcome.status).toBe("verifying");
-    expect(outcome.claim).toBe("verifying");
-    expect(outcome.exit?.code).toBe(0);
-    expect(sink.settles).toHaveLength(1);
-    expect(sink.failures).toHaveLength(0);
-  });
+  for (const scenario of ["exit-no-result", "settle-only", "wrong-id"]) {
+    test(`${scenario} cannot authorize verification`, async () => {
+      const { sink, outcome } = await run({ scenario });
+      expect(outcome.status).toBe("failed");
+      expect(outcome.claim).toBeNull();
+      expect(outcome.failure?.code).toBe(scenario === "wrong-id" ? "protocol_error" : "agent_exit");
+      expect(sink.settles).toHaveLength(0);
+      expect(sink.failures).toHaveLength(1);
+    });
+  }
 
   test("a non-zero exit before settling fails the attempt", async () => {
     const { sink, outcome } = await run({ scenario: "crash-after-prompt" });
@@ -157,19 +159,17 @@ describe("omp RPC transport: settle and protocol edges", () => {
     expect(sink.failures).toHaveLength(1);
   });
 
-  test("steer is sent to a live session and recorded", async () => {
+  test("a second prompt cannot change the attempt contract", async () => {
     const dir = tempDir();
-    const spec = fakeSpec(dir, { scenario: "steer" });
+    const spec = fakeSpec(dir, { scenario: "late-settle" });
     const transport = new OmpRpcTransport({ stdinCloseGraceMs: 200, killGraceMs: 500 });
     const agent = await transport.start(spec);
     active.push(agent);
     const prompt = agent.prompt("first");
-    await Bun.sleep(30);
-    await agent.steer("also do this");
+    await expect(agent.prompt("second")).rejects.toThrow("one prompt");
     expect((await prompt).status).toBe("completed");
     const outcome = await agent.settle();
     expect(outcome.status).toBe("verifying");
-    expect((spec.sink as MemorySink).events.some((event) => event.kind === "steer")).toBe(true);
   });
 });
 

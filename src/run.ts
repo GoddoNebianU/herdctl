@@ -9,12 +9,12 @@
 import { dirname } from "node:path";
 import {
   evidenceDirFor,
-  isUnsettledState,
   planDocument,
 } from "../packages/core/src/index";
 import { EmbeddedHost, type TaskView } from "../packages/daemon/src/index";
 import { HerdError } from "./errors";
 import {
+  evaluatePlanTasks,
   resolveSchedulerConfig,
   SchedulerConfigError,
   SupervisorLockError,
@@ -103,6 +103,8 @@ export interface RunSummary {
   completed: Array<{ id: string; attempts: number }>;
   failed: string[];
   blocked: string[];
+  awaitingApproval: string[];
+  reasons: Array<{ id: string; reason: string }>;
   error: string | null;
   exitCode: number;
 }
@@ -125,6 +127,8 @@ function emptySummary(
     completed: [],
     failed: [],
     blocked: [],
+    awaitingApproval: [],
+    reasons: [],
     error: null,
     exitCode: 0,
   };
@@ -185,6 +189,7 @@ export async function runPlan(
   try {
     host = EmbeddedHost.open({
       dbPath,
+      runProject: plan.project,
       stateDir,
       repoRoot: options.repoRoot ?? process.cwd(),
       executor: options.executor,
@@ -201,25 +206,29 @@ export async function runPlan(
     await host.scheduler.start();
     const settled = await waitForQuiescence(host, timeoutMs);
     const tasks = await host.call<TaskView[]>("task.list", { project: plan.project });
-    for (const task of tasks) {
-      if (task.state === "succeeded") {
-        summary.completed.push({ id: task.nodeId, attempts: task.attempt + 1 });
-      } else if (task.state === "failed" || task.state === "canceled") {
-        summary.failed.push(task.nodeId);
-      } else if (task.state === "blocked" || task.state === "skipped") {
-        summary.blocked.push(task.nodeId);
-      } else if (task.state === "awaiting_approval") {
-        summary.blocked.push(task.nodeId);
+    const projections = new Map(tasks.map(task => [task.taskId, task]));
+    const evaluation = evaluatePlanTasks(plan, projections, new Map());
+    for (const action of summary.actions) {
+      const entry = evaluation.nodes.get(action.node)!;
+      const task = projections.get(entry.taskId);
+      if (task) action.evidence = evidenceDirFor(stateDir, plan.project, action.node, task.attempt);
+      if (entry.state === "done") {
+        if (task?.state === "succeeded") summary.completed.push({ id: action.node, attempts: task.attempt + 1 });
+        continue;
       }
+      if (entry.state === "failed" || task?.state === "canceled") {
+        summary.failed.push(action.node);
+      } else {
+        if (task?.state === "awaiting_approval") summary.awaitingApproval.push(action.node);
+        summary.blocked.push(action.node);
+      }
+      summary.reasons.push({
+        id: action.node,
+        reason: task?.failure?.message ?? entry.reason ?? task?.state ?? "not admitted",
+      });
     }
-    const unsettled = tasks.filter((task) => isUnsettledState(task.state));
     if (!settled) {
       summary.error = `run did not settle within ${timeoutMs}ms (${settleMinutes} minute(s))`;
-      summary.exitCode = 3;
-    } else if (unsettled.length > 0) {
-      summary.error = `tasks did not settle: ${unsettled
-        .map((task) => `${task.nodeId} (${task.state})`)
-        .join(", ")}`;
       summary.exitCode = 3;
     } else {
       summary.exitCode = summary.failed.length > 0 ? 2 : summary.blocked.length > 0 ? 3 : 0;
@@ -237,10 +246,12 @@ export async function runPlan(
 async function waitForQuiescence(host: EmbeddedHost, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const status = host.scheduler.status();
-    const tasks = await host.call<TaskView[]>("task.list", {});
-    const unsettled = tasks.some((task) => isUnsettledState(task.state));
-    if (status.active.length === 0 && status.leases.length === 0 && !unsettled) return true;
+    // A final scheduling pass drains retries and newly ready descendants.
+    // Queued work behind a failed or human gate cannot progress in this host.
+    if (!host.scheduler.hasActiveAttempts) {
+      const tick = await host.scheduler.tick();
+      if (!host.scheduler.hasActiveAttempts && tick.admitted.length === 0) return true;
+    }
     if (Date.now() >= deadline) return false;
     await Bun.sleep(25);
   }
@@ -266,6 +277,8 @@ export function summaryText(summary: RunSummary): string {
   }
   if (summary.failed.length) lines.push(`failed: ${summary.failed.join(", ")}`);
   if (summary.blocked.length) lines.push(`blocked: ${summary.blocked.join(", ")}`);
+  if (summary.awaitingApproval.length) lines.push(`awaiting approval: ${summary.awaitingApproval.join(", ")}`);
+  for (const { id, reason } of summary.reasons) lines.push(`  ${id}: ${reason}`);
   if (summary.error) lines.push(`error: ${summary.error}`);
   return lines.join("\n");
 }

@@ -111,6 +111,8 @@ export interface DaemonCoreOptions {
   /** Root for attempt worktrees; defaults to the database's directory. */
   stateDir?: string;
   repoRoot?: string;
+  /** Limit scheduling and crash recovery to one embedded run. */
+  runProject?: string;
   /** Start ticking immediately when the daemon opens. */
   autoStartScheduler?: boolean;
   /** Reconcile leases left by a previous supervisor (default true). */
@@ -413,6 +415,7 @@ export class DaemonCore {
       store: options.store,
       stateDir: options.stateDir ?? dirname(options.dbPath),
       repoRoot: options.repoRoot ?? process.cwd(),
+      runProject: options.runProject,
       config: options.schedulerConfig,
       ...(options.executor === undefined ? {} : { executor: options.executor }),
       now: () => Date.parse(this.now()),

@@ -121,6 +121,13 @@ export interface VerificationArtifact {
   reason?: string | null;
 }
 
+export interface AttemptInput {
+  nodeId: string;
+  attempt: number;
+  path: string;
+  sha256: string;
+}
+
 export interface VerificationManifestInput {
   gate: PlanGate;
   checks: VerificationCheck[];

@@ -322,3 +322,24 @@ describe("crash recovery", () => {
     expect(reopened.getProjection(taskId)?.attempt).toBe(1);
   });
 });
+
+test("an embedded run never reaps a different project's interrupted attempt", async () => {
+  const { dir, store, plan } = fresh("interrupted");
+  const owner = schedulerFor(dir, store, new ManualExecutor(), plan.project, plan);
+  const taskId = enqueueWithLease(store, plan.project, plan, "dead");
+  const before = store.getLease(taskId);
+  const other = new Scheduler({
+    store, stateDir: dir, runProject: "other", executor: new ManualExecutor(),
+    worktrees: false, autoTick: false,
+  });
+  await other.start();
+  expect(other.status().plans).toEqual([]);
+  expect(other.status().leases).toEqual([]);
+  await other.stop();
+  expect(store.getLease(taskId)).toEqual(before);
+  expect(store.getAttempt(taskId, 0)?.state).toBe("running");
+  expect(owner.getPlan(plan.project)).not.toBeNull();
+  const resume = new Scheduler({ store, stateDir: dir, runProject: plan.project, worktrees: false });
+  expect(resume.status().recovery?.tasksRequeued).toBe(1);
+  expect(store.getProjection(taskId)?.attempt).toBe(1);
+});

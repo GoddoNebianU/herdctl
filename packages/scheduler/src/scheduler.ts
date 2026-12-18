@@ -12,6 +12,7 @@ import {
   canonicalJson,
   isTerminalState,
   nodeToJson,
+  pathSegment,
   planDocument,
   scopesOverlap,
   sha256,
@@ -83,6 +84,8 @@ export interface SchedulerOptions {
   /** Root for runs/<project>/<node>/<attempt>. Derived from the db path by callers. */
   stateDir: string;
   repoRoot?: string;
+  /** Limit scheduling and crash recovery to one embedded run. */
+  runProject?: string;
   config?: Partial<SchedulerConfig>;
   executor?: AttemptExecutor;
   owner?: string;
@@ -251,6 +254,10 @@ export class Scheduler {
     if (options.reconcileOnOpen !== false) this.reconcile();
   }
 
+  get hasActiveAttempts(): boolean {
+    return this.active.size > 0;
+  }
+
   get isRunning(): boolean {
     return this.running && !this.draining;
   }
@@ -277,6 +284,7 @@ export class Scheduler {
 
   private loadPlans(): void {
     for (const record of this.store.listPlans()) {
+      if (this.options.runProject !== undefined && record.project !== this.options.runProject) continue;
       try {
         const validation = validatePlan(JSON.parse(record.document));
         if (validation.plan === null) {
@@ -319,6 +327,30 @@ export class Scheduler {
   /** Persist and cache a validated plan; idempotent for the same hash. */
   registerPlan(plan: Plan, path: string | null, registeredAt?: string): RegisteredPlan {
     const hash = registeredPlanHash(plan);
+    if (this.options.runProject !== undefined) {
+      if (plan.project !== this.options.runProject) {
+        throw new SchedulerError("wrong_project", "plan is outside this run");
+      }
+      const segment = pathSegment(plan.project);
+      if (segment === "." || segment === ".." || this.store.listPlans().some(
+        other => other.project !== plan.project && pathSegment(other.project) === segment,
+      )) {
+        throw new SchedulerError("evidence_path_conflict",
+          `choose a distinct project name to avoid sharing evidence directory "${segment}"`);
+      }
+      const saved = this.store.getPlanByProject(plan.project);
+      if (saved !== null && saved.hash !== hash) {
+        throw new SchedulerError("plan_changed",
+          `plan changed for "${plan.project}"; resume with the original plan or choose a new project name`);
+      }
+      const specs = new Map(plan.nodes.map(node => [node.id, nodeSpecHash(node)]));
+      for (const { projection } of this.store.listProjectionEntries(plan.project)) {
+        const expected = specs.get(projection.nodeId);
+        if (expected !== undefined && projection.specHash !== expected) {
+          throw new SchedulerError("spec_changed", `task ${projection.taskId} has a different contract`);
+        }
+      }
+    }
     const existing = this.plansByProject.get(plan.project);
     if (existing !== undefined && existing.hash === hash && registeredAt === undefined) {
       return existing;
@@ -351,7 +383,7 @@ export class Scheduler {
   }
 
   status(): SchedulerStatus {
-    const entries = this.store.listProjectionEntries();
+    const entries = this.store.listProjectionEntries(this.options.runProject);
     const queue = { proposed: 0, queued: 0, leased: 0, running: 0, awaiting: 0, terminal: 0, total: 0 };
     for (const entry of entries) {
       queue.total += 1;
@@ -402,7 +434,7 @@ export class Scheduler {
         ageMs: Math.max(0, now - entry.startedAt),
         executor: this.executor?.name ?? "none",
       })),
-      leases: this.store.listLeases(),
+      leases: this.store.listLeases(this.options.runProject),
       refusals: [...this.refusals],
       recovery: this.recovery,
     };
@@ -460,7 +492,7 @@ export class Scheduler {
         this.retryForInfrastructure(entry.node, entry.attempt),
       );
     }
-    for (const lease of this.store.listLeases()) {
+    for (const lease of this.store.listLeases(this.options.runProject)) {
       if (lease.owner === this.owner) {
         const node = this.nodeFor(lease.project, lease.nodeId);
         void this.executor?.kill(lease);
@@ -484,7 +516,7 @@ export class Scheduler {
     this.reconciled = true;
     const summary = emptyRecovery(this.nowIso());
     const live = new Set<string>();
-    for (const lease of this.store.listLeases()) {
+    for (const lease of this.store.listLeases(this.options.runProject)) {
       live.add(lease.taskId);
       const node = this.nodeFor(lease.project, lease.nodeId);
       const reapable = lease.host !== this.host || lease.bootId !== null && this.bootId !== null && lease.bootId !== this.bootId;
@@ -500,7 +532,9 @@ export class Scheduler {
         if (this.store.claimLease(lease.taskId, lease.epoch, this.owner)) summary.leasesReattached += 1;
         continue;
       }
-      if (!reapable) killProcessTree(lease.pid, lease.pgid);
+      if (!reapable && lease.pidStart !== null && pidMatches(lease.pid, lease.pidStart)) {
+        killProcessTree(lease.pid, lease.pgid);
+      }
       void this.executor?.kill(lease);
       const result = this.failLease(
         lease,
@@ -515,7 +549,10 @@ export class Scheduler {
       }
     }
 
+    const entries = this.store.listProjectionEntries(this.options.runProject);
+    const scoped = this.options.runProject === undefined ? null : new Set(entries.map(e => e.projection.taskId));
     for (const attempt of this.store.listAttempts()) {
+      if (scoped !== null && !scoped.has(attempt.taskId)) continue;
       if (["leased", "running"].includes(attempt.state) && !live.has(attempt.taskId)) {
         this.store.updateAttempt(attempt.taskId, attempt.attempt, {
           state: "lost",
@@ -529,7 +566,7 @@ export class Scheduler {
       }
     }
 
-    for (const entry of this.store.listProjectionEntries()) {
+    for (const entry of entries) {
       const projection = entry.projection;
       if (!["leased", "running", "verifying"].includes(projection.state)) continue;
       if (live.has(projection.taskId)) continue;
@@ -671,8 +708,20 @@ export class Scheduler {
    */
   private ensureTasks(plan: RegisteredPlan): number {
     let created = 0;
-    let queued = this.store.countTasksInStates(["proposed", "queued"]);
-    for (const node of plan.plan.nodes) {
+    let nodes = plan.nodes;
+    let queued: number;
+    if (this.options.runProject === undefined) {
+      queued = this.store.countTasksInStates(["proposed", "queued"]);
+    } else {
+      const entries = this.store.listProjectionEntries(plan.project);
+      queued = entries.filter(({ projection }) => ["proposed", "queued"].includes(projection.state)).length;
+      // A waiting descendant must not take the last slot from its own prerequisite.
+      if (nodes.length > this.config.maxQueue) {
+        const projections = new Map(entries.map(({ projection }) => [projection.taskId, projection]));
+        nodes = evaluatePlanTasks(plan.plan, projections, new Map()).ready.map(entry => entry.node);
+      }
+    }
+    for (const node of nodes) {
       if (node.status !== "pending") continue;
       const taskId = `${plan.project}/${node.id}`;
       if (this.store.getProjection(taskId) !== null) continue;
@@ -742,9 +791,9 @@ export class Scheduler {
     for (const plan of this.listPlans()) result.seeded += this.ensureTasks(plan);
 
     const projections = new Map<string, TaskProjection>();
-    for (const entry of this.store.listProjectionEntries()) projections.set(entry.projection.taskId, entry.projection);
+    for (const entry of this.store.listProjectionEntries(this.options.runProject)) projections.set(entry.projection.taskId, entry.projection);
     const createdOrder = this.store.taskCreatedOrder();
-    const leases = this.store.listLeases();
+    const leases = this.store.listLeases(this.options.runProject);
     const activeByTask = new Map(leases.map((lease) => [lease.taskId, lease]));
     const activeByProject = new Map<string, number>();
     let activeTotal = leases.length;
@@ -901,7 +950,7 @@ export class Scheduler {
   private expireStaleLeases(): string[] {
     const now = this.now();
     const expired: string[] = [];
-    for (const lease of this.store.listLeases()) {
+    for (const lease of this.store.listLeases(this.options.runProject)) {
       if (Date.parse(lease.expiresAt) > now) continue;
       if (lease.owner === this.owner && this.active.has(lease.taskId)) {
         this.store.heartbeatLease(lease.taskId, lease.epoch, this.nowIso(), this.config.leaseTtlMs);
@@ -972,6 +1021,13 @@ export class Scheduler {
       }
     }
     const context: AttemptContext = {
+      inputs: node.needs.flatMap(nodeId => {
+        const source = this.store.getProjection(`${lease.project}/${nodeId}`);
+        if (source?.state !== "succeeded" || !source.evidence) return [];
+        return source.evidence.artifacts.filter(a => a.verified).map(({ path, sha256 }) => ({
+          nodeId, attempt: source.attempt, path, sha256,
+        }));
+      }),
       taskId: lease.taskId,
       project: lease.project,
       nodeId: lease.nodeId,

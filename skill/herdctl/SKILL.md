@@ -1,15 +1,15 @@
 ---
 name: herdctl
-description: Plan-driven orchestration for omp agents. Use when turning work into a plan of verifiable nodes, running it with worktrees and checks, watching task state from the event log, deciding approvals, merging through the queue, publishing a project, deploying GitHub Pages, managing preferences, or bootstrapping a fresh orchestrator session.
+description: Supervise unattended omp plans with resumable dependencies, verified artifact handoffs, independent checks, approvals and a merge queue. Also use for explicit herdctl publishing, Pages and preference operations.
 ---
 
 # herdctl
 
-`herdctl` runs work as a plan of nodes. One daemon owns the hash-chained SQLite
-event log and JSON-RPC socket; the scheduler leases nodes to attempts in
-isolated git worktrees; the omp transport runs the agent; the node's checks and
-sealed evidence decide completion. An agent's RPC result is a claim, never a
-completion.
+Use native omp directly or with `task` agents for routine changes, tests and
+reviews. Parallel work alone does not require herdctl. Choose a plan when
+the user requests one or when work needs durable scheduling, cross-session
+recovery, independent evidence or approvals. A worker executing a node follows
+the assigned brief and leaves orchestration to its parent.
 
 ## What runs where
 
@@ -41,8 +41,9 @@ use the names printed by `status` or `task list`.
 ```text
 plan (JSON, on disk)
   -> herdctl plan validate
-  -> herdctl run --file plan.json
-  -> herdctl status / herdctl wait
+  -> herd-run <name> plan.json           (unattended plans)
+  -> herdctl status / herdctl wait       (scope both with --project)
+  -> herdctl task verify <node> --file plan.json
   -> herdctl approve <node> --yes        (human gates only)
   -> herdctl integrate ...               (merge queue, when the plan lands code)
 ```
@@ -101,7 +102,9 @@ the conversation.
   the plan invalid.
 - Every meaningful node gets a `checks` command. A node without checks can only
   finish through an approval.
-- `artifacts` are verified by hash after the attempt.
+- Declare handoffs in `artifacts`. A direct dependent reads a verified copy at
+  `"$HERD_INPUTS/<producer-id>/<artifact-path>"` in its agent and checks.
+  Worktrees start independently. Use the merge queue to integrate code.
 - `gate`: `auto` needs green checks; `reviewer` needs a verifier
   (`--verifier agent:reviewer`, different from the producer); `human_approve`
   needs `herdctl approve`.
@@ -113,13 +116,21 @@ the conversation.
 ```bash
 herdctl plan validate --file plan.json
 herdctl run --file plan.json --max-parallel 2 --dry-run   # what would run
-herdctl run --file plan.json --max-parallel 2             # real attempts
+herd-run demo plan.json - 2                              # unattended execution
 ```
 
 `run` registers the plan, leases nodes, creates one worktree per attempt, starts
 `omp --mode rpc`, waits for `prompt_result`/`session_settled`, then runs checks,
 seals evidence and applies the gate. It exits 0 all green, 2 on a failed node,
-3 when a node is blocked or awaits approval.
+3 when a node is blocked or awaits approval. Independent branches finish first.
+After interruption or approval, relaunch the same plan from the original
+repository with the same project name and state directory. Reserve
+an extra attempt in `budget.stop_after` for crash recovery. A changed plan
+requires a new project name. Inspect `reasons` and `awaitingApproval` in JSON.
+Use `herdctl task verify <node> --file plan.json` to audit stored evidence
+without executing checks again. Add `--attempt N` for a historical attempt
+(numbering starts at zero). Exit 2 means the evidence could not be verified.
+Approval remains a separate decision.
 
 A long plan is launched through the `herd-run` wrapper, never in the
 foreground:
@@ -143,10 +154,10 @@ unhandled permission request.
 ## Watch cheaply
 
 ```bash
-herdctl status --porcelain            # project|node|state|attempt|updated
-herdctl task next                     # nodes whose dependencies all succeeded
-herdctl task show <node>              # one contract plus projected state
-herdctl wait                          # block until nothing is unsettled
+herdctl status --project demo --porcelain
+herdctl task next --file plan.json
+herdctl task show build --file plan.json
+herdctl wait --project demo
 ```
 
 `wait` exits 0 when settled, 2 on timeout or a failed task, 3 when something is
@@ -157,8 +168,8 @@ re-polling.
 ## Inspect a failure
 
 ```bash
-herdctl task show build
-herdctl task logs build
+herdctl task show build --file plan.json
+herdctl task logs build --file plan.json
 herdctl audit --task <task-id> --limit 50
 herdctl gc --dry-run
 ```
@@ -250,19 +261,13 @@ herdctl instructions --check
 effective `limits` block only. `--check` fails with one line per drift between
 the session contract, this skill and those limits.
 
-## Power distribution
+## Delegation
 
-- The orchestrator spends context on decisions: scope, plans, routing, failure
-  reasons and verification. Product code lives in plan nodes.
-- In-process `task` subagents are only for read-only scouting, review, or tiny
-  synchronous checks. Implementation goes through the plan and the daemon.
-- Fixed repetitive workflows live in the CLI: `prefs`, `ship`, `pages`,
-  `instructions`. Do not re-prompt them by hand.
-- The change policy is data, not this skill: run `herdctl prefs get
-  change.policy` and follow it. Never restate or paraphrase it.
-- Verify delegated work with its checks; do not redo it.
-- Evolution loop: observe -> reflect -> propose one change -> approval ->
-  delegate -> verify -> repeat. Prefer a plan node for the delegated change.
+- Within a managed plan, the coordinator owns scheduling, failure decisions
+  and verification. Workers own implementation within their declared scopes.
+- Keep a single owner for each change. Never duplicate a managed node in an
+  independent native task while its lease is active.
+- Use the CLI for repeated publishing, deployment and preference operations.
 
 ## Working with the user
 

@@ -142,6 +142,25 @@ Approval behavior comes from omp's own approval settings; `--auto-approve` (or
 unhandled permission request fails the attempt closed. Sessions, skills and
 context stay owned by omp.
 
+## Project recovery and handoffs
+
+The embedded runner validates the project and plan hash under the supervisor
+lock before reconciling leases. Its scheduler scopes queue capacity, recovery,
+worktree quarantine and admission to that project. An idle scheduling pass
+with no admissions ends the run. Dependency holds stay in the DAG so a later
+approval or retry can release them. The socket daemon retains its global view.
+
+Each attempt sends one prompt. Verification requires its matching completed
+RPC result and a settled session, indicated inline or by a later frame. A
+clean exit alone fails. Session steering and transcript management live in omp.
+
+A consumer receives copies of the verified artifacts of successful direct
+dependencies under `HERD_INPUTS/<node>/<path>`. Copies are checked before
+dispatch and around verification. The sealed manifest records the producing
+node, attempt, path and digest. The read-only CLI `task verify` checks this
+record against the event chain and stored bytes. The daemon RPC `task.verify`
+runs checks and records a new verdict.
+
 ## Verification
 
 When the attempt settles, the task moves to `verifying` and verification runs:

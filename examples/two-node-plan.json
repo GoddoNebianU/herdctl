@@ -21,13 +21,13 @@
     },
     {
       "id": "consume",
-      "title": "Read demo/a.txt and write demo/b.txt",
+      "title": "Read $HERD_INPUTS/produce/demo/a.txt and write demo/b.txt",
       "needs": ["produce"],
       "read_scope": ["demo/"],
       "write_scope": ["demo/b.txt"],
       "artifacts": ["demo/b.txt"],
       "checks": [
-        { "name": "a-readable", "run": "grep -q from-node-a demo/a.txt" },
+        { "name": "a-readable", "run": "grep -q from-node-a \"$HERD_INPUTS/produce/demo/a.txt\"" },
         { "name": "b-exists", "run": "test -f demo/b.txt" }
       ]
     }

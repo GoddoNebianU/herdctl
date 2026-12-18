@@ -552,9 +552,9 @@ export class EventStore {
     return row === null ? null : { projection: projectionFromRow(row), updatedAt: row.updated_at };
   }
 
-  listProjectionEntries(): ProjectionEntry[] {
+  listProjectionEntries(project?: string): ProjectionEntry[] {
     this.assertOpen();
-    return readProjectionRows(this.db).map((row) => ({
+    return readProjectionRows(this.db, project).map((row) => ({
       projection: projectionFromRow(row),
       updatedAt: row.updated_at,
     }));
@@ -728,9 +728,11 @@ export class EventStore {
     return row === null ? null : leaseFromRow(row);
   }
 
-  listLeases(): LeaseRecord[] {
+  listLeases(project?: string): LeaseRecord[] {
     this.assertOpen();
-    const rows = this.db.query(`${LEASE_SELECT} ORDER BY l.started_at, l.task_id`).all() as LeaseRow[];
+    const where = project === undefined ? "" : " WHERE t.project = ?";
+    const rows = this.db.query(`${LEASE_SELECT}${where} ORDER BY l.started_at, l.task_id`)
+      .all(...(project === undefined ? [] : [project])) as LeaseRow[];
     return rows.map(leaseFromRow);
   }
 

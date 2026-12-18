@@ -175,10 +175,12 @@ async function handlePrompt(id: string | undefined): Promise<void> {
     case "crash-after-prompt":
       process.exit(9);
       return;
-    case "steer":
-      await Bun.sleep(100);
-      await normalPrompt(id);
+    case "wrong-id":
+      await normalPrompt("another-prompt");
       return;
+    case "settle-only":
+      await send({ type: "session_settled" });
+      process.exit(0);
     case "late-settle":
       await send({
         ...(id === undefined ? {} : { id }),
@@ -281,15 +283,6 @@ async function handle(line: string): Promise<void> {
       return;
     case "prompt":
       await handlePrompt(id);
-      return;
-    case "steer":
-      await send({
-        ...(id === undefined ? {} : { id }),
-        type: "response",
-        command: "steer",
-        success: true,
-        data: { queued: true },
-      });
       return;
     case "abort":
       await send({

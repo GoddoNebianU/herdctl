@@ -98,15 +98,6 @@ export interface PromptResult {
   sessionSettled: boolean;
 }
 
-export interface AgentStateSnapshot {
-  sessionId: string | null;
-  streaming: boolean;
-  settled: boolean;
-  pendingAsyncWork: boolean;
-  messageCount: number;
-  contextTokens: number | null;
-}
-
 export interface ProcessExit {
   code: number | null;
   signal: string | null;
@@ -204,16 +195,11 @@ export interface ManagedAgent {
   readonly pid: number;
   readonly pgid: number;
   prompt(message: string): Promise<PromptResult>;
-  steer(message: string): Promise<void>;
   abort(reason: string): Promise<void>;
-  getState(): Promise<AgentStateSnapshot>;
-  usage(): Promise<UsageSnapshot>;
-  transportEvents(): readonly TransportEvent[];
   /** Resolves on settle, exit, abort, budget breach or protocol failure. Idempotent. */
   settle(): Promise<AttemptOutcome>;
   /** Stops the process group. Idempotent; records a terminal outcome when none exists. */
   stop(reason: string): Promise<void>;
-  outcome(): AttemptOutcome | null;
 }
 
 export interface AgentTransport {

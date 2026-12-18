@@ -1,4 +1,4 @@
-import type { PlanGate } from "../../core/src/index";
+import type { AttemptInput, PlanGate } from "../../core/src/index";
 
 /** A human or agent identity. Daemons and plugins cannot verify. */
 export interface VerificationIdentity {
@@ -86,6 +86,7 @@ export interface VerificationManifest {
   verifier: VerificationIdentity | null;
   snapshot: AttemptSnapshot;
   checks: CheckEvidence[];
+  inputs?: readonly AttemptInput[];
   artifacts: ArtifactEvidence[];
   scope: { clean: boolean; violations: string[] };
   status: VerificationStatus;

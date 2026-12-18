@@ -84,6 +84,7 @@ export function readEvidence(evidenceDir: string): VerificationManifest {
   if (
     !("checks" in value) ||
     !Array.isArray(value.checks) ||
+    ("inputs" in value && !Array.isArray(value.inputs)) ||
     !("artifacts" in value) ||
     !Array.isArray(value.artifacts) ||
     !("snapshot" in value) ||
@@ -192,6 +193,15 @@ export function auditEvidence(
   }
   for (const [index, check] of manifest.checks.entries()) {
     auditCheck(check, index, options.evidenceDir, issues);
+  }
+  for (const input of manifest.inputs ?? []) {
+    if (!options.artifactStore?.verifyBlob(input.sha256)) {
+      issues.push({
+        code: "input_unverified",
+        message: `cannot verify input ${input.nodeId}/${input.path} from attempt ${input.attempt}`,
+        check: null,
+      });
+    }
   }
   for (const artifact of manifest.artifacts) {
     if (!artifact.verified) continue;

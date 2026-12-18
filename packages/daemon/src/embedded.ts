@@ -29,6 +29,8 @@ export interface EmbeddedHostOptions {
   schedulerConfig?: Partial<SchedulerConfig>;
   stateDir?: string;
   repoRoot?: string;
+  /** Limit scheduling and crash recovery to one embedded run. */
+  runProject?: string;
   autoStartScheduler?: boolean;
   worktrees?: boolean;
 }
@@ -76,6 +78,9 @@ export class EmbeddedHost {
         ...(options.executor === undefined ? {} : { executor: options.executor }),
         ...(options.schedulerConfig === undefined ? {} : { schedulerConfig: options.schedulerConfig }),
         ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+        runProject: options.runProject,
+        // Validate the resume contract under the supervisor lock before touching stale leases.
+        reconcileOnOpen: options.runProject === undefined,
         ...(options.repoRoot === undefined ? {} : { repoRoot: options.repoRoot }),
         ...(options.autoStartScheduler === undefined
           ? {}

@@ -40,6 +40,7 @@ export interface VerifyAttemptOptions {
   writeScope: readonly string[];
   gate: PlanGate;
   checks: readonly CheckSpec[];
+  inputs?: VerificationManifest["inputs"];
   /** Required artifact paths, relative to the worktree. */
   artifacts: readonly string[];
   /** Evidence directory for the manifest and bounded logs. */
@@ -185,6 +186,7 @@ function buildManifest(
     producer: options.producer,
     verifier: options.verifier ?? null,
     snapshot,
+    ...(options.inputs?.length ? { inputs: options.inputs } : {}),
     checks,
     artifacts,
     scope: { clean: violations.length === 0, violations },

@@ -13,7 +13,6 @@ import { isPidAlive, pidStartTime, signalGroup, sweepGroup } from "./proc";
 import { AgentRegistry } from "./registry";
 import type {
   AgentStartSpec,
-  AgentStateSnapshot,
   AgentTransport,
   AttemptFailure,
   AttemptOutcome,
@@ -51,7 +50,6 @@ export interface OmpRpcTransportOptions {
   maxLineBytes?: number;
   maxReassembledBytes?: number;
   maxProtocolErrors?: number;
-  maxCapturedEvents?: number;
   logCapBytes?: number;
   now?: () => number;
   clock?: () => string;
@@ -70,7 +68,6 @@ interface ResolvedOptions {
   maxLineBytes: number;
   maxReassembledBytes: number;
   maxProtocolErrors: number;
-  maxCapturedEvents: number;
   logCapBytes: number;
   now: () => number;
   clock: () => string;
@@ -219,7 +216,6 @@ function resolveOptions(options: OmpRpcTransportOptions): ResolvedOptions {
     maxLineBytes: options.maxLineBytes ?? 1_100_000,
     maxReassembledBytes: options.maxReassembledBytes ?? 64 * 1024 * 1024,
     maxProtocolErrors: options.maxProtocolErrors ?? 10,
-    maxCapturedEvents: options.maxCapturedEvents ?? 1000,
     logCapBytes: options.logCapBytes ?? 10 * 1024 * 1024,
     now: options.now ?? (() => performance.now()),
     clock: options.clock ?? (() => new Date().toISOString()),
@@ -333,8 +329,9 @@ class SupervisedAgent implements ManagedAgent {
   private readonly readyDeferred = deferred<void>();
   private readonly outcomeDeferred = deferred<AttemptOutcome>();
   private readonly pending = new Map<string, Deferred<unknown>>();
-  private readonly promptWaiters = new Map<string, Deferred<PromptResult>>();
-  private readonly events: TransportEvent[] = [];
+  private promptId: string | null = null;
+  private promptWaiter: Deferred<PromptResult> | null = null;
+  private promptCompleted = false;
   private readonly unknownTypes = new Set<string>();
   private readonly pidStartValue: number | null;
   private readonly startTimeoutMs: number;
@@ -342,14 +339,9 @@ class SupervisedAgent implements ManagedAgent {
 
   private commandSeq = 0;
   private protocolErrors = 0;
-  private transportSeq = 0;
   private exitInfo: ProcessExit | null = null;
   private lastFrameMs: number;
   private lastUsage: UsageSnapshot = EMPTY_USAGE;
-  private lastAssistantText: string | null = null;
-  private promptIssued = false;
-  private settleClaimed = false;
-  private settleFrameSeen = false;
   private ready = false;
   private abortRequested: string | null = null;
   private terminalRecorded = false;
@@ -452,32 +444,18 @@ class SupervisedAgent implements ManagedAgent {
 
   async prompt(message: string): Promise<PromptResult> {
     if (this.completion !== null) throw new TransportError("agent attempt already finished", "closed");
-    const id = this.nextId();
-    const waiter = deferred<PromptResult>();
-    this.promptWaiters.set(id, waiter);
-    this.promptIssued = true;
+    if (this.promptId !== null) throw new TransportError("one prompt per attempt", "duplicate_prompt");
+    const id = this.promptId = this.nextId();
+    const waiter = this.promptWaiter = deferred<PromptResult>();
     this.record("prompt", `prompt sent (${Buffer.byteLength(message)} bytes)`);
-    let ack: Promise<unknown>;
-    try {
-      ack = this.sendWithId({ type: "prompt", message }, id, this.options.commandTimeoutMs);
-    } catch (error) {
-      this.promptWaiters.delete(id);
-      throw error;
-    }
-    void ack.catch((error: unknown) => {
-      const pending = this.promptWaiters.get(id);
-      if (pending !== undefined) {
-        this.promptWaiters.delete(id);
-        pending.reject(error);
-      }
-    });
+    void this.sendWithId({ type: "prompt", message }, id, this.options.commandTimeoutMs)
+      .then((data) => {
+        if (isRecord(data) && data.agentInvoked === false) this.fatalProtocol("omp did not invoke the agent");
+      })
+      .catch((error: unknown) => {
+        if (this.completion === null) this.fatalProtocol(`prompt rejected: ${errorMessage(error)}`);
+      });
     return waiter.promise;
-  }
-
-  async steer(message: string): Promise<void> {
-    if (this.completion !== null) throw new TransportError("agent attempt already finished", "closed");
-    this.record("steer", `steer sent (${Buffer.byteLength(message)} bytes)`);
-    await this.send({ type: "steer", message }, this.options.commandTimeoutMs);
   }
 
   async abort(reason: string): Promise<void> {
@@ -493,21 +471,7 @@ class SupervisedAgent implements ManagedAgent {
     }
   }
 
-  async getState(): Promise<AgentStateSnapshot> {
-    const data = await this.send({ type: "get_state" }, this.options.commandTimeoutMs);
-    if (!isRecord(data)) throw new TransportError("get_state returned no object", "bad_response");
-    const contextUsage = isRecord(data.contextUsage) ? data.contextUsage : null;
-    return {
-      sessionId: stringField(data, "sessionId"),
-      streaming: boolField(data, "isStreaming") ?? false,
-      settled: boolField(data, "isSettled") ?? false,
-      pendingAsyncWork: boolField(data, "hasPendingAsyncWork") ?? false,
-      messageCount: intField(data, "messageCount") ?? 0,
-      contextTokens: contextUsage === null ? null : numberField(contextUsage, "tokens"),
-    };
-  }
-
-  async usage(): Promise<UsageSnapshot> {
+  private async usage(): Promise<UsageSnapshot> {
     if (!this.ready || this.exitInfo !== null) {
       return { ...this.lastUsage, turns: this.tracker.turns, unknown: true };
     }
@@ -535,22 +499,9 @@ class SupervisedAgent implements ManagedAgent {
     }
   }
 
-  transportEvents(): readonly TransportEvent[] {
-    return [...this.events];
-  }
-
   settle(): Promise<AttemptOutcome> {
     return this.outcomeDeferred.promise;
   }
-
-  outcome(): AttemptOutcome | null {
-    if (this.completion === null) return null;
-    // The promise resolves with the final value; a synchronous mirror is kept
-    // through `settledOutcome` once completion finishes.
-    return this.settledOutcome;
-  }
-
-  private settledOutcome: AttemptOutcome | null = null;
 
   async stop(reason: string): Promise<void> {
     if (this.completion !== null) {
@@ -700,7 +651,6 @@ class SupervisedAgent implements ManagedAgent {
         return;
       }
       case "message_end":
-        this.rememberAssistantText(value);
         return;
       case "rpc_frame_error": {
         const message = stringField(value, "error") ?? "unspecified frame error";
@@ -803,10 +753,13 @@ class SupervisedAgent implements ManagedAgent {
             code: stringField(errorRecord, "code"),
           };
     const result: PromptResult = { id, status, error, sessionSettled };
-    const waiter =
-      id === null ? this.takeFirstPromptWaiter() : this.takePromptWaiter(id);
-    if (waiter !== null) waiter.resolve(result);
-    else if (id !== null) this.protocolError(`prompt_result for unknown prompt id "${id}"`);
+    if (this.completion !== null) return;
+    if (this.promptWaiter === null || (id !== this.promptId && !(id === null && this.abortRequested !== null))) {
+      this.fatalProtocol("unexpected prompt_result for this attempt");
+      return;
+    }
+    this.promptWaiter.resolve(result);
+    this.promptWaiter = null;
 
     if (status === "error") {
       const code = error?.code ?? null;
@@ -854,57 +807,17 @@ class SupervisedAgent implements ManagedAgent {
       );
       return;
     }
-    if (sessionSettled) {
-      this.markSessionSettled();
-      void this.complete(this.settleDecision());
-    }
+    this.promptCompleted = true;
+    if (sessionSettled) this.handleSessionSettled();
   }
 
   private handleSessionSettled(): void {
-    if (this.settleFrameSeen) {
-      this.protocolError("duplicate session_settled frame");
-      return;
-    }
-    this.settleFrameSeen = true;
-    this.markSessionSettled();
-    if (!this.promptIssued) return;
-    void this.complete(this.settleDecision());
-  }
-
-  /**
-   * `prompt_result.sessionSettled` and the later `session_settled` frame
-   * describe the same quiet session; only a second explicit frame is a
-   * duplicate, not the expected frame after the result.
-   */
-  private markSessionSettled(): void {
-    if (this.settleClaimed) return;
-    this.settleClaimed = true;
+    // A quiet session alone says nothing about the outcome of our prompt.
+    if (!this.promptCompleted || this.completion !== null) return;
     this.record("settle", "session_settled: agent stopped");
-  }
-
-  private settleDecision(): Decision {
-    if (this.abortRequested !== null) return { status: "aborted", reason: this.abortRequested };
-    return {
-      status: "verifying",
-      reason:
-        this.lastAssistantText === null
-          ? "agent stopped; no textual summary was captured"
-          : truncate(this.lastAssistantText, 500),
-    };
-  }
-
-  private rememberAssistantText(frame: Record<string, unknown>): void {
-    const message = isRecord(frame.message) ? frame.message : null;
-    if (message === null || message.role !== "assistant") return;
-    const content = message.content;
-    if (!Array.isArray(content)) return;
-    const texts: string[] = [];
-    for (const block of content) {
-      if (!isRecord(block) || block.type !== "text") continue;
-      const text = block.text;
-      if (typeof text === "string") texts.push(text);
-    }
-    if (texts.length > 0) this.lastAssistantText = texts.join("\n");
+    void this.complete(this.abortRequested === null
+      ? { status: "verifying", reason: "omp prompt completed and session settled" }
+      : { status: "aborted", reason: this.abortRequested });
   }
 
   private onProcessExit(): void {
@@ -938,13 +851,6 @@ class SupervisedAgent implements ManagedAgent {
         status: "budget_exceeded",
         budget: breach,
         failure: { code: "budget_cost", message: breach.message, retryable: false },
-      });
-      return;
-    }
-    if (this.promptIssued && code === 0 && signal === null) {
-      void this.complete({
-        status: "verifying",
-        reason: "agent exited without session_settled; only partial evidence exists",
       });
       return;
     }
@@ -1068,28 +974,6 @@ class SupervisedAgent implements ManagedAgent {
     return settle.promise;
   }
 
-  private takePromptWaiter(id: string): Deferred<PromptResult> | null {
-    const waiter = this.promptWaiters.get(id);
-    if (waiter === undefined) return null;
-    this.promptWaiters.delete(id);
-    return waiter;
-  }
-
-  private takeFirstPromptWaiter(): Deferred<PromptResult> | null {
-    const first = this.promptWaiters.entries().next();
-    if (first.done === true) return null;
-    const [id, waiter] = first.value;
-    this.promptWaiters.delete(id);
-    return waiter;
-  }
-
-  /** Resolves a pending prompt with an explicit error instead of hanging. */
-  private rejectPromptWaiters(message: string): void {
-    const error = new TransportError(message, "closed");
-    for (const waiter of this.promptWaiters.values()) waiter.reject(error);
-    this.promptWaiters.clear();
-  }
-
   private rejectPendingCommands(message: string): void {
     const error = new TransportError(message, "closed");
     for (const [id, pending] of this.pending) {
@@ -1183,7 +1067,8 @@ class SupervisedAgent implements ManagedAgent {
       this.recordError = this.recordError ?? `event store rejected the terminal event: ${errorMessage(error)}`;
     }
     this.terminalRecorded = true;
-    this.rejectPromptWaiters("agent stopped before producing a prompt result");
+    this.promptWaiter?.reject(new TransportError("agent stopped before producing a prompt result", "closed"));
+    this.promptWaiter = null;
     this.rejectPendingCommands("agent stopped before answering the command");
     this.unregister?.();
     this.unregister = null;
@@ -1214,7 +1099,6 @@ class SupervisedAgent implements ManagedAgent {
           : (failure?.message ?? "attempt terminated without a failure message"),
       recordError: this.recordError,
     };
-    this.settledOutcome = outcome;
     this.outcomeDeferred.resolve(outcome);
     return outcome;
   }
@@ -1310,7 +1194,6 @@ class SupervisedAgent implements ManagedAgent {
     extra: Partial<Pick<TransportEvent, "exitCode" | "signal" | "costUsd" | "tokens" | "turns">> = {},
   ): void {
     if (this.terminalRecorded) return;
-    this.transportSeq += 1;
     const event: TransportEvent = {
       kind,
       ref: this.ref,
@@ -1319,23 +1202,10 @@ class SupervisedAgent implements ManagedAgent {
       pid: this.pid,
       ...extra,
     };
-    this.events.push(event);
-    if (this.events.length > this.options.maxCapturedEvents) this.events.shift();
     try {
       this.sink.transport(event);
     } catch (error) {
       this.recordError = this.recordError ?? `event store rejected a transport event: ${errorMessage(error)}`;
     }
   }
-}
-
-/** Convenience for tests and one-shot command paths. */
-export async function superviseOnce(
-  transport: AgentTransport,
-  spec: AgentStartSpec,
-  message: string,
-): Promise<AttemptOutcome> {
-  const agent = await transport.start(spec);
-  await agent.prompt(message);
-  return agent.settle();
 }

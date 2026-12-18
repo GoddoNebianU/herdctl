@@ -49,31 +49,11 @@ class CapturingTransport implements AgentTransport {
       async prompt() {
         return { id: "1", status: "completed" as const, error: null, sessionSettled: true };
       },
-      async steer() {},
       async abort() {},
-      async getState() {
-        return {
-          sessionId: "capture",
-          streaming: false,
-          settled: true,
-          pendingAsyncWork: false,
-          messageCount: 1,
-          contextTokens: null,
-        };
-      },
-      async usage() {
-        return EMPTY_USAGE;
-      },
-      transportEvents() {
-        return [];
-      },
       async settle() {
         return outcome;
       },
       async stop() {},
-      outcome() {
-        return outcome;
-      },
     };
   }
 }

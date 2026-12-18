@@ -98,6 +98,10 @@ function briefText(
       ? node.readScope.map((scope) => `- ${scope}`)
       : ["- (unrestricted)"]),
     "",
+    "## Verified inputs (read only, outside the checkout)",
+    ...(context.inputs ?? []).map(input =>
+      `- $HERD_INPUTS/${input.nodeId}/${input.path} (attempt ${input.attempt}, sha256 ${input.sha256})`),
+    "",
     "## Required artifacts",
     ...(node.artifacts.length > 0
       ? node.artifacts.map((artifact) => `- ${artifact}`)
@@ -162,7 +166,17 @@ export class OmpAttemptExecutor implements AttemptExecutor {
     const briefPath = join(evidenceDir, "BRIEF.md");
     writeFileSync(briefPath, briefText(context, context.worktree.path, evidenceDir, artifactsRoot));
 
+    const store = new ArtifactStore(artifactsRoot);
+    let inputs: ReturnType<ArtifactStore["stageInputs"]>;
+    try {
+      inputs = store.stageInputs(evidenceDir, context.inputs ?? []);
+    } catch (error) {
+      return { done: Promise.resolve({
+        kind: "failed", code: "input_invalid", message: String(error), retryable: false,
+      }) };
+    }
     const spec: AgentStartSpec = {
+      env: { HERD_INPUTS: inputs.root },
       ref: {
         project: context.project,
         taskId: context.taskId,
@@ -180,7 +194,7 @@ export class OmpAttemptExecutor implements AttemptExecutor {
     const agent = await this.transport.start(spec);
     this.live.set(context.taskId, { agent });
     const prompt = (this.options.promptFor ?? defaultPrompt)(context, briefPath);
-    const done = this.runAttempt(context, agent, prompt, evidenceDir).finally(() => {
+    const done = this.runAttempt(context, agent, prompt, evidenceDir, inputs).finally(() => {
       this.live.delete(context.taskId);
     });
     return { pid: agent.pid, pgid: agent.pgid, done };
@@ -199,6 +213,7 @@ export class OmpAttemptExecutor implements AttemptExecutor {
     agent: ManagedAgent,
     prompt: string,
     evidenceDir: string,
+    inputs: ReturnType<ArtifactStore["stageInputs"]>,
   ): Promise<AttemptResult> {
     try {
       await agent.prompt(prompt);
@@ -230,7 +245,10 @@ export class OmpAttemptExecutor implements AttemptExecutor {
     }
     const artifactsRoot = join(this.options.stateDir, "artifacts");
     try {
+      inputs.verify();
       const run = await runVerification({
+        inputs: context.inputs,
+        env: { HERD_INPUTS: inputs.root },
         project: context.project,
         taskId: context.taskId,
         attempt: context.attempt,
@@ -253,6 +271,7 @@ export class OmpAttemptExecutor implements AttemptExecutor {
           : { checkTimeoutMs: this.options.checkTimeoutMs }),
         now: this.now,
       });
+      inputs.verify();
       if (run.status === "failed" && run.failure !== null) {
         return {
           kind: "failed",

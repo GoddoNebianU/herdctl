@@ -38,7 +38,7 @@ completion it can trust. herdctl provides them:
   content-addressed, and the gate decides: `auto`, `reviewer` or
   `human_approve`.
 - **Recoverable execution.** Leases are fenced, attempts are recorded, and a
-  crash requeues an unowned attempt once instead of duplicating a terminal task.
+  restart requeues an orphan only when its attempt budget allows it.
 
 ## Split with omp
 
@@ -110,6 +110,31 @@ requires `tmux` and Bun; omit `minutes` (or pass `-`) to use the configured
 settle limit. The wrapper never adds `--auto-approve`: set `HERD_AUTO_APPROVE=1`
 explicitly to opt in. Do not launch a long plan with `herdctl run` in the
 foreground.
+
+### Resume a long run
+
+Use one project name per plan. Run the same plan from the same repository
+after an interruption or approval. The embedded runner only schedules and
+recovers that project. A changed plan needs a new project name. A completed
+node keeps its recorded result. Set `budget.stop_after` to at least 2 to allow
+another attempt after a crash. The default allows one attempt in total.
+For retryable execution failures also set `on_fail` to `retry`.
+
+Each attempt has its own checkout. Declare files to pass on in the producer's
+`artifacts` and list the producer in the consumer's `needs`. The agent and its
+checks can both read `"$HERD_INPUTS/produce/demo/a.txt"` in the
+[two-node example](examples/two-node-plan.json). Each consumer gets a separate
+copy verified against the recorded SHA-256. Git changes stay in the producer's
+worktree until integrated.
+
+Once independent work finishes, failed prerequisites yield exit 2 and pending
+approvals yield exit 3. Descendants remain eligible to resume. Inspect
+`reasons` and `awaitingApproval` in the JSON run report. To audit a result
+without running any commands from the plan, use
+`herdctl task verify consume --file examples/two-node-plan.json`. It checks
+the event chain, manifest anchor, check logs and input/output blobs. Use
+`--attempt N` for an earlier zero-based attempt. Missing or unanchored
+evidence exits 2. An intact record does not grant approval.
 
 ### Approvals
 

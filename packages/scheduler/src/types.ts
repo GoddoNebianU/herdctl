@@ -8,6 +8,7 @@
  * from the projection, the gate and the lease epoch.
  */
 import type {
+  AttemptInput,
   PlanNode,
   VerificationManifestInput,
 } from "../../core/src/index";
@@ -23,6 +24,8 @@ export interface AttemptWorktree {
 }
 
 export interface AttemptContext {
+  /** Verified artifacts from successful direct dependencies in the event log. */
+  inputs?: AttemptInput[];
   taskId: string;
   project: string;
   nodeId: string;

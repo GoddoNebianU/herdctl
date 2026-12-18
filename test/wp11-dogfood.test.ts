@@ -81,19 +81,17 @@ function settleOutcome(spec: AgentStartSpec, reason: string): AttemptOutcome {
 /** A real transport seam whose "agent" writes the node deliverable in cwd. */
 class WritingTransport implements AgentTransport {
   readonly kind = "writing-fake";
-  constructor(private readonly writes: (taskId: string, cwd: string) => void) {}
+  constructor(private readonly writes: (taskId: string, cwd: string, inputs: string) => void) {}
 
   async start(spec: AgentStartSpec): Promise<ManagedAgent> {
     const transport = this;
-    let settled = false;
     const outcome = settleOutcome(spec, "fake agent finished the node");
     return {
       ref: spec.ref,
       pid: process.pid,
       pgid: process.pid,
       async prompt() {
-        transport.writes(spec.ref.taskId, spec.cwd);
-        settled = true;
+        transport.writes(spec.ref.taskId, spec.cwd, spec.env!.HERD_INPUTS!);
         return {
           id: "1",
           status: "completed" as const,
@@ -101,31 +99,11 @@ class WritingTransport implements AgentTransport {
           sessionSettled: true,
         };
       },
-      async steer() {},
       async abort() {},
-      async getState() {
-        return {
-          sessionId: "fake",
-          streaming: false,
-          settled,
-          pendingAsyncWork: false,
-          messageCount: 1,
-          contextTokens: null,
-        };
-      },
-      async usage() {
-        return EMPTY_USAGE;
-      },
-      transportEvents() {
-        return [];
-      },
       async settle() {
         return outcome;
       },
       async stop() {},
-      outcome() {
-        return settled ? outcome : null;
-      },
     };
   }
 }
@@ -168,18 +146,18 @@ describe("Dogfood: two-node plan through the transport and verification", () => 
         id: "test",
         needs: ["build"],
         writeScope: ["reports/**"],
-        checks: ["test -f reports/test.txt"],
+        checks: ['cmp "$HERD_INPUTS/build/src/app.txt" reports/test.txt'],
         artifacts: ["reports/test.txt"],
       },
     ]);
-    const transport = new WritingTransport((taskId, cwd) => {
+    const transport = new WritingTransport((taskId, cwd, inputs) => {
       if (taskId.endsWith("/build")) {
         mkdirSync(join(cwd, "src"), { recursive: true });
         writeFileSync(join(cwd, "src", "app.txt"), "hello\n");
         writeFileSync(join(cwd, "src", "helper.ts"), "export const hello = 1;\n");
       } else {
         mkdirSync(join(cwd, "reports"), { recursive: true });
-        writeFileSync(join(cwd, "reports", "test.txt"), "green\n");
+        writeFileSync(join(cwd, "reports", "test.txt"), readFileSync(join(inputs, "build/src/app.txt")));
       }
     });
     const executor = new OmpAttemptExecutor({ stateDir, transport });

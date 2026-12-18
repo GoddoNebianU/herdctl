@@ -11,6 +11,8 @@ import {
   type TaskView,
 } from "../packages/daemon/src/index";
 import {
+  evaluatePlanTasks,
+  nodeSpecHash,
   SchedulerConfigError,
   schedulerConfigFromEnv,
   ScriptedExecutor,
@@ -22,10 +24,12 @@ import {
   evidenceDirFor,
   isAuditEventType,
   isUnsettledState,
+  validatePlan,
   type AuditEventType,
   type TaskEvent,
   type VerificationCheck,
 } from "../packages/core/src/index";
+import { ArtifactStore, auditEvidence, readEvidence, type EvidenceAudit } from "../packages/verify/src/index";
 import { OmpAttemptExecutor } from "./executor";
 import {
   DEFAULT_MAX_LOG_BYTES,
@@ -199,8 +203,9 @@ A live daemon owns the scheduler; stop it first (\`herdctl down\`) when the
 scheduler must run in-process.
 
 State: <state root>/events.db plus evidence/ and artifacts/. Kill and restart
-the same plan to resume: recovery requeues unowned attempts once and never
-duplicates a terminal task.`;
+the same plan to resume within budget.stop_after. Changed plans need a new
+project name. Once independent work drains, failed prerequisites exit 2 and
+pending approvals exit 3. Use task verify to recheck sealed evidence.`;
 
 const STATS_HELP = `Usage: herdctl stats [--store PATH] [--json] [--apply-caps]
        [--max-log-bytes N]
@@ -379,10 +384,11 @@ runs a node. Exit 0 means valid; exit 1 means invalid or a usage error.`;
 const TASK_HELP = `Usage: herdctl task <action> [id] [options]
 
 Reads (SQLite in read-only mode; no daemon required):
-  next              Nodes with no task yet whose dependencies all succeeded
+  next              Ready nodes according to the scheduler and stored task state
   list              Node contracts with their projected state
   show <id>         One node: contract, state, attempts, evidence, last error
   status            Table of every node: state, attempt, checks, last error
+  verify <id>       Audit sealed evidence against the log [--attempt N]
   logs <id>         Evidence directory, check results, failure text, files
 
 Operator actions (daemon-backed):
@@ -468,6 +474,29 @@ async function cmdStatus(argv: string[]): Promise<void> {
   console.log(renderTable(rows));
 }
 
+/** Keep queued descendants resumable while reporting a stopped DAG to waiters. */
+function waitingOnGates(tasks: TaskView[]): Set<string> {
+  const held = new Set<string>();
+  if (tasks.some(task => ["running", "leased", "verifying"].includes(task.state))) return held;
+  const projects = new Set(tasks.filter(task => isUnsettledState(task.state)).map(task => task.project));
+  if (projects.size === 0) return held;
+  const projections = new Map(tasks.map(task => [task.taskId, task]));
+  return withReadStore(held, store => {
+    for (const project of projects) {
+      const saved = store.getPlanByProject(project);
+      if (!saved) continue;
+      const { plan } = validatePlan(JSON.parse(saved.document));
+      if (!plan) continue;
+      const evaluation = evaluatePlanTasks(plan, projections, new Map());
+      if (evaluation.ready.length) continue;
+      for (const entry of evaluation.nodes.values()) {
+        if (["blocked", "skipped", "waiting"].includes(entry.state)) held.add(entry.taskId);
+      }
+    }
+    return held;
+  });
+}
+
 async function cmdWait(argv: string[]): Promise<void> {
   const parsed = parseArgs(argv, {
     project: { type: "value" },
@@ -489,8 +518,10 @@ async function cmdWait(argv: string[]): Promise<void> {
   const intervalMs = Math.max(1, numberFlag(parsed.flags, "interval", 2)) * 1000;
   const deadline = Date.now() + timeoutSeconds * 1000;
   let tasks = await listTasks({ project });
+  let held: Set<string>;
   for (;;) {
-    const unsettled = tasks.filter((task) => isUnsettledState(task.state));
+    held = waitingOnGates(tasks);
+    const unsettled = tasks.filter((task) => isUnsettledState(task.state) && !held.has(task.taskId));
     if (unsettled.length === 0) break;
     if (Date.now() >= deadline) {
       const pending = unsettled.map((task) => `${task.project}/${task.nodeId} (${task.state})`);
@@ -508,17 +539,20 @@ async function cmdWait(argv: string[]): Promise<void> {
   }
 
   const failed = tasks.filter((task) => task.state === "failed" || task.state === "canceled");
-  const blocked = tasks.filter((task) => task.state === "blocked" || task.state === "skipped");
+  const blocked = tasks.filter((task) => held.has(task.taskId) || task.state === "blocked" || task.state === "skipped");
   const awaiting = tasks.filter((task) => task.state === "awaiting_approval");
   if (parsed.flags.json) {
-    console.log(JSON.stringify({ settled: true, tasks }, null, 2));
+    console.log(JSON.stringify({ settled: true, tasks, held: [...held] }, null, 2));
   } else {
     console.log(
       `settled: ${tasks.length} task(s), ${failed.length} failed, ` +
         `${blocked.length} blocked, ${awaiting.length} awaiting approval`,
     );
     for (const task of tasks) {
-      if (isUnsettledState(task.state)) continue;
+      if (held.has(task.taskId)) {
+        console.log(`  ${task.taskId} waiting on dependencies`);
+        continue;
+      }
       console.log(`  ${task.project}/${task.nodeId} ${task.state}`);
     }
   }
@@ -1042,14 +1076,31 @@ function resolveTaskId(lookup: TaskLookup, id: string): TaskView {
   throw new HerdError(`unknown node "${id}"; run herdctl task list`);
 }
 
-/** A node is dispatchable when it has no task yet, or one still unadmitted. */
-const DISPATCHABLE_STATES: Readonly<Record<string, true>> = {
-  "not started": true,
-  proposed: true,
-};
-
 function taskState(task: TaskView | undefined): string {
   return task?.state ?? "not started";
+}
+
+function auditAttempt(taskId: string, attempt: number, evidenceDir: string): EvidenceAudit {
+  try {
+    const anchor = withReadStore<string | undefined>(undefined, store => {
+      if (!store.verifyChain().ok) throw new Error("event hash chain verification failed");
+      for (const event of store.readEvents({ taskId })) {
+        if (event.type === "verification.completed" && event.attempt === attempt) {
+          return event.payload.manifestHash;
+        }
+      }
+      return undefined;
+    });
+    if (!anchor) throw new Error("no sealed verification event for this attempt");
+    const manifest = readEvidence(evidenceDir);
+    if (manifest.taskId !== taskId || manifest.attempt !== attempt) throw new Error("wrong attempt in manifest");
+    return auditEvidence(manifest, {
+      evidenceDir, expectedManifestHash: anchor,
+      artifactStore: new ArtifactStore(join(dirname(storePath()), "artifacts")),
+    });
+  } catch (error) {
+    return { ok: false, issues: [{ code: "unverifiable", message: String(error), check: null }] };
+  }
 }
 
 async function cmdTask(argv: string[]): Promise<void> {
@@ -1067,7 +1118,7 @@ async function cmdTask(argv: string[]): Promise<void> {
   }
 
   const action = parsed.positionals[0]!;
-  const known = ["next", "list", "show", "status", "logs", "retry", "cancel", "cleanup"];
+  const known = ["next", "list", "show", "status", "logs", "verify", "retry", "cancel", "cleanup"];
   if (!known.includes(action)) {
     throw new HerdError(`unknown task action "${action}"; use ${known.join(", ")}`);
   }
@@ -1160,11 +1211,12 @@ async function cmdTask(argv: string[]): Promise<void> {
 
   if (action === "next") {
     if (parsed.positionals.length > 1) throw new HerdError("task next takes no arguments");
-    const ready = nodeSummary.filter(
-      (node) =>
-        DISPATCHABLE_STATES[node.state] === true &&
-        node.needs.every((need) => lookup.byNode.get(need)?.state === "succeeded"),
+    const evaluation = evaluatePlanTasks(
+      plan,
+      new Map(lookup.tasks.map(task => [task.taskId, task])),
+      new Map(plan.nodes.map(node => [node.id, nodeSpecHash(node)])),
     );
+    const ready = nodeSummary.filter(node => evaluation.nodes.get(node.id)?.state === "ready");
     if (parsed.flags.json) {
       console.log(JSON.stringify(ready, null, 2));
       return;
@@ -1233,12 +1285,20 @@ async function cmdTask(argv: string[]): Promise<void> {
   const node = plan.nodes.find((candidate) => candidate.id === id);
   if (node === undefined) throw new HerdError(`unknown node "${id}"; run herdctl task list`);
   const task = lookup.byNode.get(node.id);
-  const evidenceDir = evidenceDirFor(
-    dirname(storePath()),
-    plan.project,
-    node.id,
-    task?.attempt ?? numberFlag(parsed.flags, "attempt", 0),
-  );
+  const attempt = numberFlag(parsed.flags, "attempt", task?.attempt ?? 0);
+  if (!Number.isSafeInteger(attempt) || attempt < 0) throw new HerdError("--attempt needs a non-negative integer");
+  const evidenceDir = evidenceDirFor(dirname(storePath()), plan.project, node.id, attempt);
+  if (action === "verify") {
+    const taskId = `${plan.project}/${node.id}`;
+    const audit = auditAttempt(taskId, attempt, evidenceDir);
+    if (parsed.flags.json) console.log(JSON.stringify({ taskId, attempt, ...audit }, null, 2));
+    else {
+      console.log(`${taskId} attempt ${attempt}: evidence ${audit.ok ? "verified" : "unverified"}`);
+      for (const issue of audit.issues) console.log(`  ${issue.code}: ${issue.message}`);
+    }
+    if (!audit.ok) process.exitCode = 2;
+    return;
+  }
 
   if (action === "logs") {
     const manifestPath = join(evidenceDir, "manifest.json");
@@ -1263,7 +1323,7 @@ async function cmdTask(argv: string[]): Promise<void> {
             node: node.id,
             taskId: task?.taskId ?? null,
             state: taskState(task),
-            attempt: task?.attempt ?? null,
+            attempt,
             evidenceDir,
             manifest,
             checkLogs,

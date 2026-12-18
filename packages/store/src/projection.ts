@@ -119,7 +119,10 @@ export function serializeRows(rows: readonly ProjectionRow[]): string {
   );
 }
 
-export function readProjectionRows(db: Database): ProjectionRow[] {
+export function readProjectionRows(db: Database, project?: string): ProjectionRow[] {
+  if (project !== undefined) {
+    return db.query("SELECT * FROM tasks WHERE project = ? ORDER BY task_id").all(project) as ProjectionRow[];
+  }
   return db.query("SELECT * FROM tasks ORDER BY task_id").all() as ProjectionRow[];
 }
 

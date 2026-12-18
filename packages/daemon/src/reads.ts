@@ -54,9 +54,8 @@ function taskView(projection: TaskProjection, updatedAt: string): TaskView {
 
 export function listTaskViews(store: EventStore, project?: string): TaskView[] {
   return store
-    .listProjectionEntries()
+    .listProjectionEntries(project)
     .filter((entry) => !isIntegrationSubjectNodeId(entry.projection.nodeId))
-    .filter((entry) => project === undefined || entry.projection.project === project)
     .map((entry) => taskView(entry.projection, entry.updatedAt));
 }
 

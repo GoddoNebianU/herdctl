@@ -221,7 +221,7 @@ mkdir -p "$LOG_DIR"
 log="$LOG_DIR/$name-$(date +%Y%m%d-%H%M%S).log"
 cwd=$(pwd)
 
-env_prefix="HERD_STATE_DIR=$(printf %q "$STATE_ROOT")"
+env_prefix="HERD_STATE_DIR=$(printf %q "$STATE_ROOT") HERD_DB=$(printf %q "$DB_PATH")"
 for var in HERD_AUTO_APPROVE HERD_SETTLE_MINUTES HERD_MODEL HERD_OMP_BIN HERD_EXECUTOR \
   HERD_VERIFIER HERD_CHECK_TIMEOUT_MS HERD_GUARD_STALL_TICKS HERD_GUARD_TICK HERD_RUN_LOG_DIR; do
   if [[ -n ${!var+x} ]]; then

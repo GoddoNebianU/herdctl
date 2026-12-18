@@ -79,7 +79,7 @@ function fixedState(node: PlanNode): SchedulerNodeState | null {
  */
 export function evaluatePlanTasks(
   plan: Plan,
-  projections: ReadonlyMap<string, TaskProjection>,
+  projections: ReadonlyMap<string, Pick<TaskProjection, "state" | "specHash">>,
   specHashes: ReadonlyMap<string, string>,
 ): SchedulerPlanEvaluation {
   const nodes = new Map<string, SchedulerNodeEvaluation>();

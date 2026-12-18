@@ -24,7 +24,7 @@ herdctl          verify   queued     0        12s
 - **唯一真相。** 每次状态变化都是哈希链日志中的一个事件；任务投影和所有读取命令都由日志推导。
 - **受控上下文。** `status` 每个任务一行；`task next` 是就绪集合；`task show` 是一个契约。不会把 agent 输出倒进编排上下文。
 - **可信完成。** checks 在 attempt worktree 中有超时地运行，证据封存为锚定日志的 manifest，产物按内容寻址，门（`auto`、`reviewer`、`human_approve`）决定结果。
-- **可恢复执行。** 租约带栅栏，attempt 有记录；崩溃后未归属的 attempt 只会重新排队一次，不会复制已终结任务。
+- **可恢复执行。** 租约带栅栏，attempt 有记录；重启后仅在尝试次数有余量时重新排队，已完成节点不会重复执行。
 
 ## 与 omp 的分工
 
@@ -77,6 +77,16 @@ herdctl down
 
 长计划通过随包发布的 `herd-run` 启动（`herd-run <name> <plan.json> [minutes]
 [parallel]`）：它持有 tmux 会话、带时间戳的日志，以及在同一计划项目仍有活跃任务而 run 在 stall 窗口内没有子进程时停止的 stall guard。它需要 `tmux` 与 Bun；省略 `minutes`（或传 `-`）使用配置的 settle 上限。包装脚本不会自动加 `--auto-approve`：需要显式设置 `HERD_AUTO_APPROVE=1`。不要在 foreground 用 `herdctl run` 跑长计划。
+
+### 长任务的恢复和复核
+
+每个计划使用独立的 `project` 名称。中断或审批后，在原仓库重新运行同一份计划。`run` 只调度和恢复该项目，保留已完成节点。修改计划后需要新的项目名。每个节点默认只尝试一次，允许中断后重试时把 `budget.stop_after` 设为至少 2。若还希望自动重试执行器标为可重试的错误，同时设置 `on_fail` 为 `retry`。
+
+每次尝试都有独立的工作树。上游在 `artifacts` 中声明交付文件，下游在 `needs` 中声明直接依赖。[两节点示例](examples/two-node-plan.json)的下游 agent 和检查命令都可以读取 `"$HERD_INPUTS/produce/demo/a.txt"`。每次尝试使用独立副本，系统根据上游记录的 SHA-256 校验内容。代码变更仍需单独合并。
+
+独立任务完成后，前置任务失败返回 2，等待审批返回 3。下游保留可恢复状态。运行报告的 `reasons` 和 `awaitingApproval` 字段列出原因和待审批节点。
+
+使用 `herdctl task verify consume --file examples/two-node-plan.json` 只读复核事件链、清单哈希、检查日志和输入输出产物。可用 `--attempt N` 指定历史尝试，编号从 0 开始。缺少证据、没有对应的验收事件或校验失败时返回 2。复核不会执行计划中的命令，也不会代替人工审批。
 
 ### 审批
 

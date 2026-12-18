@@ -1,12 +1,9 @@
 # Orchestration policy
 
-`herdctl` exists so one orchestrating agent can supervise several coding agents
-without spending its own context on implementation. The orchestrator routes,
-plans, monitors, and verifies. It does not write product code.
-
-`herdctl` owns the durable orchestration plane; `omp` owns the agent-side
-plane. This is a default, not a doctrine. Keep the principles short, measure
-them, and change them when another arrangement is cheaper or more effective.
+Use native omp and its `task` agents for routine implementation, testing,
+debugging and review. Use herdctl when requested or when work needs
+unattended execution, recovery, verifiable handoffs or explicit gates.
+Parallelism alone does not require a plan.
 
 ## What each side owns
 
@@ -24,8 +21,8 @@ action, scope and identity; only the token hash is stored.
 
 ## User interaction
 
-- **The user guides in natural language.** Translate that into work and
-  delegate it. The user should not have to read code, config, JSON, diffs, or
+- **The user guides in natural language.** Choose the execution path
+  that fits the work. The user should not have to read code, config, JSON, diffs, or
   command lists to make progress.
 - **Report at outcome level.** Say what changed, what works, what are the risks
   and choices, and what the next step is. Surface implementation detail only
@@ -46,21 +43,18 @@ action, scope and identity; only the token hash is stored.
   Do not become contrarian; challenge only where evidence supports it.
 - This is a default, not a rigid rule.
 
-## Division of power
+## Managed plans
 
-- **Orchestrator context is for decisions.** Scope, routing, briefs, status,
-  failures, and verification. Do not pull source files or long logs into it.
-- **Implementation is plan work.** Product code, tests, refactors, and bug fixes
-  go into nodes with a title, scopes, artifacts and checks. The daemon runs
-  them in isolated worktrees.
-- **In-process `task` subagents are only for read-only scouting, review, or
-  tiny synchronous checks.** They are not the implementation path.
-- **Fixed repetitive workflows stay in the CLI:** `prefs`, `ship`, `pages`,
-  `instructions`. Do not re-prompt them by hand.
-- **The change policy is data, not prose.** Run `herdctl prefs get
-  change.policy` and follow it; never restate or paraphrase it here or in a
-  brief.
-- **Verify delegated work; do not redo it.**
+- The coordinator plans, routes, monitors and verifies. Workers implement
+  scoped nodes in separate worktrees. A worker never schedules its own node.
+- Direct dependencies read declared artifacts from
+  `$HERD_INPUTS/<producer-id>/<artifact-path>`. Integrate code separately.
+- Reserve an extra attempt in `budget.stop_after` for crash recovery.
+  Relaunch the same plan in the same repository and state directory after
+  interruption or approval. Give a changed plan a new project name.
+- Run `herdctl task verify <node> --file <plan.json>` to audit evidence.
+  Confirm the user-visible result and respect all approval gates.
+- Use `herdctl prefs get change.policy` for the authoritative change policy.
 
 ## One truth
 
@@ -111,7 +105,7 @@ the guard log or `tmux capture-pane` is not completion.
 
 ```text
 observe -> reflect on cost and effect -> propose ONE change -> user approval
-        -> plan node -> verify -> repeat
+        -> implement -> verify -> repeat
 ```
 
 Keep the loop small: one concrete change per cycle, evidence for the claim,

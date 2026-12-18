@@ -1,5 +1,8 @@
 import {
+  chmodSync,
+  constants,
   copyFileSync,
+  mkdtempSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -73,6 +76,33 @@ export class ArtifactStore {
       );
     }
     return join(this.root, "sha256", sha256.slice(0, 2), sha256);
+  }
+
+  /** Private copies keep a consumer's edits out of the shared blob store and git checkout. */
+  stageInputs(parent: string, inputs: readonly { nodeId: string; path: string; sha256: string }[]) {
+    const root = realpathSync(mkdtempSync(join(parent, "inputs-")));
+    const files = inputs.map(input => {
+      const { nodeId, path, sha256 } = input;
+      if (!nodeId || nodeId === "." || nodeId === ".." || /[\\/]/.test(nodeId)) {
+        throw new ArtifactError("unsafe dependency ID", "artifact_path_invalid");
+      }
+      const base = join(root, nodeId);
+      const target = resolve(base, declaredPath(path));
+      if (!target.startsWith(base + sep)) throw new ArtifactError("unsafe input path", "artifact_path_escape");
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      copyFileSync(this.blobPath(sha256), target, constants.COPYFILE_EXCL);
+      chmodSync(target, 0o400);
+      return { target, sha256 };
+    });
+    const verify = () => {
+      for (const { target, sha256 } of files) {
+        if (realpathSync(target) !== target || sha256File(target) !== sha256) {
+          throw new ArtifactError(`input hash mismatch at ${target}`, "artifact_hash_mismatch");
+        }
+      }
+    };
+    verify();
+    return { root, verify };
   }
 
   register(
