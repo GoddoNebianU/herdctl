@@ -489,14 +489,32 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the internals.
 
 ## Skill
 
-The repository ships an omp skill that teaches an orchestrator the one workflow
-that exists. omp discovers user skills in `~/.omp/agent/skills`:
+The herdctl skill describes plan execution and recovery. omp discovers user skills in `~/.omp/agent/skills`.
 
 ```bash
 mkdir -p ~/.omp/agent/skills
 ln -sfn "$PWD/skill/herdctl" ~/.omp/agent/skills/herdctl
 omp render-system | grep herdctl
 ```
+
+### Optional global instructions
+
+After linking the skill, you can add the [portable template](examples/AGENTS.md)
+to `~/.omp/agent/AGENTS.md`. It explains when to use native omp and when to
+load herdctl. It includes no personal communication or automatic push rules.
+
+```bash
+herdctl agents install --dry-run
+herdctl agents install
+herdctl agents update
+```
+
+If the file already contains instructions, preview with `herdctl agents install
+--append --dry-run`, then use `herdctl agents install --append` to keep them
+and add a managed section. Keep personal edits outside its markers. After
+upgrading herdctl, `update` replaces only an unmodified managed section.
+Both commands accept `--path FILE` and `--dry-run`. For a symlink, specify
+the target file explicitly. The template is bundled in the standalone binary.
 
 ## Development
 

@@ -356,13 +356,27 @@ herdctl instructions --check
 
 ## Skill
 
-仓库附带一个 omp skill，教编排者唯一存在的工作流。omp 在 `~/.omp/agent/skills` 发现用户 skill：
+herdctl skill 介绍计划执行和故障恢复。omp 从 `~/.omp/agent/skills` 加载用户 skill。
 
 ```bash
 mkdir -p ~/.omp/agent/skills
 ln -sfn "$PWD/skill/herdctl" ~/.omp/agent/skills/herdctl
 omp render-system | grep herdctl
 ```
+
+### 可选的全局配置
+
+链接 skill 后，可以将[通用模板](examples/AGENTS.md)安装到 `~/.omp/agent/AGENTS.md`。模板说明何时使用原生 omp、何时加载 herdctl，不包含个人沟通偏好或自动推送规则。
+
+```bash
+herdctl agents install --dry-run
+herdctl agents install
+herdctl agents update
+```
+
+如果文件已有配置，先用 `herdctl agents install --append --dry-run` 预览，再用 `herdctl agents install --append` 追加模板段。个人规则请放在标记之外。升级 herdctl 后，`update` 只会替换未经手动修改的模板段。
+
+安装和更新均支持 `--path FILE` 和 `--dry-run`。使用软链接时，请显式指定目标文件路径。独立二进制文件已内置模板。
 
 ## 开发
 

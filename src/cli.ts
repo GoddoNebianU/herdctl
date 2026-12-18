@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { cmdAgents } from "./agents";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { numberFlag, parseArgs, stringFlag } from "./args";
@@ -117,6 +118,7 @@ Commands:
   ship [dir]              Add LICENSE/README/.gitignore, commit, publish to GitHub
   pages [dir]             Add and deploy the GitHub Pages workflow
   prefs [action]          Show or edit persisted preferences
+  agents                  Install or update optional omp instructions
   instructions            Print effective preferences/limits; drift-check with --check
 
 A task is addressed by node id (the plan's id) or by its task id.
@@ -2368,6 +2370,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "prefs":
       cmdPrefs(rest);
+      return;
+    case "agents":
+      cmdAgents(rest);
       return;
     case "instructions":
       cmdInstructions(rest);
