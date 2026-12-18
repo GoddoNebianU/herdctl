@@ -1592,24 +1592,42 @@ function checkIntegrity(db: Database): void {
   );
 }
 
-/**
- * Open an existing store for read-only queries. Never creates, migrates or
- * writes the database: when no WAL is present the file is opened immutable so
- * SQLite does not create `-shm`/`-wal` sidecars; while a writer is active its
- * WAL is read through a read-only connection with a busy timeout.
- */
-export function openStoreReadOnly(path: string): EventStore {
-  const db = existsSync(`${path}-wal`)
-    ? new Database(path, { create: false, readonly: true })
-    : new Database(
-        `${pathToFileURL(path).href}?immutable=1`,
-        sqliteConstants.SQLITE_OPEN_READONLY | sqliteConstants.SQLITE_OPEN_URI,
-      );
+const READ_ONLY_OPEN_TIMEOUT_MS = 5000;
+const READ_ONLY_OPEN_POLL_MS = 20;
+
+/** The writer is mid-initialization or mid-migration; another attempt may succeed. */
+class StoreNotReadyError extends Error {
+  constructor(readonly original: unknown) {
+    super("store is still initializing");
+    this.name = "StoreNotReadyError";
+  }
+}
+
+const RETRYABLE_SQLITE_CODES: Readonly<Record<string, true>> = {
+  SQLITE_BUSY: true,
+  SQLITE_LOCKED: true,
+  SQLITE_CANTOPEN: true,
+  SQLITE_NOTADB: true,
+};
+
+function isRetryableSqliteError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && RETRYABLE_SQLITE_CODES[code] === true;
+}
+
+function openStoreReadOnlyOnce(path: string, busyTimeoutMs: number): EventStore {
+  let db: Database | null = null;
   try {
-    db.run("PRAGMA busy_timeout = 5000");
+    db = existsSync(`${path}-wal`)
+      ? new Database(path, { create: false, readonly: true })
+      : new Database(
+          `${pathToFileURL(path).href}?immutable=1`,
+          sqliteConstants.SQLITE_OPEN_READONLY | sqliteConstants.SQLITE_OPEN_URI,
+        );
+    db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     const tables = listUserTables(db);
     if (tables.length === 0) {
-      throw new StoreLayoutError("database has no schema tables");
+      throw new StoreNotReadyError(new StoreLayoutError("database has no schema tables"));
     }
     if (!hasTable(db, "schema_migrations")) {
       throw new StoreLayoutError(
@@ -1626,19 +1644,46 @@ export function openStoreReadOnly(path: string): EventStore {
       throw new StoreLayoutError("schema_migrations exists but records no version");
     }
     if (storedVersion !== SCHEMA_VERSION || userVersion !== SCHEMA_VERSION) {
-      throw new StoreLayoutError(
+      const error = new StoreLayoutError(
         `store schema version ${Math.max(storedVersion, userVersion)} needs migration; ` +
           `start the daemon once to upgrade it to ${SCHEMA_VERSION}`,
       );
+      if (Math.max(storedVersion, userVersion) < SCHEMA_VERSION) {
+        throw new StoreNotReadyError(error);
+      }
+      throw error;
     }
     return new EventStore(db, path, { verifyChain: false, verifyProjection: false });
   } catch (error) {
     try {
-      db.close();
+      db?.close();
     } catch {
       // the connection may already be unusable
     }
+    if (error instanceof StoreNotReadyError) throw error;
+    if (isRetryableSqliteError(error)) throw new StoreNotReadyError(error);
     throw error;
+  }
+}
+
+/**
+ * Open an existing store for read-only queries. Never creates, migrates or
+ * writes the database: when no WAL is present the file is opened immutable so
+ * SQLite does not create `-shm`/`-wal` sidecars; while a writer is active its
+ * WAL is read through a read-only connection with a busy timeout. A writer
+ * creating or migrating the store exposes intermediate states briefly, so
+ * transparently retry those transient errors instead of failing a read.
+ */
+export function openStoreReadOnly(path: string): EventStore {
+  const deadline = Date.now() + READ_ONLY_OPEN_TIMEOUT_MS;
+  for (;;) {
+    try {
+      return openStoreReadOnlyOnce(path, Math.max(1, deadline - Date.now()));
+    } catch (error) {
+      if (!(error instanceof StoreNotReadyError)) throw error;
+      if (Date.now() >= deadline) throw error.original;
+      Bun.sleepSync(Math.min(READ_ONLY_OPEN_POLL_MS, Math.max(1, deadline - Date.now())));
+    }
   }
 }
 

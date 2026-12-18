@@ -273,12 +273,18 @@ describe("read commands without a daemon", () => {
 
     const db = join(dir, "state", "events.db");
     const deadline = Date.now() + 5000;
-    while (!existsSync(db) && Date.now() < deadline) await Bun.sleep(25);
+    let during: CliResult | null = null;
+    while (Date.now() < deadline) {
+      if (existsSync(db)) {
+        during = runCli(["status", "--project", "livecheck", "--porcelain"], repo, env);
+        if (during.code === 0 && during.stdout.includes("livecheck|slow|")) break;
+      }
+      await Bun.sleep(25);
+    }
     expect(existsSync(db)).toBe(true);
-
-    const during = runCli(["status", "--project", "livecheck", "--porcelain"], repo, env);
-    expect(during.code).toBe(0);
-    expect(during.stdout).toContain("livecheck|slow|");
+    expect(during).not.toBeNull();
+    expect({ code: during!.code, stderr: during!.stderr }).toEqual({ code: 0, stderr: "" });
+    expect(during!.stdout).toContain("livecheck|slow|");
 
     const waited = runCli(["wait", "--project", "livecheck", "--timeout", "20"], repo, env);
     expect(waited.code).toBe(0);
